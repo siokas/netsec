@@ -9,7 +9,7 @@ use rustls::{DigitallySignedStruct, SignatureScheme};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::net::TcpStream;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout_at};
 
 use super::text::sanitize;
 
@@ -89,7 +89,7 @@ pub fn cert_info(der: &[u8]) -> Option<CertFields> {
     let spki = cert.public_key();
     let (key, rsa_bits) = match spki.parsed() {
         Ok(PublicKey::RSA(rsa)) => {
-            let bits = u32::try_from(rsa.key_size()).unwrap_or(0);
+            let bits = rsa_bits(rsa.modulus);
             (format!("RSA {bits}"), Some(bits))
         }
         Ok(PublicKey::EC(_)) => {
@@ -116,8 +116,11 @@ pub fn cert_info(der: &[u8]) -> Option<CertFields> {
         _ => ("unknown".to_string(), None),
     };
 
-    let self_signed =
-        cert.issuer().as_raw() == cert.subject().as_raw() && cert.verify_signature(None).is_ok();
+    // Same issuer and subject, and either the signature verifies with the certificate's own key
+    // or it cannot be checked (ring rejects RSA under 2048 bits and weak digests). In that case
+    // a missing authority key id, or one equal to the subject key id, decides.
+    let self_signed = cert.issuer().as_raw() == cert.subject().as_raw()
+        && (cert.verify_signature(None).is_ok() || aki_matches_ski(&cert));
 
     Some(CertFields {
         subject,
@@ -130,6 +133,36 @@ pub fn cert_info(der: &[u8]) -> Option<CertFields> {
         rsa_bits,
         sha256: hex(&Sha256::digest(der)),
     })
+}
+
+/// Bit length of an RSA modulus given as big-endian bytes, ignoring leading zero bytes.
+fn rsa_bits(modulus: &[u8]) -> u32 {
+    let m = match modulus.iter().position(|b| *b != 0) {
+        Some(i) => &modulus[i..],
+        None => return 0,
+    };
+    let bytes = u32::try_from(m.len()).unwrap_or(u32::MAX / 8);
+    8 * (bytes - 1) + (8 - m[0].leading_zeros())
+}
+
+/// True when the certificate has no authority key id, or it names the certificate's own key.
+fn aki_matches_ski(cert: &x509_parser::certificate::X509Certificate<'_>) -> bool {
+    use x509_parser::extensions::ParsedExtension;
+    let mut aki = None;
+    let mut ski = None;
+    for ext in cert.extensions() {
+        match ext.parsed_extension() {
+            ParsedExtension::AuthorityKeyIdentifier(a) => {
+                aki = Some(a.key_identifier.as_ref().map(|k| k.0.to_vec()));
+            }
+            ParsedExtension::SubjectKeyIdentifier(k) => ski = Some(k.0.to_vec()),
+            _ => {}
+        }
+    }
+    match aki {
+        None | Some(None) => true,
+        Some(Some(a)) => ski.is_some_and(|k| k == a),
+    }
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -194,10 +227,13 @@ impl ServerCertVerifier for RecordingVerifier {
 /// TLS handshake on `stream` (TLS 1.2 and 1.3, no certificate validation) and read the leaf
 /// certificate. `sni` is sent only when given; with `None` no server name is sent at all, since
 /// a scan only knows an IP. The returned stream stays usable for an HTTP request. The handshake
-/// is limited to 3 s. `None` if the peer does not speak TLS or presents no parsable certificate.
+/// must finish by `end`. `None` if the peer does not speak TLS. If the handshake works but the
+/// certificate does not parse, the version and cipher are still reported with empty
+/// certificate fields.
 pub async fn probe(
     stream: TcpStream,
     sni: Option<&str>,
+    end: Instant,
 ) -> Option<(TlsInfo, tokio_rustls::client::TlsStream<TcpStream>)> {
     // The ring default provider is deprecated only for lacking post-quantum key exchange, which
     // does not matter for reading a certificate.
@@ -220,12 +256,26 @@ pub async fn probe(
         None => ServerName::IpAddress(stream.peer_addr().ok()?.ip().into()),
     };
     let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
-    let tls = timeout(super::PROBE_DEADLINE, connector.connect(name, stream))
+    let tls = timeout_at(end, connector.connect(name, stream))
         .await
         .ok()?
         .ok()?;
-    let leaf = verifier.chain.lock().ok()?.first()?.clone();
-    let cert = cert_info(&leaf)?;
+    let cert = verifier
+        .chain
+        .lock()
+        .ok()
+        .and_then(|c| c.first().and_then(|leaf| cert_info(leaf)))
+        .unwrap_or(CertFields {
+            subject: String::new(),
+            sans: Vec::new(),
+            issuer: String::new(),
+            not_before_ms: 0,
+            not_after_ms: 0,
+            self_signed: false,
+            key: String::new(),
+            rsa_bits: None,
+            sha256: String::new(),
+        });
     let (_, conn) = tls.get_ref();
     let version = conn.protocol_version().map(|v| format!("{v:?}"))?;
     let cipher = conn
@@ -293,9 +343,18 @@ pub(crate) mod tests {
         assert!(c.not_after_ms > c.not_before_ms && c.not_before_ms > 0);
     }
 
+    fn far() -> tokio::time::Instant {
+        tokio::time::Instant::now() + std::time::Duration::from_secs(3)
+    }
+
     #[test]
     fn cert_info_weak_key() {
-        assert_eq!(cert_info(WEAK).unwrap().rsa_bits, Some(1024));
+        let w = cert_info(WEAK).unwrap();
+        assert_eq!(w.rsa_bits, Some(1024));
+        assert_eq!(w.key, "RSA 1024");
+        // ring refuses to verify 1024-bit RSA, but the certificate is still self-signed.
+        assert!(w.self_signed);
+        assert_eq!(cert_info(CERT).unwrap().rsa_bits, Some(2048));
     }
 
     #[test]
@@ -338,7 +397,7 @@ pub(crate) mod tests {
         let s = tokio::net::TcpStream::connect(("127.0.0.1", port))
             .await
             .unwrap();
-        let (info, _stream) = probe(s, None).await.unwrap();
+        let (info, _stream) = probe(s, None, far()).await.unwrap();
         assert_eq!(info.sha256, cert_info(CERT).unwrap().sha256);
         assert_eq!(info.version, "TLSv1_3");
         assert!(info.cipher.starts_with("TLS13_"), "{}", info.cipher);
@@ -359,6 +418,6 @@ pub(crate) mod tests {
         let s = tokio::net::TcpStream::connect(("127.0.0.1", port))
             .await
             .unwrap();
-        assert!(probe(s, None).await.is_none());
+        assert!(probe(s, None, far()).await.is_none());
     }
 }

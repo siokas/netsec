@@ -211,7 +211,8 @@ async fn probe_rdp(ip: IpAddr, port: u16) -> Option<(RdpProto, Option<TlsInfo>)>
     let resp = read_until(&mut s, MAX_READ, left(), Some(IDLE)).await;
     let proto = parse_rdp(&resp)?;
     let tls = match proto {
-        RdpProto::Tls | RdpProto::Nla => tls::probe(s, None).await.map(|(info, _)| info),
+        // Same connection, same deadline.
+        RdpProto::Tls | RdpProto::Nla => tls::probe(s, None, end).await.map(|(info, _)| info),
         RdpProto::Standard => None,
     };
     Some((proto, tls))
@@ -222,9 +223,12 @@ fn looks_like_tls(resp: &[u8]) -> bool {
     matches!(resp, [0x15 | 0x16, 3, ..])
 }
 
-/// The HTTP `GET` over an established TLS stream, within its own [`PROBE_DEADLINE`].
-async fn https_get<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, ip: IpAddr) -> Option<HttpInfo> {
-    let end = Instant::now() + PROBE_DEADLINE;
+/// The HTTP `GET` over an established TLS stream, finishing by `end`.
+async fn https_get<S: AsyncRead + AsyncWrite + Unpin>(
+    s: &mut S,
+    ip: IpAddr,
+    end: Instant,
+) -> Option<HttpInfo> {
     let left = || end.saturating_duration_since(Instant::now());
     if !matches!(
         timeout(left(), s.write_all(&http_request(ip))).await,
@@ -236,16 +240,17 @@ async fn https_get<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, ip: IpAddr) -> 
 }
 
 /// A fresh connection: TLS handshake (certificate recorded, no SNI), then optionally the HTTP
-/// `GET` over TLS.
+/// `GET` over TLS. Connect, handshake and `GET` share one [`PROBE_DEADLINE`].
 async fn probe_tls(ip: IpAddr, port: u16, get: bool) -> (Option<TlsInfo>, Option<HttpInfo>) {
+    let end = Instant::now() + PROBE_DEADLINE;
     let Some(s) = connect(ip, port, PROBE_DEADLINE).await else {
         return (None, None);
     };
-    let Some((info, mut stream)) = tls::probe(s, None).await else {
+    let Some((info, mut stream)) = tls::probe(s, None, end).await else {
         return (None, None);
     };
     let http = if get {
-        https_get(&mut stream, ip).await
+        https_get(&mut stream, ip, end).await
     } else {
         None
     };
@@ -267,7 +272,7 @@ pub async fn inspect_port(ip: IpAddr, port: u16) -> PortInfo {
         let (tls, http) = probe_tls(ip, port, https).await;
         info.tls = tls;
         info.http = http;
-        if https {
+        if https && info.tls.is_some() {
             info.service = Service::Https;
         }
         return info;
@@ -637,5 +642,51 @@ mod tests {
         assert!(!looks_like_tls(b"HTTP/1.1 200"));
         assert!(!looks_like_tls(&[0x15]));
         assert!(!looks_like_tls(&[0x15, 2]));
+    }
+
+    #[tokio::test]
+    async fn rdp_tls_stall_shares_one_deadline() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut req = [0u8; 19];
+            s.read_exact(&mut req).await.unwrap();
+            s.write_all(&[
+                3, 0, 0, 0x13, 0x0e, 0xd0, 0, 0, 0x12, 0x34, 0, 2, 0, 8, 0, 1, 0, 0, 0,
+            ])
+            .await
+            .unwrap();
+            tokio::time::sleep(Duration::from_secs(8)).await;
+        });
+        let t = Instant::now();
+        let r = probe_rdp(LO, port).await.unwrap();
+        assert_eq!(r, (RdpProto::Tls, None));
+        assert!(
+            t.elapsed() < Duration::from_millis(3300),
+            "{:?}",
+            t.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn https_stalled_get_shares_one_deadline() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let acc = tls::tests::acceptor();
+        tokio::spawn(async move {
+            let (s, _) = l.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let _t = acc.accept(s).await;
+            tokio::time::sleep(Duration::from_secs(8)).await;
+        });
+        let t = Instant::now();
+        let (tls, http) = probe_tls(LO, port, true).await;
+        assert!(tls.is_some() && http.is_none());
+        assert!(
+            t.elapsed() < Duration::from_millis(3300),
+            "{:?}",
+            t.elapsed()
+        );
     }
 }
