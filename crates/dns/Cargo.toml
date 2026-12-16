@@ -11,7 +11,14 @@ hickory-proto.workspace = true
 tokio.workspace = true
 thiserror.workspace = true
 libc.workspace = true
+core-foundation.workspace = true
+core-foundation-sys.workspace = true
 tracing.workspace = true
 
-[lints]
-workspace = true
+[lints.rust]
+# only sysdns/ffi.rs: SystemConfiguration dynamic store
+# (lib.rs denies unsafe_code again and allows it on that one module).
+unsafe_code = "allow"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

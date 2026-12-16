@@ -1259,6 +1259,8 @@ dependencies = [
 name = "netsec-dns"
 version = "0.1.0"
 dependencies = [
+ "core-foundation",
+ "core-foundation-sys",
  "hickory-proto",
  "libc",
  "thiserror",
