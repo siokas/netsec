@@ -70,6 +70,17 @@ pub enum HubReq {
     RestoreAlerts(Vec<NewAlert>),
     /// Removes the alerts with these keys (resolved device risks).
     RemoveAlerts(Vec<String>),
+    /// Removes every alert whose key starts with this (a forgotten device:
+    /// `device:<network>:<id>:`).
+    RemoveAlertPrefix(String),
+}
+
+/// Acknowledges alerts; returns the ids that changed and, of those, the
+/// device alert keys to forward to the devices actor.
+fn acknowledge_alerts(alerts: &mut AlertStore, ids: &[u64], all: bool) -> (Vec<u64>, Vec<String>) {
+    let ids = alerts.acknowledge(ids, all);
+    let keys = alerts.keys_with_prefix(&ids, DEVICE_ALERT_PREFIX);
+    (ids, keys)
 }
 
 /// Key prefix of the devices actor's alerts.
@@ -721,8 +732,7 @@ impl Hub {
                 findings: self.alerts.list(g.limit as usize, g.since_ms),
             }),
             ClientMessage::AckFindings(s) => {
-                let ids = self.alerts.acknowledge(&s.finding_ids, s.all);
-                let keys = self.alerts.keys_with_prefix(&ids, DEVICE_ALERT_PREFIX);
+                let (ids, keys) = acknowledge_alerts(&mut self.alerts, &s.finding_ids, s.all);
                 if !keys.is_empty() && self.device_acks.try_send(keys).is_err() {
                     tracing::warn!(
                         "devices actor busy; acknowledgement not recorded in the inventory"
@@ -830,18 +840,24 @@ impl Hub {
                     }
                 }
             }
-            HubReq::RemoveAlerts(keys) => {
-                let removed = self.alerts.remove_keys(&keys);
-                if !removed.is_empty() {
-                    self.publish(
-                        Topic::Findings,
-                        &ServerMessage::FindingsChanged(p::FindingsChanged {
-                            acknowledged: Vec::new(),
-                            removed,
-                        }),
-                    );
-                }
+            HubReq::RemoveAlerts(keys) => self.remove_alerts(&keys),
+            HubReq::RemoveAlertPrefix(prefix) => {
+                let keys = self.alerts.keys_starting_with(&prefix);
+                self.remove_alerts(&keys);
             }
+        }
+    }
+
+    fn remove_alerts(&mut self, keys: &[String]) {
+        let removed = self.alerts.remove_keys(keys);
+        if !removed.is_empty() {
+            self.publish(
+                Topic::Findings,
+                &ServerMessage::FindingsChanged(p::FindingsChanged {
+                    acknowledged: Vec::new(),
+                    removed,
+                }),
+            );
         }
     }
 
@@ -901,4 +917,41 @@ fn matches(f: &p::Flow, filter: Option<&p::FlowFilter>) -> bool {
             || f.app.as_ref().is_some_and(|a| hit(&a.name));
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn alert(key: &str) -> NewAlert {
+        NewAlert {
+            key: Some(key.into()),
+            tool_id: "devices.scan".into(),
+            severity: p::Severity::High,
+            title: "t".into(),
+            detail: String::new(),
+            ts_ms: 1,
+            flow_id: None,
+            app: None,
+            rule_id: None,
+            data: serde_json::Value::Null,
+        }
+    }
+
+    #[test]
+    fn ack_selects_newly_acknowledged_device_keys() {
+        let mut store = AlertStore::new(10);
+        let d1 = store.record(alert("device:n@en0:02:00:00:00:00:01:telnet.open:23"));
+        let d2 = store.record(alert("device:n@en0:02:00:00:00:00:02:telnet.open:23"));
+        let rule = store.record(alert("rule:1:app:host"));
+        // d1 was already acknowledged: it is not forwarded again.
+        let (ids, keys) = acknowledge_alerts(&mut store, &[d1.finding_id], false);
+        assert_eq!(ids, vec![d1.finding_id]);
+        assert_eq!(keys, vec!["device:n@en0:02:00:00:00:00:01:telnet.open:23"]);
+        let (ids, keys) = acknowledge_alerts(&mut store, &[], true);
+        assert_eq!(ids, vec![d2.finding_id, rule.finding_id]);
+        assert_eq!(keys, vec!["device:n@en0:02:00:00:00:00:02:telnet.open:23"]);
+        let (ids, keys) = acknowledge_alerts(&mut store, &[], true);
+        assert!(ids.is_empty() && keys.is_empty());
+    }
 }

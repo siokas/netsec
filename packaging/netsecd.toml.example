@@ -52,6 +52,7 @@ allow = []
 # The Devices tool: on-demand ARP discovery and port scans of the private
 # Wi-Fi or Ethernet network this Mac is on. Started with --no-scan (or in
 # replay mode), scans are refused but the inventory stays readable.
+# --inventory <path> overrides `path` below (development).
 enabled = true
 max_hosts = 4096          # largest target in addresses (1..=4096, a /20)
 rate_per_sec = 500        # new TCP connects per second (10..=2000)

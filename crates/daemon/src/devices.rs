@@ -291,7 +291,7 @@ impl Actor {
                 Some(keys) = acks.recv() => self.on_acks(&keys),
                 r = reqs.recv() => match r {
                     Some(DevReq::Call { msg, reply }) => {
-                        let m = self.call(msg);
+                        let m = self.call(msg).await;
                         let _ = reply.send(m);
                     }
                     Some(DevReq::Shutdown { reply }) => {
@@ -347,8 +347,11 @@ impl Actor {
             tracing::info!(scan_id = a.scan.scan_id, "cancelling scan for shutdown");
             a.cancel.cancel();
         }
-        self.inv.interrupt_running();
-        self.save();
+        // Write only if something changed: a refused-scan daemon (replay,
+        // --no-scan) must not rewrite the inventory on every exit.
+        if self.inv.interrupt_running() || self.dirty {
+            self.save();
+        }
     }
 
     fn on_acks(&mut self, keys: &[String]) {
@@ -401,7 +404,7 @@ impl Actor {
         }
     }
 
-    fn call(&mut self, msg: ClientMessage) -> ServerMessage {
+    async fn call(&mut self, msg: ClientMessage) -> ServerMessage {
         let id = msg.id();
         match msg {
             ClientMessage::GetNetworks(_) => ServerMessage::NetworksSnapshot(self.networks(id)),
@@ -439,6 +442,14 @@ impl Actor {
                 if self.inv.forget(&d.network, &d.mac) {
                     tracing::info!(network = %d.network, device = %d.mac, "device forgotten");
                     self.save();
+                    // Its alerts go too: risks and change alerts share this prefix.
+                    let prefix = format!(
+                        "{}{}:{}:",
+                        crate::hub::DEVICE_ALERT_PREFIX,
+                        d.network,
+                        d.mac
+                    );
+                    self.to_hub(HubReq::RemoveAlertPrefix(prefix)).await;
                     ServerMessage::Ok(p::Simple { id })
                 } else {
                     error(id, ErrorCode::NotFound, "unknown device")
@@ -1247,6 +1258,97 @@ mod tests {
         assert_eq!(f.scan.status, "failed");
         assert_eq!(f.scan.message.as_deref(), Some("network changed"));
         assert_eq!(f.network, format!("{NET}@en0"));
+        // Nothing recorded: only the attached placeholder, with no history.
+        let ServerMessage::NetworksSnapshot(n) = r.dev.call(get_networks()).await else {
+            panic!()
+        };
+        assert_eq!(n.networks.len(), 1);
+        assert_eq!(n.networks[0].key, format!("{NET}@en0"));
+        assert!(n.networks[0].last_scan.is_none());
+        assert_eq!(n.networks[0].devices, 0);
+        assert!(n.active_scan.is_none());
+        for k in [format!("{NET}@en0"), key()] {
+            let m = r
+                .dev
+                .call(ClientMessage::GetDevices(p::GetDevices {
+                    id: None,
+                    network: k,
+                }))
+                .await;
+            assert_eq!(err_of(m).code, ErrorCode::NotFound, "network recorded");
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_without_changes_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("inventory.json");
+        // No file and nothing changed: none is created.
+        let r = rig(
+            Inventory::load(&path),
+            Err("replay mode".into()),
+            FakeEnv { hold: false },
+            None,
+        );
+        r.dev.call(get_networks()).await;
+        r.dev.shutdown().await;
+        r.task.await.unwrap();
+        assert!(!path.exists(), "shutdown created an inventory file");
+
+        // An existing file is left exactly as it was.
+        let mut r = rig(
+            Inventory::load(&path),
+            Ok(()),
+            FakeEnv { hold: false },
+            Some(telnet_starter(true)),
+        );
+        scan_telnet(&mut r).await;
+        r.dev.shutdown().await;
+        r.task.await.unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        let r = rig(
+            Inventory::load(&path),
+            Err("replay mode".into()),
+            FakeEnv { hold: false },
+            None,
+        );
+        r.dev.call(get_networks()).await;
+        r.dev.shutdown().await;
+        r.task.await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), mtime);
+    }
+
+    #[tokio::test]
+    async fn forget_removes_device_alerts() {
+        let mut r = rig(
+            Inventory::empty(None),
+            Ok(()),
+            FakeEnv { hold: false },
+            Some(telnet_starter(true)),
+        );
+        scan_telnet(&mut r).await;
+        drain_hub(&mut r.hub_rx);
+        let ok = r
+            .dev
+            .call(ClientMessage::ForgetDevice(p::DeviceRef {
+                id: Some(5),
+                network: key(),
+                mac: "02:00:00:00:00:05".into(),
+            }))
+            .await;
+        assert_eq!(ok, ServerMessage::Ok(p::Simple { id: Some(5) }));
+        let mut prefixes = Vec::new();
+        while let Ok(req) = r.hub_rx.try_recv() {
+            if let HubReq::RemoveAlertPrefix(pfx) = req {
+                prefixes.push(pfx);
+            }
+        }
+        let want = format!("device:{}:02:00:00:00:00:05:", key());
+        assert_eq!(prefixes, vec![want.clone()]);
+        assert!(telnet_key().starts_with(&want));
     }
 
     fn big_port(port: u16) -> p::PortDetail {

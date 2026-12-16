@@ -173,6 +173,18 @@ impl AlertStore {
         keys
     }
 
+    /// Keys starting with `prefix`, sorted.
+    pub fn keys_starting_with(&self, prefix: &str) -> Vec<String> {
+        let mut keys: Vec<String> = self
+            .by_key
+            .keys()
+            .filter(|k| k.starts_with(prefix))
+            .cloned()
+            .collect();
+        keys.sort_unstable();
+        keys
+    }
+
     /// Removes the alerts with these keys; returns the ids removed.
     pub fn remove_keys(&mut self, keys: &[String]) -> Vec<u64> {
         let ids: Vec<u64> = keys
@@ -278,5 +290,12 @@ mod tests {
         );
         assert!(!s.has_key("device:n:m:telnet.open:23"));
         assert_eq!(s.len(), 2);
+        s.record(alert(Some("device:n:a:x"), 4, p::Severity::Low));
+        s.record(alert(Some("device:n:a:y:80"), 5, p::Severity::Low));
+        s.record(alert(Some("device:n:ab:x"), 6, p::Severity::Low));
+        assert_eq!(
+            s.keys_starting_with("device:n:a:"),
+            vec!["device:n:a:x".to_string(), "device:n:a:y:80".to_string()]
+        );
     }
 }

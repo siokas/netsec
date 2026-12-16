@@ -864,15 +864,19 @@ impl Inventory {
     }
 
     /// Marks every running scan `cancelled`. Called on load and at shutdown.
-    pub fn interrupt_running(&mut self) {
+    /// True if any scan was running.
+    pub fn interrupt_running(&mut self) -> bool {
         let now = now_ms();
+        let mut changed = false;
         for n in self.file.networks.values_mut() {
             while let Some(s) = n.running_mut() {
                 s.status = CANCELLED.into();
                 s.finished_ms = Some(now);
                 s.message = Some("interrupted".into());
+                changed = true;
             }
         }
+        changed
     }
 
     /// The scan in progress, with its network key.
@@ -1531,7 +1535,8 @@ mod tests {
         let mut inv = inv;
         inv.begin_scan(&k, &att, att.net, Profile::Quick, 4_000)
             .unwrap();
-        inv.interrupt_running();
+        assert!(inv.interrupt_running(), "a running scan was interrupted");
+        assert!(!inv.interrupt_running(), "nothing left to interrupt");
         assert!(inv.running().is_none());
         assert_eq!(inv.scans(&k).last().unwrap().status, "cancelled");
         assert!(inv.scans(&k).last().unwrap().finished_ms.is_some());
