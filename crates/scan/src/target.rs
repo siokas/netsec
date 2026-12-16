@@ -295,4 +295,34 @@ mod tests {
             assert!(t.contains(&p), "{p}");
         }
     }
+
+    #[test]
+    fn len_and_hosts_at_edges() {
+        assert_eq!(net("0.0.0.0/0").len(), (1usize << 32) - 2);
+        assert_eq!(
+            net("0.0.0.0/0").hosts().next(),
+            Some(Ipv4Addr::new(0, 0, 0, 1))
+        );
+        assert_eq!(net("10.0.0.0/30").len(), 2);
+        assert_eq!(net("10.0.0.0/30").hosts().count(), 2);
+        assert_eq!(net("10.0.0.0/31").len(), 2);
+        let h: Vec<_> = net("10.0.0.0/31").hosts().collect();
+        assert_eq!(h, [Ipv4Addr::new(10, 0, 0, 0), Ipv4Addr::new(10, 0, 0, 1)]);
+        assert_eq!(net("10.0.0.7/32").len(), 1);
+    }
+
+    #[test]
+    fn parse_failures() {
+        assert_eq!("10.0.0.0/33".parse::<Ipv4Net>(), Err(Ipv4NetError::Prefix));
+        assert_eq!("10.0.0.0/".parse::<Ipv4Net>(), Err(Ipv4NetError::Prefix));
+        assert_eq!("10.0.0.0/x".parse::<Ipv4Net>(), Err(Ipv4NetError::Prefix));
+        assert_eq!("300.0.0.0/8".parse::<Ipv4Net>(), Err(Ipv4NetError::Syntax));
+    }
+
+    #[test]
+    fn parse_normalises_and_display_round_trips() {
+        let n = net("192.168.1.77/24");
+        assert_eq!(n.to_string(), "192.168.1.0/24");
+        assert_eq!(n.to_string().parse::<Ipv4Net>().unwrap(), n);
+    }
 }

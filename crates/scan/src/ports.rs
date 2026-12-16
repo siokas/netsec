@@ -2,7 +2,8 @@
 
 /// The 100 most commonly open TCP ports, ascending. Based on the widely published
 /// top-100 list, adjusted to include 6379 (Redis), 9200 (Elasticsearch) and 27017
-/// (MongoDB) in place of the least common entries.
+/// (MongoDB) in place of the least common entries. The nmap entries 5800, 49156 and
+/// 49157 were dropped to make room.
 pub const TOP_100: [u16; 100] = [
     7, 9, 13, 21, 22, 23, 25, 26, 37, 53, 79, 80, 81, 88, 106, 110, 111, 113, 119, 135, 139, 143,
     144, 179, 199, 389, 427, 443, 444, 445, 465, 513, 514, 515, 543, 544, 548, 554, 587, 631, 646,
