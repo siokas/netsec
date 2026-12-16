@@ -11,10 +11,10 @@
 //! command, path or format string.
 
 use crate::config::DevicesConfig;
+use crate::frames::{FRAME_BUDGET, encoded_len};
 use crate::hub::{Event, HubHandle, HubReq};
 use crate::inventory::{self, Inventory};
 use futures::future::BoxFuture;
-use netsec_proto::frame::MAX_FRAME_LEN;
 use netsec_proto::v1::{self as p, ClientMessage, ErrorCode, ServerMessage, Topic};
 use netsec_scan::job::{self, Env, JobEvent, JobOutcome, JobStatus, Phase, Profile};
 use netsec_scan::target::{Attached, Ipv4Net, TargetError, validate_target};
@@ -28,8 +28,6 @@ use tokio_util::sync::CancellationToken;
 /// While a scan runs, the inventory is written at most this often.
 const SAVE_EVERY: Duration = Duration::from_secs(5);
 const OFF: &str = "scanning is off";
-/// Room left in a frame for the envelope around a payload we size.
-const FRAME_BUDGET: usize = MAX_FRAME_LEN - 16 * 1024;
 /// Open ports listed per device when a snapshot would not fit in a frame.
 const SNAPSHOT_PORTS_SHORT: usize = 16;
 
@@ -210,10 +208,6 @@ fn status_str(s: &JobStatus) -> (&'static str, Option<String>) {
 
 fn to_u32(n: usize) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
-}
-
-fn encoded_len(msg: &ServerMessage) -> usize {
-    serde_json::to_vec(msg).map_or(usize::MAX, |v| v.len())
 }
 
 /// Shrinks a device reply until it fits in one frame: banners go first, then
@@ -697,6 +691,7 @@ impl Actor {
 mod tests {
     use super::*;
     use crate::alerts::NewAlert;
+    use netsec_proto::frame::MAX_FRAME_LEN;
     use netsec_scan::arp::Found;
     use netsec_scan::error::ScanError;
     use netsec_scan::job::{HostResult, PortSet};
