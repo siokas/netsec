@@ -1,0 +1,215 @@
+use std::net::Ipv4Addr;
+
+use netsec_assess::cvedb::r#match::Confidence;
+use netsec_assess::{
+    AssessFinding, Assessment, AuditEntry, Engagement, EngagementState, StoredFinding,
+    render_report,
+};
+use netsec_proto::v1::Severity;
+use netsec_scan::Ipv4Net;
+
+const SECRET: &str = "nvd-key-SECRET-123";
+
+fn eng(client: &str) -> Engagement {
+    Engagement {
+        id: "eng-1".into(),
+        client: client.into(),
+        scope: vec![Ipv4Net::new(Ipv4Addr::new(192, 168, 1, 0), 24).unwrap()],
+        authorised_by: "Maria Papadopoulou".into(),
+        authorisation_note: Some("Signed letter of 2026-12-01".into()),
+        starts_ms: 1_796_083_200_000, // 2026-12-01
+        ends_ms: 1_797_811_200_000,   // 2026-12-21
+        intrusive: vec![],
+        created_ms: 0,
+        state: EngagementState::Active,
+    }
+}
+
+fn f(title: &str, sev: Severity, conf: Confidence, kev: bool, cvss: Option<f32>) -> StoredFinding {
+    StoredFinding {
+        finding: AssessFinding {
+            check_id: "cve-match".into(),
+            port: Some(22),
+            severity: sev,
+            title: title.into(),
+            evidence: "banner: OpenSSH_7.4".into(),
+            remediation: "Upgrade.".into(),
+            device_ip: "192.168.1.10".into(),
+            device_mac: "aa:bb:cc:dd:ee:ff".into(),
+            cve_id: Some("CVE-2024-1234".into()),
+            cvss,
+            kev,
+            confidence: conf,
+            sources: vec!["cve-match".into(), "banner".into()],
+        },
+        state: "open".into(),
+        first_seen_ms: 0,
+        last_seen_ms: 0,
+    }
+}
+
+fn asm(findings: Vec<StoredFinding>) -> Assessment {
+    Assessment {
+        engagement_id: "eng-1".into(),
+        started_ms: 1_796_500_000_000,
+        finished_ms: Some(1_796_500_600_000),
+        state: "done".into(),
+        findings,
+    }
+}
+
+fn audit() -> Vec<AuditEntry> {
+    vec![AuditEntry {
+        ts_ms: 1_796_500_100_000,
+        engagement_id: "eng-1".into(),
+        target: "192.168.1.10:22".into(),
+        check_id: "ssh-banner".into(),
+        intrusive: false,
+        sent: "TCP connect, read banner".into(),
+    }]
+}
+
+fn render(e: &Engagement, a: &Assessment) -> String {
+    render_report(
+        e,
+        a,
+        &audit(),
+        "0.1.0",
+        1_796_400_000_000,
+        1_796_600_000_000,
+    )
+}
+
+#[test]
+fn contains_core_sections() {
+    let a = asm(vec![
+        f(
+            "Old SSH",
+            Severity::High,
+            Confidence::Confirmed,
+            true,
+            Some(8.1),
+        ),
+        f(
+            "Maybe thing",
+            Severity::Medium,
+            Confidence::Potential,
+            false,
+            None,
+        ),
+    ]);
+    let h = render(&eng("Acme A.E."), &a);
+    assert!(h.starts_with("<!DOCTYPE html>"));
+    assert!(h.contains("BACKLOG"));
+    assert!(h.contains("Acme A.E."));
+    assert!(h.contains("Maria Papadopoulou"));
+    assert!(h.contains("Signed letter of 2026-12-01"));
+    assert!(h.contains("2026-12-01") && h.contains("2026-12-21"));
+    assert!(h.contains("192.168.1.0/24"));
+    assert!(h.contains("KEV: known exploited"));
+    assert!(h.contains("Potential \u{2014} needs confirmation"));
+    assert!(h.contains("Confirmed: 1, Likely: 0, Potential: 1"));
+    assert!(h.contains("href=\"https://nvd.nist.gov/vuln/detail/CVE-2024-1234\""));
+    assert!(h.contains("banner: OpenSSH_7.4"));
+    assert!(h.contains("aa:bb:cc:dd:ee:ff"));
+    assert!(h.contains("2026-12-"), "inventory scan date in methodology");
+    // audit appendix
+    assert!(h.contains("192.168.1.10:22") && h.contains("ssh-banner"));
+    assert!(h.contains("TCP connect, read banner"));
+    // self-contained
+    assert!(!h.contains("@import") && !h.contains("src=\"http") && !h.contains("<link"));
+    assert!(!h.contains(SECRET));
+}
+
+#[test]
+fn grouping_and_sort_order() {
+    let a = asm(vec![
+        f(
+            "P-crit",
+            Severity::Critical,
+            Confidence::Potential,
+            false,
+            None,
+        ),
+        f(
+            "C-low",
+            Severity::Low,
+            Confidence::Confirmed,
+            false,
+            Some(2.0),
+        ),
+        f(
+            "L-high-nokev",
+            Severity::High,
+            Confidence::Likely,
+            false,
+            Some(9.0),
+        ),
+        f(
+            "L-high-kev",
+            Severity::High,
+            Confidence::Likely,
+            true,
+            Some(7.0),
+        ),
+        f(
+            "L-high-kev-hi",
+            Severity::High,
+            Confidence::Likely,
+            true,
+            Some(8.0),
+        ),
+    ]);
+    let h = render(&eng("X"), &a);
+    let pos = |s: &str| h.find(&format!("<h3>{s}</h3>")).unwrap();
+    assert!(pos("L-high-kev-hi") < pos("L-high-kev"));
+    assert!(pos("L-high-kev") < pos("L-high-nokev"));
+    assert!(pos("L-high-nokev") < pos("C-low"));
+    assert!(
+        pos("C-low") < pos("P-crit"),
+        "potential comes after all firm findings"
+    );
+    let sep = h
+        .find("Potential \u{2014} needs confirmation</h2>")
+        .unwrap();
+    assert!(pos("C-low") < sep && sep < pos("P-crit"));
+}
+
+#[test]
+fn escapes_injected_markup() {
+    let mut bad = f(
+        "<script>alert(1)</script>",
+        Severity::High,
+        Confidence::Confirmed,
+        false,
+        None,
+    );
+    bad.finding.evidence = "<script>evil()</script>".into();
+    bad.finding.device_mac = "<img src=x onerror=1>".into();
+    bad.finding.cve_id = Some("CVE-1\"><script>".into());
+    let mut e = eng("<script>client</script>");
+    e.authorised_by = "<b>x</b>".into();
+    let mut au = audit();
+    au[0].sent = "<script>sent</script>".into();
+    let h = render_report(&e, &asm(vec![bad]), &au, "<v>", 0, 0);
+    assert!(!h.contains("<script"), "no raw script tag may appear");
+    assert!(!h.contains("<img"));
+    assert!(h.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+    assert!(h.contains("&lt;b&gt;x&lt;/b&gt;"));
+}
+
+#[test]
+fn resolved_findings_are_excluded() {
+    let mut r = f("Gone", Severity::High, Confidence::Confirmed, false, None);
+    r.state = "resolved".into();
+    let h = render(&eng("X"), &asm(vec![r]));
+    assert!(!h.contains("<h3>Gone</h3>"));
+}
+
+#[test]
+fn empty_report_renders() {
+    let h = render_report(&eng("X"), &asm(vec![]), &[], "0.1.0", 0, 0);
+    assert!(h.contains("</html>"));
+    assert!(h.contains("No findings in this category."));
+    assert!(h.contains("1970-01-01"));
+}

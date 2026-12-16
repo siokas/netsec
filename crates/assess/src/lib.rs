@@ -8,6 +8,7 @@ pub mod cvedb;
 pub mod engagement;
 pub mod error;
 pub mod gate;
+pub mod report;
 pub mod run;
 
 pub use audit::{AuditEntry, AuditLog};
@@ -15,6 +16,7 @@ pub use checks::{AssessFinding, Check, CheckCtx, Connector, builtin_checks};
 pub use engagement::{Engagement, EngagementState, Engagements};
 pub use error::AssessError;
 pub use gate::{DenyReason, GateDecision, NetworkContext, gate};
+pub use report::render_report;
 pub use run::{
     Assessment, Assessments, RanSet, RunProgress, RunSummary, StoredFinding, finding_key, merge,
     run_assessment, run_assessment_detailed,

@@ -1,0 +1,367 @@
+//! Client-facing BACKLOG assessment report: one self-contained HTML document.
+//!
+//! Pure function: returns a `String`, performs no I/O, references no external assets.
+//! Every dynamic value is HTML-escaped. No credential-like data exists in the inputs and none
+//! is rendered.
+
+use std::collections::BTreeMap;
+use std::fmt::Write;
+
+use netsec_proto::v1::Severity;
+
+use crate::audit::AuditEntry;
+use crate::cvedb::r#match::Confidence;
+use crate::engagement::Engagement;
+use crate::run::{Assessment, StoredFinding};
+
+/// Escape text for HTML element content and quoted attribute values.
+pub fn esc(s: &str) -> String {
+    let mut o = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => o.push_str("&amp;"),
+            '<' => o.push_str("&lt;"),
+            '>' => o.push_str("&gt;"),
+            '"' => o.push_str("&quot;"),
+            '\'' => o.push_str("&#39;"),
+            _ => o.push(c),
+        }
+    }
+    o
+}
+
+fn sev_name(s: Severity) -> &'static str {
+    match s {
+        Severity::Critical => "Critical",
+        Severity::High => "High",
+        Severity::Medium => "Medium",
+        Severity::Low => "Low",
+        Severity::Info => "Info",
+    }
+}
+
+fn conf_name(c: Confidence) -> &'static str {
+    match c {
+        Confidence::Confirmed => "Confirmed",
+        Confidence::Likely => "Likely",
+        Confidence::Potential => "Potential",
+    }
+}
+
+/// UTC civil date (YYYY-MM-DD) from epoch milliseconds.
+fn date(ms: i64) -> String {
+    let z = ms.div_euclid(86_400_000) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+fn datetime(ms: i64) -> String {
+    let s = ms.div_euclid(1000).rem_euclid(86_400);
+    format!(
+        "{} {:02}:{:02}:{:02} UTC",
+        date(ms),
+        s / 3600,
+        s % 3600 / 60,
+        s % 60
+    )
+}
+
+fn sort_findings(v: &mut [&StoredFinding]) {
+    v.sort_by(|a, b| {
+        let (a, b) = (&a.finding, &b.finding);
+        b.severity.cmp(&a.severity).then(b.kev.cmp(&a.kev)).then(
+            b.cvss
+                .unwrap_or(0.0)
+                .partial_cmp(&a.cvss.unwrap_or(0.0))
+                .unwrap_or(std::cmp::Ordering::Equal),
+        )
+    });
+}
+
+fn card(o: &mut String, sf: &StoredFinding) {
+    let f = &sf.finding;
+    let sev = sev_name(f.severity);
+    let _ = write!(
+        o,
+        "<article class=\"card sev-{}\"><header><span class=\"badge b-{}\">{}</span>",
+        sev.to_lowercase(),
+        sev.to_lowercase(),
+        sev
+    );
+    if f.kev {
+        o.push_str("<span class=\"badge kev\">KEV: known exploited</span>");
+    }
+    let _ = write!(
+        o,
+        "<span class=\"badge conf\">{}</span><h3>{}</h3></header><dl>",
+        conf_name(f.confidence),
+        esc(&f.title)
+    );
+    let mac = if f.device_mac.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", esc(&f.device_mac))
+    };
+    let _ = write!(o, "<dt>Device</dt><dd>{}{}</dd>", esc(&f.device_ip), mac);
+    if let Some(p) = f.port {
+        let _ = write!(o, "<dt>Port</dt><dd>{p}</dd>");
+    }
+    if let Some(id) = &f.cve_id {
+        let safe = !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+        if safe {
+            let _ = write!(
+                o,
+                "<dt>CVE</dt><dd><a href=\"https://nvd.nist.gov/vuln/detail/{0}\">{0}</a></dd>",
+                esc(id)
+            );
+        } else {
+            let _ = write!(o, "<dt>CVE</dt><dd>{}</dd>", esc(id));
+        }
+    }
+    if let Some(c) = f.cvss {
+        let _ = write!(o, "<dt>CVSS</dt><dd>{c:.1}</dd>");
+    }
+    let _ = write!(
+        o,
+        "<dt>Evidence</dt><dd><pre>{}</pre></dd><dt>Remediation</dt><dd>{}</dd>",
+        esc(&f.evidence),
+        esc(&f.remediation)
+    );
+    let mut src: Vec<String> = f.sources.iter().map(|s| esc(s)).collect();
+    if src.is_empty() {
+        src.push(esc(&f.check_id));
+    }
+    let _ = write!(
+        o,
+        "<dt>Checks</dt><dd>{}</dd></dl></article>",
+        src.join(", ")
+    );
+}
+
+fn section(o: &mut String, title: &str, intro: &str, items: &[&StoredFinding], cls: &str) {
+    let _ = write!(
+        o,
+        "<section class=\"{cls}\"><h2>{}</h2><p class=\"muted\">{}</p>",
+        esc(title),
+        esc(intro)
+    );
+    if items.is_empty() {
+        o.push_str("<p class=\"empty\">No findings in this category.</p>");
+    }
+    for sf in items {
+        card(o, sf);
+    }
+    o.push_str("</section>");
+}
+
+const CSS: &str = "\
+:root{--navy:#0b1730;--card:#132243;--line:#233559;--text:#e8edf7;--muted:#a9b6d1;--accent:#4da3ff}\
+*{box-sizing:border-box}\
+body{margin:0;background:var(--navy);color:var(--text);font-family:Inter,-apple-system,'Segoe UI',Roboto,sans-serif;line-height:1.55}\
+main{max-width:980px;margin:0 auto;padding:32px 24px 64px}\
+a{color:var(--accent)}\
+.wordmark{font-weight:800;letter-spacing:.18em;font-size:1.4rem}\
+h1{margin:.4em 0 .2em;font-size:1.9rem}h2{margin-top:2.2em;font-size:1.35rem}h3{margin:.5em 0;font-size:1.05rem}\
+.muted{color:var(--muted)}.empty{color:var(--muted);font-style:italic}\
+.card{background:var(--card);border:1px solid var(--line);border-top:4px solid var(--accent);border-radius:8px;padding:16px 20px;margin:16px 0;break-inside:avoid}\
+.sev-critical{border-top-color:#ff4d6a}.sev-high{border-top-color:#ff8a3d}.sev-medium{border-top-color:#f2c94c}.sev-low{border-top-color:#4da3ff}.sev-info{border-top-color:#8896b3}\
+.potential .card{border-style:dashed}\
+.badge{display:inline-block;padding:2px 10px;border-radius:999px;font-size:.78rem;font-weight:700;margin-right:6px;background:#2a3b63;color:var(--text)}\
+.b-critical{background:#ff4d6a;color:#1a0710}.b-high{background:#ff8a3d;color:#1f0f02}.b-medium{background:#f2c94c;color:#221b02}.b-low{background:#4da3ff;color:#02172e}\
+.kev{background:#fff;color:#a0001f}\
+dl{display:grid;grid-template-columns:110px 1fr;gap:6px 14px;margin:0}dt{color:var(--muted)}dd{margin:0}\
+pre{margin:0;white-space:pre-wrap;word-break:break-word;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.85rem;background:#0b1730;padding:8px;border-radius:6px}\
+table{width:100%;border-collapse:collapse;font-size:.85rem;margin-top:12px}th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);vertical-align:top;word-break:break-word}\
+.summary{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:12px;margin:16px 0}\
+.summary .card{margin:0;text-align:center}.summary .n{font-size:1.8rem;font-weight:800}\
+footer{margin-top:48px;border-top:1px solid var(--line);padding-top:12px;color:var(--muted);font-size:.85rem}\
+@page{size:A4;margin:18mm 14mm 22mm;@bottom-right{content:'Page ' counter(page) ' of ' counter(pages)}}\
+@media print{body{background:var(--navy);-webkit-print-color-adjust:exact;print-color-adjust:exact}}";
+
+/// Render the full report. `inventory_scanned_ms` is when the device inventory was last
+/// scanned; `now_ms` is the generation time.
+pub fn render_report(
+    eng: &Engagement,
+    a: &Assessment,
+    audit: &[AuditEntry],
+    tool_version: &str,
+    inventory_scanned_ms: i64,
+    now_ms: i64,
+) -> String {
+    let findings: Vec<&StoredFinding> = a
+        .findings
+        .iter()
+        .filter(|f| f.state != "resolved")
+        .collect();
+    let count_sev = |s: Severity| findings.iter().filter(|f| f.finding.severity == s).count();
+    let count_conf = |c: Confidence| {
+        findings
+            .iter()
+            .filter(|f| f.finding.confidence == c)
+            .count()
+    };
+    let kev = findings.iter().filter(|f| f.finding.kev).count();
+
+    let mut firm: Vec<&StoredFinding> = findings
+        .iter()
+        .copied()
+        .filter(|f| f.finding.confidence != Confidence::Potential)
+        .collect();
+    let mut potential: Vec<&StoredFinding> = findings
+        .iter()
+        .copied()
+        .filter(|f| f.finding.confidence == Confidence::Potential)
+        .collect();
+    sort_findings(&mut firm);
+    sort_findings(&mut potential);
+
+    let mut o = String::with_capacity(16 * 1024);
+    let _ = write!(
+        o,
+        "<!DOCTYPE html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\
+<title>Vulnerability assessment report - {}</title><style>{}</style></head><body><main>",
+        esc(&eng.client),
+        CSS
+    );
+    // The BACKLOG logo image is not embedded; this slot is for it.
+    o.push_str("<!-- logo slot: replace the text wordmark with the BACKLOG logo -->");
+    let _ = write!(
+        o,
+        "<header><div class=\"wordmark\">BACKLOG</div><h1>Vulnerability assessment report</h1>\
+<p><strong>Client:</strong> {}<br><strong>Report date:</strong> {}<br><strong>Engagement:</strong> {}</p></header>",
+        esc(&eng.client),
+        date(now_ms),
+        esc(&eng.id)
+    );
+
+    let scope: Vec<String> = eng.scope.iter().map(|n| esc(&n.to_string())).collect();
+    let note = eng
+        .authorisation_note
+        .as_deref()
+        .filter(|n| !n.is_empty())
+        .map(|n| format!(" Note: {}", esc(n)))
+        .unwrap_or_default();
+    let _ = write!(
+        o,
+        "<section class=\"card\"><h2>Authorisation</h2>\
+<p>This assessment was authorised by <strong>{}</strong> for the period {} to {}. \
+Testing was limited to the agreed scope: {}.{}</p></section>",
+        esc(&eng.authorised_by),
+        date(eng.starts_ms),
+        date(eng.ends_ms),
+        scope.join(", "),
+        note
+    );
+
+    let _ = write!(
+        o,
+        "<section><h2>Executive summary</h2><div class=\"summary\">"
+    );
+    for s in [
+        Severity::Critical,
+        Severity::High,
+        Severity::Medium,
+        Severity::Low,
+        Severity::Info,
+    ] {
+        let _ = write!(
+            o,
+            "<div class=\"card sev-{}\"><div class=\"n\">{}</div>{}</div>",
+            sev_name(s).to_lowercase(),
+            count_sev(s),
+            sev_name(s)
+        );
+    }
+    let _ = write!(
+        o,
+        "</div><p><strong>{}</strong> finding(s) in total, <strong>{}</strong> listed in the CISA Known Exploited Vulnerabilities catalogue (KEV). \
+Confirmed: {}, Likely: {}, Potential: {}.</p>",
+        findings.len(),
+        kev,
+        count_conf(Confidence::Confirmed),
+        count_conf(Confidence::Likely),
+        count_conf(Confidence::Potential)
+    );
+    let _ = write!(
+        o,
+        "<p class=\"muted\">Methodology: the device inventory was last scanned on {}. Checks were run \
+against that inventory by netsec {} between {} and {}. Only checks permitted by the engagement were sent.</p></section>",
+        datetime(inventory_scanned_ms),
+        esc(tool_version),
+        datetime(a.started_ms),
+        a.finished_ms
+            .map_or_else(|| "(not finished)".to_string(), datetime)
+    );
+
+    // Affected devices overview.
+    let mut devs: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+    for f in &findings {
+        *devs
+            .entry((&f.finding.device_ip, &f.finding.device_mac))
+            .or_default() += 1;
+    }
+    if !devs.is_empty() {
+        o.push_str("<section><h2>Affected devices</h2><table><tr><th>IP</th><th>MAC</th><th>Findings</th></tr>");
+        for ((ip, mac), n) in &devs {
+            let _ = write!(
+                o,
+                "<tr><td>{}</td><td>{}</td><td>{n}</td></tr>",
+                esc(ip),
+                esc(mac)
+            );
+        }
+        o.push_str("</table></section>");
+    }
+
+    section(
+        &mut o,
+        "Confirmed and likely findings",
+        "Findings verified directly or strongly indicated by the evidence.",
+        &firm,
+        "firm",
+    );
+    section(
+        &mut o,
+        "Potential \u{2014} needs confirmation",
+        "These findings are based on a version match only and have not been verified. Confirm before acting.",
+        &potential,
+        "potential",
+    );
+
+    let _ = write!(
+        o,
+        "<section><h2>Appendix: record of authorised activity</h2>\
+<p class=\"muted\">Every probe sent during this engagement ({}).</p>\
+<table><tr><th>Time</th><th>Target</th><th>Check</th><th>Intrusive</th><th>Engagement</th><th>Sent</th></tr>",
+        esc(&eng.id)
+    );
+    for e in audit {
+        let _ = write!(
+            o,
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            datetime(e.ts_ms),
+            esc(&e.target),
+            esc(&e.check_id),
+            if e.intrusive { "yes" } else { "no" },
+            esc(&e.engagement_id),
+            esc(&e.sent)
+        );
+    }
+    o.push_str("</table></section>");
+
+    let _ = write!(
+        o,
+        "<footer>BACKLOG I.K.E. - <a href=\"https://backlog.gr\">backlog.gr</a> - Confidential, prepared for {}. \
+Page numbers are added when printed.</footer></main></body></html>",
+        esc(&eng.client)
+    );
+    o
+}
