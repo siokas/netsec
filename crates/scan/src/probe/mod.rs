@@ -14,7 +14,7 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::{Instant, timeout, timeout_at};
 
@@ -196,9 +196,60 @@ async fn probe_smb(ip: IpAddr, port: u16) -> Option<SmbInfo> {
     Some(smb)
 }
 
-async fn probe_rdp(ip: IpAddr, port: u16) -> Option<RdpProto> {
-    // Task 6: when the selected protocol is TLS or NLA, record the certificate too.
-    parse_rdp(&exchange(ip, port, &rdp_request()).await)
+/// RDP negotiation. When the server selects TLS or NLA the same connection carries on with the
+/// TLS handshake, so the certificate is recorded too.
+async fn probe_rdp(ip: IpAddr, port: u16) -> Option<(RdpProto, Option<TlsInfo>)> {
+    let end = Instant::now() + PROBE_DEADLINE;
+    let left = || end.saturating_duration_since(Instant::now());
+    let mut s = connect(ip, port, left()).await?;
+    if !matches!(
+        timeout(left(), s.write_all(&rdp_request())).await,
+        Ok(Ok(()))
+    ) {
+        return None;
+    }
+    let resp = read_until(&mut s, MAX_READ, left(), Some(IDLE)).await;
+    let proto = parse_rdp(&resp)?;
+    let tls = match proto {
+        RdpProto::Tls | RdpProto::Nla => tls::probe(s, None).await.map(|(info, _)| info),
+        RdpProto::Standard => None,
+    };
+    Some((proto, tls))
+}
+
+/// A TLS record header: alert (0x15) or handshake (0x16), version major 3.
+fn looks_like_tls(resp: &[u8]) -> bool {
+    matches!(resp, [0x15 | 0x16, 3, ..])
+}
+
+/// The HTTP `GET` over an established TLS stream, within its own [`PROBE_DEADLINE`].
+async fn https_get<S: AsyncRead + AsyncWrite + Unpin>(s: &mut S, ip: IpAddr) -> Option<HttpInfo> {
+    let end = Instant::now() + PROBE_DEADLINE;
+    let left = || end.saturating_duration_since(Instant::now());
+    if !matches!(
+        timeout(left(), s.write_all(&http_request(ip))).await,
+        Ok(Ok(()))
+    ) {
+        return None;
+    }
+    parse_http(&read_until(s, MAX_READ, left(), Some(IDLE)).await)
+}
+
+/// A fresh connection: TLS handshake (certificate recorded, no SNI), then optionally the HTTP
+/// `GET` over TLS.
+async fn probe_tls(ip: IpAddr, port: u16, get: bool) -> (Option<TlsInfo>, Option<HttpInfo>) {
+    let Some(s) = connect(ip, port, PROBE_DEADLINE).await else {
+        return (None, None);
+    };
+    let Some((info, mut stream)) = tls::probe(s, None).await else {
+        return (None, None);
+    };
+    let http = if get {
+        https_get(&mut stream, ip).await
+    } else {
+        None
+    };
+    (Some(info), http)
 }
 
 async fn probe_redis(ip: IpAddr, port: u16) -> Option<RedisAuth> {
@@ -210,9 +261,13 @@ pub async fn inspect_port(ip: IpAddr, port: u16) -> PortInfo {
     let plan = plan(port);
     let mut info = PortInfo::new(port);
     if plan.tls {
-        // Task 6: tls::probe(ip, port) fills `info.tls`; HTTPS then gets the HTTP probe over TLS.
-        // No plaintext bytes are sent to these ports here.
-        if matches!(port, 443 | 8443 | 9443) {
+        // No plaintext bytes are sent to these ports: handshake first, and on the HTTPS ports
+        // the HTTP `GET` goes over the TLS stream.
+        let https = matches!(port, 443 | 8443 | 9443);
+        let (tls, http) = probe_tls(ip, port, https).await;
+        info.tls = tls;
+        info.http = http;
+        if https {
             info.service = Service::Https;
         }
         return info;
@@ -225,9 +280,10 @@ pub async fn inspect_port(ip: IpAddr, port: u16) -> PortInfo {
         return info;
     }
     if plan.rdp {
-        if let Some(p) = probe_rdp(ip, port).await {
+        if let Some((p, tls)) = probe_rdp(ip, port).await {
             info.service = Service::Rdp;
             info.rdp = Some(p);
+            info.tls = tls;
         }
         return info;
     }
@@ -261,13 +317,18 @@ pub async fn inspect_port(ip: IpAddr, port: u16) -> PortInfo {
         && (banner.is_empty() || (service == Service::Unknown && HTTP_PORTS.contains(&port)));
     if want_http {
         let resp = exchange(ip, port, &http_request(ip)).await;
-        if let Some(h) = parse_http(&resp) {
+        if looks_like_tls(&resp) {
+            // A TLS alert or handshake answered the plaintext GET: HTTPS on an unusual port.
+            let (tls, http) = probe_tls(ip, port, true).await;
+            info.service = Service::Https;
+            info.tls = tls;
+            info.http = http;
+        } else if let Some(h) = parse_http(&resp) {
             if info.service == Service::Unknown {
                 info.service = Service::Http;
             }
             info.http = Some(h);
         }
-        // Task 6: a TLS alert here means an HTTPS port on a non-standard number; run tls::probe.
     }
     info
 }
@@ -480,5 +541,101 @@ mod tests {
         let (got, rest) = rx.await.unwrap();
         assert_eq!(got, b"PING\r\n");
         assert!(rest.is_empty());
+    }
+
+    /// TLS server on loopback: answers every request with a small HTTP page. `rdp` makes it
+    /// speak the X.224 negotiation first, selecting TLS.
+    async fn tls_web_server(rdp: bool) -> (u16, tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>) {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let acc = tls::tests::acceptor();
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = l.accept().await.unwrap();
+                let acc = acc.clone();
+                let tx = tx.clone();
+                tokio::spawn(async move {
+                    if rdp {
+                        let mut req = [0u8; 19];
+                        s.read_exact(&mut req).await.unwrap();
+                        s.write_all(&[
+                            3, 0, 0, 0x13, 0x0e, 0xd0, 0, 0, 0x12, 0x34, 0, 2, 0, 8, 0, 1, 0, 0, 0,
+                        ])
+                        .await
+                        .unwrap();
+                    }
+                    let Ok(mut t) = acc.accept(s).await else {
+                        return;
+                    };
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 512];
+                    while !req.ends_with(b"\r\n\r\n") {
+                        match t.read(&mut buf).await {
+                            Ok(n) if n > 0 => req.extend_from_slice(&buf[..n]),
+                            _ => return,
+                        }
+                    }
+                    let _ = tx.send(req);
+                    let _ = t
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nServer: tls-tiny\r\n\r\n<title>Secure</title>",
+                        )
+                        .await;
+                    let _ = t.shutdown().await;
+                });
+            }
+        });
+        (port, rx)
+    }
+
+    #[tokio::test]
+    async fn https_probe_sends_get_over_tls() {
+        let (port, mut rx) = tls_web_server(false).await;
+        let (tls, http) = probe_tls(LO, port, true).await;
+        let tls = tls.unwrap();
+        assert_eq!(tls.version, "TLSv1_3");
+        assert_eq!(tls.subject, "CN=netsec-test");
+        assert_eq!(
+            rx.recv().await.unwrap(),
+            b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nUser-Agent: netsec\r\nConnection: close\r\n\r\n"
+        );
+        let h = http.unwrap();
+        assert_eq!((h.status, h.title.as_deref()), (200, Some("Secure")));
+    }
+
+    #[tokio::test]
+    async fn tls_without_get_sends_no_request() {
+        let (port, mut rx) = tls_web_server(false).await;
+        let (tls, http) = probe_tls(LO, port, false).await;
+        assert!(tls.is_some() && http.is_none());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn http_port_that_speaks_tls_becomes_https() {
+        let (port, _rx) = tls_web_server(false).await;
+        // A random loopback port gets the default plan: banner wait, plaintext GET, then TLS.
+        let info = inspect_port(LO, port).await;
+        assert_eq!(info.service, Service::Https);
+        assert_eq!(info.tls.unwrap().sha256.len(), 64);
+        assert_eq!(info.http.unwrap().title.as_deref(), Some("Secure"));
+    }
+
+    #[tokio::test]
+    async fn rdp_tls_records_certificate() {
+        let (port, _rx) = tls_web_server(true).await;
+        let (proto, tls) = probe_rdp(LO, port).await.unwrap();
+        assert_eq!(proto, RdpProto::Tls);
+        assert_eq!(tls.unwrap().subject, "CN=netsec-test");
+    }
+
+    #[tokio::test]
+    async fn is_tls_record_detection() {
+        assert!(looks_like_tls(&[0x15, 3, 3, 0, 2, 2, 40]));
+        assert!(looks_like_tls(&[0x16, 3, 1]));
+        assert!(!looks_like_tls(b"HTTP/1.1 200"));
+        assert!(!looks_like_tls(&[0x15]));
+        assert!(!looks_like_tls(&[0x15, 2]));
     }
 }
