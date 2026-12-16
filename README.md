@@ -103,7 +103,9 @@ The DNS page runs a small forwarding resolver inside `netsecd`. It is **off unti
 
 **If netsecd stops.** The daemon removes the entry before it stops anything else. If it crashes or is killed, configd drops the entry together with the daemon's session, and DNS goes back to the network's own servers. In a test this took less than 2 seconds. After a crash or power loss the next start raises the alert "DNS protection was off" (key `dns:gap`, severity medium), based on the marker file `/usr/local/var/netsec/resolver.marker`.
 
-**Where queries go.** The resolver listens on `127.0.0.1:53` (UDP and TCP) only. It forwards to the DNS servers the network gave this Mac on its primary interface: IPv4 first (the primary service first), then IPv6, including link-local addresses. There is no built-in fallback server. If the network offers none, queries get SERVFAIL at once and the page says "no DNS servers on this network". The servers are polled every 2 seconds, so a network change is picked up within a few seconds. If port 53 is already taken by another program, the resolver stays off, says why, and leaves your DNS untouched.
+**Where queries go.** The resolver listens on `127.0.0.1:53` (UDP and TCP) only. It forwards to the DNS servers this Mac uses on its primary interface: IPv4 first (the primary service first), then IPv6, including link-local addresses. DNS servers you set by hand in System Settings take the place of the ones the network gave (DHCP), as macOS does; the daemon only reads those settings and never changes them. There is no built-in fallback server. The servers are polled every 2 seconds, so a network change is picked up within a few seconds.
+
+**When the resolver cannot do its job.** If no DNS servers are found, the daemon takes its entry out again, so DNS goes straight to the network (which then has none to offer either), and the page says "no DNS servers found; DNS goes straight to the network". The resolver stays turned on and puts the entry back as soon as servers appear. If the resolver cannot start (port 53 is already taken by another program, or the configd session fails), it leaves your DNS untouched, says why, and tries again after 5 seconds and then every 30 seconds until it starts or you turn it off. The same retry follows a resolver that stopped on its own.
 
 **What is logged.** Every query: time, name, type, answer, which server answered and how long it took. The log lives in memory only, holds the last 10,000 queries (`dns.log_len`) and is gone when the daemon stops. A query is attributed to an app when a connection to one of its answers follows within 2 seconds, so the app is a good guess, not a certainty. The daemon raises its open-file limit at start (or lowers `dns.max_in_flight` to fit) so a burst of queries cannot run it out of file descriptors.
 
@@ -114,6 +116,7 @@ The DNS page runs a small forwarding resolver inside `netsecd`. It is **off unti
 **Limits.**
 - Apps that use their own DNS or DNS over HTTPS, and iCloud Private Relay, do not use the system resolver, so they bypass it.
 - A VPN with split DNS uses the same kind of configd entry. It was not tested together with the resolver.
+- Full-tunnel VPNs and DNS settings profiles (encrypted DNS: DoH or DoT set by a configuration profile or an app) were not tested. While the resolver is on, queries may go to the local network's DNS servers instead of the VPN's or the encrypted resolver. On such setups, turn the resolver off until this has been tested.
 - `[::1]` is not used: macOS does not advertise it for this entry, so only `127.0.0.1` is bound.
 - The Devices scanner's reverse DNS keeps using the network's own servers, not the resolver.
 - The status shows the upstream servers but not the network's name.
@@ -227,7 +230,7 @@ make verify-removed
 3. Releases a leftover pf token from `/var/run/netsecd.pftoken`, if one exists (`pfctl -X <token>`, only when the file holds a plain number).
 4. Deletes every path in the install table above, including the configuration, your rules, the device inventory, the resolver choice, `/usr/local/var/netsec` and the logs. The DNS override itself needs no cleanup: it exists only in the memory of the running daemon's configd session.
 
-`verify-removed` checks each one, checks that `scutil --dns` lists no `127.0.0.1` resolver, and prints `netsec is fully removed.` when nothing is left.
+`verify-removed` checks each one, checks that netsec's own DNS entry `State:/Network/Service/netsec/DNS` is gone (a failed `scutil` read counts as a failure, not as clean), and prints `netsec is fully removed.` when nothing is left.
 
 To check by hand:
 
@@ -238,7 +241,7 @@ ls /usr/local/libexec/netsecd /usr/local/etc/netsec /var/log/netsec \
    /Library/LaunchDaemons/com.netsec.daemon.plist /var/run/netsecd.sock \
    /var/run/netsecd.pftoken /Applications/Netsec.app   # "No such file or directory" for each
 ls /usr/local/var/netsec                         # "No such file or directory"
-scutil --dns | grep -c 127.0.0.1                 # 0
+echo "show State:/Network/Service/netsec/DNS" | scutil   # "No such key"
 sudo pfctl -a com.apple/netsec -s rules          # no output
 sudo pfctl -s References                         # no token owned by netsecd
 ```
@@ -253,7 +256,7 @@ One trace stays outside this list. macOS keeps a record of past background items
 
 ## Security notes
 
-- The DNS resolver binds `127.0.0.1` only, so other machines on the network cannot use it. It sends queries only to the DNS servers the network gave this Mac, and never to a server it picked itself.
+- The DNS resolver binds `127.0.0.1` only, so other machines on the network cannot use it. It sends queries only to the DNS servers the network gave this Mac (or the ones you set by hand in System Settings), and never to a server it picked itself.
 - Only root and the configured user can connect. The socket is mode 0600 and owned by that user, and every connection's peer uid is checked again (`getpeereid`).
 - Frames are limited to 1 MiB. The handshake must finish within 2 s. Requests are rate limited, unknown fields are rejected, every value is range-checked, and a client that sends too many invalid requests is disconnected.
 - The daemon never runs a shell or an external program. Nothing taken from packet data reaches a process, a path or a log format string. Hostnames from packets are checked against a strict character set.

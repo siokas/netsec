@@ -20,6 +20,7 @@ SOCKET     := /var/run/netsecd.sock
 APP_DST    := /Applications/Netsec.app
 PF_ANCHOR  := com.apple/netsec
 PF_TOKEN   := /var/run/netsecd.pftoken
+DNS_KEY    := State:/Network/Service/netsec/DNS
 
 BUILD      := build
 CARGO      := cargo
@@ -159,7 +160,9 @@ verify-removed: ## Check that nothing netsec installed is left behind
 		if [ -e $$p ]; then echo "still present: $$p"; ok=0; fi; done; \
 	if launchctl print system/$(LABEL) >/dev/null 2>&1; then echo "still loaded: $(LABEL)"; ok=0; fi; \
 	if pgrep -x netsecd >/dev/null; then echo "still running: netsecd"; ok=0; fi; \
-	if scutil --dns 2>/dev/null | grep -q '127\.0\.0\.1'; then echo "a DNS resolver at 127.0.0.1 is still listed (scutil --dns)"; ok=0; fi; \
+	dnskey=$$(echo "show $(DNS_KEY)" | scutil 2>&1); rc=$$?; \
+	if [ $$rc -ne 0 ] || [ -z "$$dnskey" ]; then echo "cannot read $(DNS_KEY): scutil failed"; ok=0; \
+	elif ! grep -q 'No such key' <<<"$$dnskey"; then echo "netsec's DNS override is still present: $(DNS_KEY)"; ok=0; fi; \
 	rules=$$(sudo -n pfctl -a $(PF_ANCHOR) -s rules 2>/dev/null); \
 	if [ -n "$$rules" ]; then echo "pf anchor $(PF_ANCHOR) still has rules"; ok=0; fi; \
 	[ $$ok = 1 ] && echo "netsec is fully removed." || exit 1

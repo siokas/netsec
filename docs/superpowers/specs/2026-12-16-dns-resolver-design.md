@@ -104,6 +104,7 @@ The outcome is written into section 11 of this document.
 
 - The DNS manager owns the dynamic-store session and the override entry (mechanism from the spike).
 - It watches configd for changes to the primary service and its DNS servers. On a change it updates the upstream list, and re-adds the override if the key layout changed. A network with no DNS servers leaves the resolver running with an empty upstream list (all queries SERVFAIL, status says "no DNS servers on this network").
+- *Changed after the final review: see §12 (an empty server list now fails open, and a failed start is retried).*
 - Clean shutdown: remove the override first, then stop the resolver.
 - Crash or kill: configd removes the entry on its own (proven by the spike).
 - **Gap alert.** At start, if the previous run did not shut down cleanly while the resolver was on (a marker file under `/usr/local/var/netsec/`, so it survives a reboot or kernel panic; removed on clean shutdown and by `make uninstall`), raise one alert: "DNS protection was off" with the time of the last heartbeat and the time it came back. A heartbeat timestamp is written to the marker at most once a minute.
@@ -221,3 +222,11 @@ Run with a throwaway probe (plan `docs/superpowers/plans/2026-12-16-dns-override
 - **Loopback address.** The override advertises `127.0.0.1` only. Binding `[::1]:53` as well (Goal 1) is harmless but unused unless also advertised; the builder decides whether to keep it.
 - **Device scanner (7.6).** It takes its servers from the same per-service source, since `/etc/resolv.conf` shows `127.0.0.1` while the override is on.
 - **configd pick-up delay.** configd did not list a new `/etc/resolver` file immediately but did within 5 s (not measured more finely). Goal 3's "within a few seconds" stands; the network-change watch should expect such delays and not treat one stale read as final.
+
+## 12. Changes after final review (2026-12-16)
+
+These override the sections named.
+
+- **Empty server list fails open (replaces the last sentence of 7.4's second bullet).** When the selected upstream list is empty while the resolver is turned on, the override is taken off first (the forwarder stays bound), `enabled` stays true, and the status is `active: false` with the message "no DNS servers found; DNS goes straight to the network". The marker is removed while the override is off. When servers appear again, the override is added back and the message clears.
+- **A failed start is retried (adds to 7.4).** While the resolver is turned on but not running, because activation failed (port 53 busy, configd session error or the session ending before its first server list) or the resolver stopped on its own, the daemon tries again after 5 seconds and then every 30 seconds. Turning the resolver off stops the retries.
+- **Servers set by hand (adds to §11's upstream rule).** `Setup:/Network/Service/<id>/DNS` is read (never written); a non-empty `ServerAddresses` there replaces the service's `State:` servers, as configd's IPMonitor does.
