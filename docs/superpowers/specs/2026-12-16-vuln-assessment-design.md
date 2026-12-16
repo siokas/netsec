@@ -10,8 +10,9 @@ It is deliberately read-only: it never logs in and never sends a payload.
 
 Phase 6 turns that inventory into a **vulnerability assessment**: it matches
 the detected services against a local database of known vulnerabilities
-(CVEs), runs active checks that need authorisation (default-credential
-tests, safe active verification), and produces a **client-facing report**.
+(CVEs), detects default-credential exposure and runs safe active
+verification under authorisation, and produces a **client-facing report**.
+netsec never attempts a login and ships no credential-attack or exploit code.
 
 BACKLOG uses this for paid assessments on clients' networks and on its own
 office. The report goes to a client, so it is BACKLOG-branded, has an
@@ -39,8 +40,14 @@ when opted in for that engagement.
 4. The built-in checks:
    - **Version → CVE** matching against the local database (passive: uses
      only what Phase 3 already gathered).
-   - **Default-credential** tests on routers, printers, cameras and similar
-     (intrusive; opt-in).
+   - **Default-credential exposure detection** (no login): flag a device as
+     likely exposed to default credentials from what the safe probes already
+     show — a login surface present (HTTP auth or a password form) on a
+     product/version known to ship with factory defaults, or a service that
+     requires no authentication at all. netsec does **not** attempt a login.
+     (User decision, 2026-12-17: detect, don't log in. Active credential
+     login is left as a documented plugin point BACKLOG supplies per
+     engagement; it does not ship built-in.)
    - **Safe active verification**: confirm a service behaves consistently
      with a vulnerable version, without delivering a payload that could
      take it down (intrusive; opt-in).
@@ -174,7 +181,7 @@ check ran within its authorisation.
 
 ```
 trait Check {
-    fn id(&self) -> &'static str;          // "cve.match", "cred.default.http", ...
+    fn id(&self) -> &'static str;          // "cve.match", "cred.exposure", "verify.http.unauth", ...
     fn severity_hint(&self) -> Severity;   // may be overridden per finding
     fn intrusive(&self) -> bool;
     fn sends(&self) -> &'static str;        // human description for the gate/audit
@@ -209,11 +216,13 @@ snapshot, asks each check `applies`, runs the gate, and runs the check.
 
 Built-in checks:
 - `cve.match` (passive) — version→CVE from the local DB.
-- `cred.default.http`, `cred.default.ssh`, `cred.default.ftp`,
-  `cred.default.telnet`, `cred.snmp.community` (intrusive) — a **small,
-  curated list** of vendor factory defaults; stops on first success per
-  service; backs off on lockout-style responses. Never a password list the
-  user supplies here (that is brute force, out of scope).
+- `cred.exposure` (passive, no login) — from the existing device/port
+  inventory only: flags a port whose product/version is on a **small,
+  curated known-default-shipping list** AND that presents a login surface
+  (HTTP `auth_scheme`/`password_form`), or a service exposed with no
+  authentication. It sends no new traffic and attempts no login; the finding
+  reads "potential — verify default credentials manually". Active login is a
+  documented plugin point, not shipped.
 - `verify.*` (intrusive, safe) — confirm a version/behaviour without a
   destructive payload (e.g. an unauthenticated endpoint returns the
   expected 200, a banner matches a build). Each states exactly what it
@@ -249,12 +258,12 @@ Built-in checks:
   CPE version range contains the detected version.
 - Match is **fuzzy** — product-name and version parsing are best-effort —
   so every CVE finding carries a **confidence**: `confirmed` (an active
-  `verify.*` or default-credential check proved it), `likely`, or
+  `verify.*` check proved it), `likely`, or
   `potential`. The report groups unconfirmed findings under "potential —
   needs confirmation". A KEV CVE is flagged regardless of confidence.
 - **How an active check raises confidence (settles the finding contract).**
   A CVE finding is keyed by `(device, port, cve_id)`, not by `check_id`, so
-  a later `verify.*` or `cred.default.*` result that proves the same CVE
+  a later `verify.*` result that proves the same CVE
   does not create a second row: it raises that finding's `confidence` to
   `confirmed` in place, appends its evidence, and adds its id to the
   finding's `sources` list (the check ids that contributed). A pure
@@ -401,9 +410,9 @@ logged, never echoed in status, never written to the report.
   refused; the matching in-scope case allowed; an audit line written.
 - NVD/KEV parsing against small recorded JSON fixtures (no live network in
   tests).
-- Default-credential check: against a fake service; stops on first
-  success; backs off on lockout; writes an audit line; never records the
-  value.
+- cred.exposure detection: against fixture device/port data only (no
+  network, no login); flags a known-default product with a login surface;
+  writes an audit line that records no credential value.
 - Report generator: golden HTML for a small fixture engagement; asserts the
   authorisation record and the "potential" grouping appear.
 - Swift: the model (finding merge, confidence grouping, run state) and
@@ -414,17 +423,13 @@ logged, never echoed in status, never written to the report.
 - The engagement gate is the core control, enforced in the daemon. Active
   traffic is impossible without an active, in-scope, in-window engagement;
   intrusive checks additionally require per-engagement opt-in.
-- netsec ships **no weaponised exploit modules**. The intrusive tier is
-  default-credential testing and safe verification, each declaring what it
-  sends. The plugin model can host user-authored checks per engagement.
+- netsec ships **no weaponised exploit modules** and **no credential-login code**. The active tier is safe verification only (re-probe, no payload, no login); default-credential risk is detected from existing probe data, never by logging in. The plugin model can host user-authored checks (including active credential checks) per engagement.
 - Every active check is audited (append-only, root-only), so there is a
   record of exactly what was sent to whom and under which authorisation.
   The report's appendix is built from this log.
 - The CVE update downloads public feeds only; no scan or client data
   leaves the Mac. The optional NVD API key is treated as a secret.
-- Default-credential checks can lock accounts; the app warns, the check
-  backs off, and these run only when opted in. The report states that the
-  assessment was authorised and lists what ran.
+- netsec performs no logins, so it cannot lock accounts. The report states that the assessment was authorised and lists what ran (from the audit log).
 - Removal: `make uninstall` already removes `CONF_DIR` and `VAR_DIR`, which
   now also hold `engagements.json`, `assessments.json`, `cve.db` and
   `assess-audit.log`. The removal checklist gains a line for the CVE DB and
@@ -449,8 +454,7 @@ logged, never echoed in status, never written to the report.
   `lastModStartDate` bookkeeping.
 - The CPE normalisation table (product/vendor aliases) and version-compare
   rules; start small and precise over broad and noisy.
-- The curated default-credential list (vendors/defaults) and the
-  lockout-backoff heuristics per protocol.
+- The curated known-default-shipping product list for cred.exposure detection.
 - The exact HTML/CSS of the branded report, within BACKLOG style, and the
   SVG-logo slot.
 - Report delivery over IPC: chunked on the `assess` topic vs. a fixed

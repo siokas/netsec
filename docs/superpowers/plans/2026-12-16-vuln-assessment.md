@@ -29,7 +29,7 @@
 2. **CVE version-range edges** — `version_in_range` must get inclusive/exclusive start and end right, and unparyseable versions must not match everything. Tested in Task 3.
 3. **Root daemon writing a client-chosen path** — the daemon must never take a destination path; the report crosses IPC as content and the app writes it. Tested in Tasks 8/9 (no `path` field on report messages) and asserted in Task 7 (generator returns a String).
 4. **Malformed/huge feed JSON on update** — a bad or partial NVD/KEV payload must leave the existing DB untouched and surface an error, not panic or half-write. Tested in Task 2.
-5. **Credential value leakage** — a default-credential check must never write the tried or found credential value to the audit log, the finding evidence, status, or the report. Tested in Task 5.
+5. **No login / credential value leakage** — the `cred.exposure` check must never open a connection or attempt a login, and no credential value may ever appear in the audit log, a finding's evidence, status, or the report. Tested in Task 5.
 
 ---
 
@@ -140,14 +140,14 @@
   - `AssessFinding { check_id:String, port:Option<u16>, severity:Severity, title:String, evidence:String, remediation:String, device_ip:String, device_mac:String, cve_id:Option<String>, cvss:Option<f32>, kev:bool, confidence:Confidence, sources:Vec<String> }`.
   - `fn builtin_checks()->Vec<Box<dyn Check>>`.
   - `AuditLog { path:PathBuf }`: `append(&self, e:&AuditEntry)->Result<(),AssessError>` (append-only, 0600); `AuditEntry { ts_ms:i64, engagement_id:String, target:String, check_id:String, intrusive:bool, sent:String }`; `fn read_all(path:&Path)->Result<Vec<AuditEntry>,AssessError>`.
-- Produces check ids: passive `cve.match`; intrusive `cred.default.http`, `cred.default.ssh`, `cred.default.ftp`, `cred.default.telnet`, `cred.snmp.community`, and `verify.http.unauth`, `verify.banner`.
+- Produces check ids: passive `cve.match`; passive `cred.exposure` (detection only, no login — see the controller re-scope 2026-12-17); intrusive-but-safe `verify.http.unauth`, `verify.banner` (re-probe, no payload, no login). No `cred.default.*` login checks ship.
 
 - [ ] **Step 1: Write failing tests:**
   - `cve_match_check`: a `DeviceDetail`/`PortDetail` with product+version matching a seeded store → `cve.match` returns a finding with `cve_id` set, `confidence==Potential`, `kev` from the store; `intrusive()==false`, `sends()` non-empty.
-  - `cred_default_against_fake`: a `cred.default.*` check against a fake connector that accepts a known default → one finding; the found credential value appears **nowhere** in the finding (`title/evidence`) nor in the `AuditEntry.sent`; stops after first success; a fake that returns lockout → check backs off and reports no finding. `intrusive()==true`.
+  - `cred_exposure_detects_no_login`: a `cred.exposure` check against fixture `DeviceDetail`/`PortDetail` where a known-default-shipping product presents a login surface (http `auth_scheme`/`password_form`) → one finding reading "verify default credentials manually"; `intrusive()==false`; it opens no connection (no connector call) and the `AuditEntry.sent` contains no credential value; a port with no login surface / not on the list → no finding.
   - `verify_does_not_emit_finding`: a `verify.*` check returns `Vec` whose entries have `cve_id==Some` and are marked for confidence raise (the run links them; the verify check sets `confidence=Confirmed` and `sources=[self.id()]`, empty title — the merge in T6 folds it).
   - `audit_appends`: two `append` calls then `read_all` returns both in order; the file is 0600; a `sent` string never contains a password placeholder token the test passes in.
-- [ ] **Step 2: Run, verify fail. Step 3: Implement.** `builtin_checks` registers all. `cve.match` uses `match_cves` on `port.version`. `cred.default.*` use a small curated vendor/default table; connect via `CheckCtx.connector`; stop on first success; detect lockout-style responses and back off; write an `AuditEntry` whose `sent` names the attempt type (e.g. "HTTP basic-auth default creds") with **no values**. `verify.*` re-probe through the connector and, on confirmation, emit a finding carrying the `cve_id` with `confidence=Confirmed`.
+- [ ] **Step 2: Run, verify fail. Step 3: Implement.** `builtin_checks` registers all. `cve.match` uses `match_cves` on `port.version`. `cred.exposure` is passive: from the existing `DeviceDetail`/`PortDetail` only, flag a port whose product/version is on a small curated known-default-shipping list AND that presents a login surface (or a no-auth service); it opens no connection and attempts no login; write an `AuditEntry` whose `sent` names what was inspected (e.g. "inspected HTTP auth surface") with **no credential values**. `verify.*` re-probe through the connector (safe GET/banner read, no payload, no login) and, on confirmation, emit a finding carrying the `cve_id` with `confidence=Confirmed`.
 - [ ] **Step 4: pass. Step 5: `clippy`; Commit.**
 
 ---
