@@ -44,20 +44,20 @@ pub fn identify_banner(b: &[u8]) -> (Service, Option<String>) {
     if line.starts_with(b"HTTP/") {
         return (Service::Http, None);
     }
-    if let Some(rest) = line.strip_prefix(b"220") {
-        if rest.is_empty() || rest[0] == b' ' || rest[0] == b'-' {
-            let text = rest.get(1..).unwrap_or(&[]).trim_ascii();
-            let svc = if text.to_ascii_lowercase().windows(4).any(|w| w == b"smtp") {
-                Service::Smtp
-            } else {
-                Service::Ftp
-            };
-            let text = text
-                .strip_prefix(b"(")
-                .and_then(|t| t.strip_suffix(b")"))
-                .unwrap_or(text);
-            return (svc, version(text));
-        }
+    if let Some(rest) = line.strip_prefix(b"220")
+        && (rest.is_empty() || rest[0] == b' ' || rest[0] == b'-')
+    {
+        let text = rest.get(1..).unwrap_or(&[]).trim_ascii();
+        let svc = if text.to_ascii_lowercase().windows(4).any(|w| w == b"smtp") {
+            Service::Smtp
+        } else {
+            Service::Ftp
+        };
+        let text = text
+            .strip_prefix(b"(")
+            .and_then(|t| t.strip_suffix(b")"))
+            .unwrap_or(text);
+        return (svc, version(text));
     }
     if let Some(rest) = line.strip_prefix(b"+OK") {
         return (Service::Pop3, version(rest));
