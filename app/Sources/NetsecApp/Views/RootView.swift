@@ -59,6 +59,10 @@ struct RootView: View {
         .onChange(of: router.scanRequest) { _, request in
             if request != nil { selection = .devices }
         }
+        // A host in the Apps inspector opens its flow in Live Flows.
+        .onChange(of: router.focusFlow) { _, id in
+            if id != nil { selection = .flows }
+        }
         // A reconnected daemon may have scanning back on.
         .onChange(of: store.client.state.isConnected) { router.scanRefused = false }
         .onChange(of: devicesNetwork, initial: true) { _, key in router.devicesNetworkKey = key }

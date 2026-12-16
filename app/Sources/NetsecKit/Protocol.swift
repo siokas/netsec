@@ -78,6 +78,14 @@ public struct AppRef: Codable, Sendable, Hashable {
     public var bundlePath: String?
     public var signing: Signing
     public var details: ProcessDetails?
+
+    /// The key the daemon groups this app's stats under (`AppStats.key`).
+    /// Mirrors crates/daemon/src/convert.rs `app_key`: signing ID when the
+    /// signature is valid, else the executable path, else the name.
+    public var statsKey: String {
+        if signing.status == .valid, let id = signing.signingId { return id }
+        return exePath ?? name
+    }
 }
 
 public struct ProcessDetails: Codable, Sendable, Hashable {

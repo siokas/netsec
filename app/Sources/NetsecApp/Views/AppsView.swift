@@ -6,6 +6,7 @@ struct AppsView: View {
     @Environment(NetworkStore.self) private var store
     @State private var sortOrder = [KeyPathComparator(\AppStats.totalBytes, order: .reverse)]
     @State private var selection: Set<String> = []
+    @SceneStorage("apps.inspector") private var showInspector = true
 
     private var apps: [AppStats] { store.apps.values.sorted(using: sortOrder) }
 
@@ -31,6 +32,29 @@ struct AppsView: View {
             }
         }
         .navigationTitle("Apps")
+        .toolbar {
+            ToolbarItem {
+                Button {
+                    showInspector.toggle()
+                } label: {
+                    Label("Details", systemImage: "sidebar.trailing")
+                }
+                .help("Show or hide app details")
+            }
+        }
+        .inspector(isPresented: $showInspector) {
+            Group {
+                if selection.count == 1, let key = selection.first, let stats = store.apps[key] {
+                    AppInspector(stats: stats)
+                } else {
+                    ContentUnavailableView(
+                        selection.count > 1 ? "\(selection.count) Apps Selected" : "No App Selected",
+                        systemImage: "square.grid.2x2"
+                    )
+                }
+            }
+            .inspectorColumnWidth(min: 260, ideal: 320, max: 460)
+        }
     }
 
     private func appsTable(_ apps: [AppStats]) -> some View {
