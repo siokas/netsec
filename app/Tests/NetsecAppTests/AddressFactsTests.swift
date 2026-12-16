@@ -20,6 +20,9 @@ import Testing
         ("172.32.0.1", .publicNet),
         ("::ffff:192.168.1.5", .privateNet),
         ("::ffff:8.8.8.8", .publicNet),
+        ("0.0.0.0", .unspecified),
+        ("0.1.2.3", .unspecified),
+        ("::", .unspecified),
         ("nope", .unknown),
         ("", .unknown),
     ])
@@ -55,11 +58,23 @@ import Testing
     }
 
     @Test func everyKindHasText() {
-        let all: [AddressKind] = [.loopback, .privateNet, .linkLocal, .multicast, .broadcast, .cgnat, .gateway, .publicNet, .unknown]
+        let all: [AddressKind] = [.loopback, .privateNet, .linkLocal, .multicast, .broadcast, .cgnat, .gateway, .publicNet, .unspecified, .unknown]
         for k in all {
             #expect(!k.label.isEmpty)
             #expect(!k.explanation.isEmpty)
         }
         #expect(AddressKind.gateway.label == "Your router (default gateway)")
+        #expect(AddressKind.unspecified.label == "Unspecified")
+        #expect(AddressKind.unspecified.explanation == "An unspecified address (0.0.0.0 or ::), used before a device has an address.")
+    }
+
+    @Test func reverseDNSOnlyAutomaticForLocalKinds() {
+        for k: AddressKind in [.privateNet, .linkLocal, .cgnat, .gateway] {
+            #expect(k.reverseDNS == .automatic)
+        }
+        #expect(AddressKind.publicNet.reverseDNS == .onRequest)
+        for k: AddressKind in [.loopback, .multicast, .broadcast, .unspecified, .unknown] {
+            #expect(k.reverseDNS == .never)
+        }
     }
 }

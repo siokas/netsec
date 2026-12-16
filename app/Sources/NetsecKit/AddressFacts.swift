@@ -4,7 +4,17 @@
 import Foundation
 
 public enum AddressKind: Sendable, Equatable {
-    case loopback, privateNet, linkLocal, multicast, broadcast, cgnat, gateway, publicNet, unknown
+    case loopback, privateNet, linkLocal, multicast, broadcast, cgnat, gateway, publicNet, unspecified, unknown
+}
+
+/// When the flow inspector may ask the resolver for an address's name.
+public enum ReverseDNSPolicy: Sendable, Equatable {
+    /// Local addresses: looked up as soon as the flow is shown.
+    case automatic
+    /// Public addresses: the query leaves the Mac, so only on request.
+    case onRequest
+    /// No useful name (loopback, group or unreadable addresses): no row.
+    case never
 }
 
 public enum AddressFacts {
@@ -63,7 +73,7 @@ public enum AddressFacts {
         case (10, _), (192, 168): .privateNet
         case (172, 16...31): .privateNet
         case (100, 64...127): .cgnat
-        case (0, _): .unknown
+        case (0, _): .unspecified
         default: .publicNet
         }
     }
@@ -72,7 +82,7 @@ public enum AddressFacts {
         if a.dropLast().allSatisfy({ $0 == 0 }) {
             switch a[15] {
             case 1: return .loopback
-            case 0: return .unknown // ::
+            case 0: return .unspecified // ::
             default: break
             }
         }
@@ -94,6 +104,7 @@ extension AddressKind {
         case .cgnat: "Carrier-grade NAT"
         case .gateway: "Your router (default gateway)"
         case .publicNet: "Public internet"
+        case .unspecified: "Unspecified"
         case .unknown: "Unknown"
         }
     }
@@ -108,7 +119,16 @@ extension AddressKind {
         case .cgnat: "A shared address used by internet providers to serve many customers behind one public address."
         case .gateway: "The device that connects your network to the internet, usually your router."
         case .publicNet: "An address on the public internet, outside your own network."
+        case .unspecified: "An unspecified address (0.0.0.0 or ::), used before a device has an address."
         case .unknown: "This address could not be read, so it is not classified."
+        }
+    }
+
+    public var reverseDNS: ReverseDNSPolicy {
+        switch self {
+        case .privateNet, .linkLocal, .cgnat, .gateway: .automatic
+        case .publicNet: .onRequest
+        case .loopback, .multicast, .broadcast, .unspecified, .unknown: .never
         }
     }
 }
