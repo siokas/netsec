@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::Write;
 use std::net::Ipv4Addr;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 pub const MAX_NETWORKS: usize = 8;
@@ -30,6 +30,9 @@ pub const MAX_DEVICES: usize = 4096;
 pub const MAX_SCANS: usize = 20;
 pub const TOOL_ID: &str = "devices.scan";
 
+/// Open ports out of the top 100 from which a quick scan treats a host as
+/// answering every port.
+const TARPIT_TOP100: usize = 90;
 const BANNER_MAX: usize = 1024;
 const TITLE_MAX: usize = 256;
 const SANS_MAX: usize = 32;
@@ -54,6 +57,8 @@ pub enum InventoryError {
     TooManyDevices,
     #[error("unknown network")]
     UnknownNetwork,
+    #[error("no scan is running on this network")]
+    NotRunning,
 }
 
 impl InventoryError {
@@ -61,6 +66,7 @@ impl InventoryError {
         match self {
             Self::TooManyNetworks | Self::TooManyDevices => p::ErrorCode::LimitReached,
             Self::UnknownNetwork => p::ErrorCode::NotFound,
+            Self::NotRunning => p::ErrorCode::Internal,
         }
     }
 }
@@ -462,14 +468,40 @@ impl Device {
 }
 
 /// Whether this host result checked the port a risk is about.
-fn risk_checked(h: &HostResult, port: Option<u16>) -> bool {
+/// Whether this host result checked a risk: its port is now closed, or the
+/// port is open and carries the inspection detail the check needs. A probe
+/// that failed on a port that is still open checks nothing, so the risk keeps
+/// its state.
+fn risk_checked(h: &HostResult, check_id: &str, port: Option<u16>) -> bool {
     let Some(port) = port else {
         return true;
     };
-    let in_set = h.ports_checked == PortSet::All || in_top100(port);
-    // On a host that answers every port only the lowest 256 open ports were inspected.
-    let inspected = !h.answers_all_ports || h.open.last().is_some_and(|last| port <= last.port);
-    in_set && inspected
+    if h.ports_checked != PortSet::All && !in_top100(port) {
+        return false;
+    }
+    match h.open.iter().find(|pi| pi.port == port) {
+        // Closed, unless the host answers every port and this one lies above
+        // the 256 that were inspected (open, just not reported).
+        None => !h.answers_all_ports || h.open.last().is_some_and(|last| port <= last.port),
+        Some(pi) => has_detail(check_id, pi),
+    }
+}
+
+/// Whether `pi` carries what check `check_id` looks at.
+fn has_detail(check_id: &str, pi: &PortInfo) -> bool {
+    let family = check_id.split('.').next().unwrap_or_default();
+    match (family, check_id) {
+        ("smb", _) => pi.smb.is_some(),
+        ("rdp", _) => pi.rdp.is_some(),
+        ("redis", _) => pi.redis.is_some(),
+        ("http", _) => pi.http.is_some(),
+        ("tls", _) => pi.tls.is_some(),
+        (_, "vnc.open") => pi.service == Service::Vnc,
+        (_, "ftp.open") => pi.service == Service::Ftp,
+        (_, "telnet.open" | "db.exposed") => true,
+        // Unknown checks are never resolved by absence.
+        _ => false,
+    }
 }
 
 fn stored_risk(r: &Risk, now_ms: i64) -> p::DeviceRisk {
@@ -521,6 +553,10 @@ impl Inventory {
                 return inv;
             }
         };
+        if file.version > 1 {
+            tracing::error!(path = %path.display(), version = file.version, "inventory written by a newer netsecd; using it read-only");
+            inv.path = None; // never overwrite a newer format
+        }
         // Enforce the limits on whatever was stored.
         while file.networks.len() > MAX_NETWORKS {
             file.networks.pop_last();
@@ -534,7 +570,6 @@ impl Inventory {
             n.scans.drain(..extra);
             max_id = n.scans.iter().map(|s| s.scan_id).fold(max_id, u64::max);
         }
-        file.version = 1;
         file.next_scan_id = file.next_scan_id.max(max_id + 1).max(1);
         inv.file = file;
         inv.interrupt_running();
@@ -549,13 +584,18 @@ impl Inventory {
         };
         let body = serde_json::to_vec(&self.file).map_err(std::io::Error::other)?;
         let tmp = path.with_extension("json.tmp");
+        // A leftover temp file may have other permissions: start fresh.
+        match std::fs::remove_file(&tmp) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
         {
             let mut f = std::fs::OpenOptions::new()
                 .write(true)
-                .create(true)
-                .truncate(true)
+                .create_new(true)
                 .mode(0o600)
                 .open(&tmp)?;
+            f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
             f.write_all(&body)?;
             f.sync_all()?;
         }
@@ -592,6 +632,7 @@ impl Inventory {
         // One scan at a time: anything still marked running was interrupted.
         while let Some(s) = net.running_mut() {
             s.status = CANCELLED.into();
+            s.finished_ms = Some(now_ms);
         }
         let scan = p::ScanSummary {
             scan_id: self.file.next_scan_id,
@@ -627,7 +668,7 @@ impl Inventory {
             .networks
             .get_mut(key)
             .ok_or(InventoryError::UnknownNetwork)?;
-        let scan_id = net.running_mut().map_or(0, |s| s.scan_id);
+        let scan_id = net.running_mut().ok_or(InventoryError::NotRunning)?.scan_id;
         let id = device_id(h);
         let is_new = !net.devices.contains_key(&id);
         if is_new && net.devices.len() >= MAX_DEVICES {
@@ -675,9 +716,15 @@ impl Inventory {
             .entry(id.clone())
             .or_insert_with(|| Device::new(h, now_ms));
 
+        // A quick scan that finds nearly every port open is a host answering
+        // all ports (SYN proxy, tarpit), like a full scan past the 256 cap.
+        let answers_all = h.answers_all_ports
+            || (h.ports_checked == PortSet::Top100
+                && h.open.iter().filter(|pi| in_top100(pi.port)).count() >= TARPIT_TOP100);
+
         // change.new_port: open now, checked and not open by the previous scan
         // that checked it. A host answering every port gives no signal.
-        if !is_new && !h.answers_all_ports && !dev.answers_all_ports {
+        if !is_new && !answers_all && !dev.answers_all_ports {
             for pi in &h.open {
                 if dev.checked_before(pi.port) && !dev.ports.contains_key(&pi.port) {
                     let evidence = format!("port {} open; closed or filtered before", pi.port);
@@ -709,7 +756,7 @@ impl Inventory {
             PortSet::Top100 => {
                 dev.ports.retain(|port, _| !in_top100(*port));
                 dev.checked_top100_ms = Some(now_ms);
-                dev.answers_all_ports |= h.answers_all_ports;
+                dev.answers_all_ports |= answers_all;
             }
         }
         for pi in &h.open {
@@ -746,7 +793,7 @@ impl Inventory {
                 .risks
                 .iter()
                 .any(|r| r.check_id == s.check_id && r.port == s.port);
-            if !present && risk_checked(h, s.port) {
+            if !present && risk_checked(h, &s.check_id, s.port) {
                 s.state = RESOLVED.into();
                 resolved.push(alert_key(key, &id, &s.check_id, s.port));
             }
@@ -805,9 +852,11 @@ impl Inventory {
 
     /// Marks every running scan `cancelled`. Called on load and at shutdown.
     pub fn interrupt_running(&mut self) {
+        let now = now_ms();
         for n in self.file.networks.values_mut() {
             while let Some(s) = n.running_mut() {
                 s.status = CANCELLED.into();
+                s.finished_ms = Some(now);
                 s.message = Some("interrupted".into());
             }
         }
@@ -1426,6 +1475,7 @@ mod tests {
         let scans = inv.scans(&k);
         assert_eq!(scans.len(), 1);
         assert_eq!(scans[0].status, "cancelled");
+        assert!(scans[0].finished_ms.is_some());
         let n = &inv.networks()[0];
         assert_eq!(n.last_scan.as_ref().unwrap().status, "cancelled");
         assert_eq!(n.devices, 1);
@@ -1439,6 +1489,7 @@ mod tests {
         inv.interrupt_running();
         assert!(inv.running().is_none());
         assert_eq!(inv.scans(&k).last().unwrap().status, "cancelled");
+        assert!(inv.scans(&k).last().unwrap().finished_ms.is_some());
         // Scan ids keep growing across reloads.
         assert!(inv.scans(&k).last().unwrap().scan_id > s.scan_id);
     }
@@ -1542,5 +1593,143 @@ mod tests {
         assert_eq!(pd.banner.unwrap().len(), 1024);
         assert_eq!(pd.http.unwrap().title.unwrap().len(), 256);
         assert_eq!(pd.tls.unwrap().sans.len(), 32);
+    }
+
+    fn smb_v1_risk() -> Risk {
+        Risk {
+            check_id: "smb.v1",
+            port: Some(445),
+            severity: Severity::High,
+            title: "SMB1 accepted".into(),
+            evidence: "SMB1 negotiate accepted".into(),
+            remediation: "Turn off SMB1.",
+        }
+    }
+
+    fn smb_port(smb1: bool) -> PortInfo {
+        let mut p = port(445);
+        p.service = Service::Smb;
+        p.smb = Some(netsec_scan::probe::SmbInfo {
+            dialects: vec![0x0202],
+            smb1,
+            signing_required: true,
+            guid: None,
+        });
+        p
+    }
+
+    #[test]
+    fn failed_probe_keeps_risk_state() {
+        let k = key1();
+        let rk = format!("device:{k}:{}:smb.v1:445", mac_s(5));
+        let mut inv = Inventory::empty(None);
+        let mut h = host(5, 5, &[], PortSet::Top100);
+        h.open = vec![smb_port(true)];
+        h.risks = vec![smb_v1_risk()];
+        scan(&mut inv, &k, "192.168.1.0/24", std::slice::from_ref(&h));
+        assert!(inv.acknowledge(&rk));
+        // 445 still open, but the SMB probe failed this time: not checked.
+        let a = scan(
+            &mut inv,
+            &k,
+            "192.168.1.0/24",
+            &[host(5, 5, &[445], PortSet::Top100)],
+        );
+        assert!(a[0].resolved.is_empty());
+        let d = inv.detail(&k, &mac_s(5)).unwrap();
+        assert_eq!(d.risks[0].state, "acknowledged");
+        assert_eq!(d.risks[0].last_seen_ms, 2_000);
+        // 445 closed: checked and gone.
+        let a = scan(
+            &mut inv,
+            &k,
+            "192.168.1.0/24",
+            &[host(5, 5, &[], PortSet::Top100)],
+        );
+        assert_eq!(a[0].resolved, vec![rk.clone()]);
+        assert_eq!(
+            inv.detail(&k, &mac_s(5)).unwrap().risks[0].state,
+            "resolved"
+        );
+        // Back again: open and alerted.
+        let a = scan(&mut inv, &k, "192.168.1.0/24", &[h]);
+        assert!(keys(&a).contains(&rk), "{:?}", keys(&a));
+        assert_eq!(inv.detail(&k, &mac_s(5)).unwrap().risks[0].state, "open");
+        // SMB answered and no longer accepts SMB1: checked and gone.
+        let mut fixed = host(5, 5, &[], PortSet::Top100);
+        fixed.open = vec![smb_port(false)];
+        let a = scan(&mut inv, &k, "192.168.1.0/24", &[fixed]);
+        assert_eq!(a[0].resolved, vec![rk]);
+    }
+
+    #[test]
+    fn quick_scan_of_tarpit_gives_no_new_ports() {
+        let k = key1();
+        let mut inv = Inventory::empty(None);
+        scan(
+            &mut inv,
+            &k,
+            "192.168.1.0/24",
+            &[host(5, 5, &[22, 80, 443], PortSet::Top100)],
+        );
+        let a = scan(
+            &mut inv,
+            &k,
+            "192.168.1.0/24",
+            &[host(5, 5, &TOP_100, PortSet::Top100)],
+        );
+        assert!(keys(&a).is_empty(), "{:?}", keys(&a));
+        assert!(inv.detail(&k, &mac_s(5)).unwrap().answers_all_ports);
+    }
+
+    #[test]
+    fn apply_without_running_scan_is_refused() {
+        let k = key1();
+        let mut inv = Inventory::empty(None);
+        scan(&mut inv, &k, "192.168.1.0/24", &[]);
+        let r = inv.apply_host(&k, &host(5, 5, &[], PortSet::Top100), 9);
+        assert!(matches!(r, Err(InventoryError::NotRunning)));
+    }
+
+    #[test]
+    fn newer_version_file_is_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("inventory.json");
+        let mut inv = Inventory::load(&path);
+        scan(
+            &mut inv,
+            &key1(),
+            "192.168.1.0/24",
+            &[host(5, 5, &[], PortSet::Top100)],
+        );
+        inv.save().unwrap();
+        let mut v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        v["version"] = 2.into();
+        let body = v.to_string();
+        std::fs::write(&path, &body).unwrap();
+        let mut inv = Inventory::load(&path);
+        assert_eq!(inv.networks().len(), 1, "still loaded in memory");
+        scan(&mut inv, &key1(), "192.168.1.0/24", &[]);
+        inv.save().unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), body);
+    }
+
+    #[test]
+    fn save_replaces_leftover_temp_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("inventory.json");
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, "junk").unwrap();
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mut inv = Inventory::load(&path);
+        scan(&mut inv, &key1(), "192.168.1.0/24", &[]);
+        inv.save().unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(!tmp.exists());
     }
 }

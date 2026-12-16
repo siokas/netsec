@@ -148,3 +148,37 @@ fn device_messages_validate() {
     // Unknown fields are parse errors, as everywhere else.
     assert!(parse(r#"{"type":"cancel_scan","scan_id":1,"x":1}"#).is_err());
 }
+
+#[test]
+fn device_keys_and_names_are_strict() {
+    let good = [
+        r#"{"type":"get_devices","network":"192.168.1.0/24@a4:91:b1:0c:22:01"}"#,
+        r#"{"type":"get_devices","network":"10.0.0.0/16@en5"}"#,
+    ];
+    for g in good {
+        parse(g)
+            .unwrap()
+            .validate()
+            .unwrap_or_else(|e| panic!("{g}: {e}"));
+    }
+    let bad = [
+        r#"{"type":"get_devices","network":"192.168.1.0/24@EN0"}"#,
+        r#"{"type":"get_devices","network":"192.168.1.0/24"}"#,
+        r#"{"type":"get_devices","network":"office@en0"}"#,
+        r#"{"type":"get_devices","network":"192.168.1.0/24@en0 x"}"#,
+        r#"{"type":"get_devices","network":"192.168.1.0/24@a4:91:b1:0c:22"}"#,
+        r#"{"type":"get_devices","network":"192.168.1.0/24@en0\u202e"}"#,
+        r#"{"type":"rename_network","network":"10.0.0.0/16@en5","name":"Office\u202e"}"#,
+        r#"{"type":"rename_network","network":"10.0.0.0/16@en5","name":"Off\u200bice"}"#,
+        r#"{"type":"rename_network","network":"10.0.0.0/16@en5","name":"\ufeffHome"}"#,
+    ];
+    for b in bad {
+        let m = parse(b).unwrap_or_else(|e| panic!("{b}: {e}"));
+        assert!(m.validate().is_err(), "{b} should be rejected");
+    }
+    // Ordinary non-ASCII names are fine.
+    parse(r#"{"type":"rename_network","network":"10.0.0.0/16@en5","name":"Γραφείο — Home"}"#)
+        .unwrap()
+        .validate()
+        .unwrap();
+}

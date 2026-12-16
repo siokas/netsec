@@ -121,7 +121,11 @@ impl ClientMessage {
             Self::RenameNetwork(r) => {
                 valid_network_key(&r.network)?;
                 let n = r.name.trim();
-                if n.is_empty() || n.chars().count() > MAX_NETWORK_NAME || !printable(n) {
+                if n.is_empty()
+                    || n.chars().count() > MAX_NETWORK_NAME
+                    || !printable(n)
+                    || n.chars().any(is_format_char)
+                {
                     return Err(err("name", "must be 1..=32 printable characters"));
                 }
             }
@@ -181,11 +185,50 @@ fn valid_device_id(s: &str) -> bool {
     }
 }
 
+/// `<ipv4 cidr>@<gateway mac>` or `<ipv4 cidr>@<interface>`, at most 64
+/// characters from `[0-9a-z./:@]`.
 fn valid_network_key(k: &str) -> Result<(), ValidationError> {
-    if k.is_empty() || k.len() > limits::MAX_NETWORK_KEY || !printable(k) {
-        return Err(err("network", "must be 1..=64 printable characters"));
+    let charset = k
+        .bytes()
+        .all(|b| b.is_ascii_digit() || b.is_ascii_lowercase() || b"./:@".contains(&b));
+    let shape = k.split_once('@').is_some_and(|(cidr, tail)| {
+        cidr.contains('/')
+            && matches!(parse_net(cidr), Some((std::net::IpAddr::V4(_), _)))
+            && (valid_mac(tail) || valid_iface(tail))
+    });
+    if k.len() > limits::MAX_NETWORK_KEY || !charset || !shape {
+        return Err(err("network", "not a network key (<cidr>@<mac|interface>)"));
     }
     Ok(())
+}
+
+/// Unicode format characters (general category Cf): bidi overrides,
+/// zero-width characters and the like, which can disguise a name.
+fn is_format_char(c: char) -> bool {
+    matches!(
+        u32::from(c),
+        0x00AD
+            | 0x0600..=0x0605
+            | 0x061C
+            | 0x06DD
+            | 0x070F
+            | 0x0890..=0x0891
+            | 0x08E2
+            | 0x180E
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x2064
+            | 0x2066..=0x206F
+            | 0xFEFF
+            | 0xFFF9..=0xFFFB
+            | 0x110BD
+            | 0x110CD
+            | 0x13430..=0x1343F
+            | 0x1BCA0..=0x1BCA3
+            | 0x1D173..=0x1D17A
+            | 0xE0001
+            | 0xE0020..=0xE007F
+    )
 }
 
 /// Accepts `example.com` or `*.example.com`: DNS name characters only.
