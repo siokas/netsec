@@ -215,6 +215,7 @@ async fn handshake(conn: &mut Conn) -> anyhow::Result<()> {
             "rules".into(),
             "devices".into(),
             "resolver".into(),
+            "assess".into(),
         ],
     });
     send_msg(conn, &welcome).await
@@ -322,6 +323,8 @@ async fn snapshot(
                 .await;
             send_msg(conn, &reply).await
         }
+        // Pushed by the assess actor (Task 9); nothing to send yet.
+        Topic::Assess => Ok(()),
     }
 }
 
@@ -498,6 +501,18 @@ async fn handle(
         | ClientMessage::RenameNetwork(_)) => send_msg(conn, &devices.call(m).await).await,
         m @ (ClientMessage::SetResolver(_) | ClientMessage::GetResolver(_)) => {
             send_msg(conn, &dns.call(m).await).await
+        }
+        // Phase 6 handlers arrive with the assess actor (Task 9).
+        m => {
+            send_msg(
+                conn,
+                &error(
+                    m.id(),
+                    ErrorCode::Unavailable,
+                    "assessment is not available yet",
+                ),
+            )
+            .await
         }
     }
 }

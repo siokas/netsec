@@ -28,6 +28,23 @@ fn safari() -> AppRef {
     }
 }
 
+const ENGAGEMENT_ID: &str = "0b9f3a52-6c1e-4f0e-9a39-2f4f5d6a7c11";
+
+fn engagement() -> ProtoEngagement {
+    ProtoEngagement {
+        id: ENGAGEMENT_ID.into(),
+        client: "Acme Ltd".into(),
+        scope: vec!["192.168.1.0/24".into()],
+        authorised_by: "J. Papadopoulos, IT Manager".into(),
+        authorisation_note: Some("SOW-2026-014".into()),
+        starts_ms: 1_765_800_000_000,
+        ends_ms: 1_766_400_000_000,
+        intrusive: vec!["verify.http_unauth".into()],
+        created_ms: 1_765_790_000_000,
+        state: EngagementState::Active,
+    }
+}
+
 fn flow() -> Flow {
     Flow {
         id: 812_734,
@@ -433,6 +450,35 @@ pub fn client_messages() -> Vec<(&'static str, ClientMessage)> {
                 name: "Office".into(),
             }),
         ),
+        (
+            "client_create_engagement",
+            ClientMessage::CreateEngagement(CreateEngagement {
+                id: Some(40),
+                client: "Acme Ltd".into(),
+                scope: vec!["192.168.1.0/24".into()],
+                authorised_by: "J. Papadopoulos, IT Manager".into(),
+                note: Some("SOW-2026-014".into()),
+                starts_ms: 1_765_800_000_000,
+                ends_ms: 1_766_400_000_000,
+                intrusive: vec!["verify.http_unauth".into()],
+            }),
+        ),
+        (
+            "client_start_assessment",
+            ClientMessage::StartAssessment(StartAssessment {
+                id: Some(41),
+                engagement_id: ENGAGEMENT_ID.into(),
+                devices: vec!["192.168.1.40".into()],
+            }),
+        ),
+        (
+            "client_acknowledge_finding",
+            ClientMessage::AcknowledgeFinding(AcknowledgeFinding {
+                id: Some(42),
+                engagement_id: ENGAGEMENT_ID.into(),
+                key: "192.168.1.40|80|cve|CVE-2021-41773".into(),
+            }),
+        ),
     ]
 }
 
@@ -747,6 +793,68 @@ pub fn server_messages() -> Vec<(&'static str, ServerMessage)> {
             ServerMessage::DeviceUpdated(DeviceUpdated {
                 network: NET_KEY.into(),
                 device: nas_summary(),
+            }),
+        ),
+        (
+            "server_engagements",
+            ServerMessage::Engagements(EngagementsReply {
+                id: Some(40),
+                items: vec![engagement()],
+            }),
+        ),
+        (
+            "server_assessment_status",
+            ServerMessage::AssessmentStatus(AssessmentStatus {
+                id: Some(41),
+                engagement_id: ENGAGEMENT_ID.into(),
+                state: "running".into(),
+                device_done: 3,
+                device_total: 12,
+                finding_count: 5,
+            }),
+        ),
+        (
+            "server_findings",
+            ServerMessage::Findings(AssessFindings {
+                id: Some(43),
+                engagement_id: ENGAGEMENT_ID.into(),
+                items: vec![ProtoFinding {
+                    check_id: "cve.match".into(),
+                    port: Some(80),
+                    severity: Severity::High,
+                    title: "Apache httpd 2.4.49 path traversal".into(),
+                    evidence: "Server: Apache/2.4.49 on port 80".into(),
+                    remediation: "Update Apache httpd to 2.4.51 or later.".into(),
+                    device_ip: "192.168.1.40".into(),
+                    device_mac: "aa:bb:cc:00:11:22".into(),
+                    cve_id: Some("CVE-2021-41773".into()),
+                    cvss: Some(7.5),
+                    kev: true,
+                    confidence: Confidence::Likely,
+                    state: "open".into(),
+                    first_seen_ms: 1_765_823_000_000,
+                    last_seen_ms: 1_765_823_900_000,
+                    sources: vec!["nvd".into(), "kev".into()],
+                }],
+            }),
+        ),
+        (
+            "server_cve_db_status",
+            ServerMessage::CveDbStatus(CveDbStatus {
+                id: Some(44),
+                cves: 241_000,
+                kev: 1_180,
+                nvd_last_ms: Some(1_765_700_000_000),
+                kev_last_ms: Some(1_765_700_100_000),
+                updating: true,
+                progress: Some("NVD 2000/9000".into()),
+            }),
+        ),
+        (
+            "server_report",
+            ServerMessage::Report(Report {
+                id: Some(45),
+                html: "<!doctype html><html><body><h1>Acme Ltd</h1></body></html>".into(),
             }),
         ),
     ]

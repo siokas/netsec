@@ -1,0 +1,10 @@
+{
+  "type": "cve_db_status",
+  "id": 44,
+  "cves": 241000,
+  "kev": 1180,
+  "nvd_last_ms": 1765700000000,
+  "kev_last_ms": 1765700100000,
+  "updating": true,
+  "progress": "NVD 2000/9000"
+}

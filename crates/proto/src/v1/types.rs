@@ -583,3 +583,247 @@ pub struct DeviceRisk {
     pub first_seen_ms: i64,
     pub last_seen_ms: i64,
 }
+
+// ---------------------------------------------------------------- Phase 6: assessment
+
+/// An engagement: the authorisation envelope every active check runs inside.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum EngagementState {
+    Active,
+    Closed,
+}
+
+/// How sure the daemon is that a finding applies (`potential` < `likely` < `confirmed`).
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, JsonSchema,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum Confidence {
+    Potential,
+    Likely,
+    Confirmed,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ProtoEngagement {
+    pub id: String,
+    pub client: String,
+    /// Private IPv4 CIDRs, `"a.b.c.d/p"`.
+    pub scope: Vec<String>,
+    pub authorised_by: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorisation_note: Option<String>,
+    pub starts_ms: i64,
+    pub ends_ms: i64,
+    /// Intrusive check ids opted in.
+    pub intrusive: Vec<String>,
+    pub created_ms: i64,
+    pub state: EngagementState,
+}
+
+/// One assessment finding. Never carries any secret.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ProtoFinding {
+    pub check_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    pub severity: Severity,
+    pub title: String,
+    pub evidence: String,
+    pub remediation: String,
+    pub device_ip: String,
+    pub device_mac: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cve_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cvss: Option<f32>,
+    #[serde(default)]
+    pub kev: bool,
+    pub confidence: Confidence,
+    /// `"open"`, `"acknowledged"` or `"resolved"`.
+    pub state: String,
+    pub first_seen_ms: i64,
+    pub last_seen_ms: i64,
+    /// Where the finding came from (check ids, `nvd`, `kev`, ...).
+    #[serde(default)]
+    pub sources: Vec<String>,
+}
+
+impl ProtoFinding {
+    /// The key `acknowledge_finding` takes: `"<ip>|<port>|cve|<cve_id>"` when
+    /// `cve_id` is present, else `"<ip>|<port>|check|<check_id>"`. A missing
+    /// port is written as `0`.
+    pub fn key(&self) -> String {
+        let port = self.port.unwrap_or(0);
+        match &self.cve_id {
+            Some(cve) => format!("{}|{port}|cve|{cve}", self.device_ip),
+            None => format!("{}|{port}|check|{}", self.device_ip, self.check_id),
+        }
+    }
+}
+
+/// Creates an engagement; replies `engagements` (the full list).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CreateEngagement {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub client: String,
+    /// Private IPv4 CIDRs.
+    pub scope: Vec<String>,
+    pub authorised_by: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    pub starts_ms: i64,
+    pub ends_ms: i64,
+    /// Intrusive check ids opted in.
+    #[serde(default)]
+    pub intrusive: Vec<String>,
+}
+
+/// Changes an active engagement. Omitted fields stay as they are.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateEngagement {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub engagement_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub authorised_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starts_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ends_ms: Option<i64>,
+}
+
+/// Names one engagement (`close_engagement`, `get_assess_findings`, `get_report`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct EngagementRef {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub engagement_id: String,
+}
+
+/// Replaces the engagement's list of opted-in intrusive checks.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetIntrusive {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub engagement_id: String,
+    pub checks: Vec<String>,
+}
+
+/// Runs an assessment of the engagement's devices.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StartAssessment {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub engagement_id: String,
+    /// Device IPv4 addresses to assess; empty means every device in scope.
+    #[serde(default)]
+    pub devices: Vec<String>,
+}
+
+/// Acknowledges one assessment finding.
+///
+/// `key` format (binding): `"<ip>|<port>|cve|<cve_id>"` when the finding has
+/// a `cve_id`, else `"<ip>|<port>|check|<check_id>"`. A finding without a
+/// port uses `0`. See [`ProtoFinding::key`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct AcknowledgeFinding {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub engagement_id: String,
+    pub key: String,
+}
+
+/// Updates the local CVE database (NVD and CISA KEV). Replies `cve_db_status`.
+///
+/// `nvd_api_key` is a secret: it may appear in this request only. It is
+/// never echoed in any reply, push, finding, report or log, and `Debug`
+/// prints it as `<redacted>`.
+#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateCveDb {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nvd_api_key: Option<String>,
+}
+
+impl std::fmt::Debug for UpdateCveDb {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpdateCveDb")
+            .field("id", &self.id)
+            .field(
+                "nvd_api_key",
+                &self.nvd_api_key.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
+/// Reply to the engagement requests: every engagement, newest first.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct EngagementsReply {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub items: Vec<ProtoEngagement>,
+}
+
+/// Reply to `start_assessment`, and pushed on the `assess` topic as it runs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AssessmentStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub engagement_id: String,
+    /// `"running"`, `"done"` or `"cancelled"`.
+    pub state: String,
+    pub device_done: u32,
+    pub device_total: u32,
+    pub finding_count: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AssessFindings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub engagement_id: String,
+    pub items: Vec<ProtoFinding>,
+}
+
+/// State of the local CVE database. Never carries the NVD API key.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CveDbStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub cves: u64,
+    pub kev: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nvd_last_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kev_last_ms: Option<i64>,
+    pub updating: bool,
+    /// Human-readable progress while `updating`, for example `"NVD 2000/9000"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<String>,
+}
+
+/// The HTML report. The daemon returns the content and never writes a client path.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Report {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub html: String,
+}

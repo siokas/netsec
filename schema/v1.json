@@ -150,6 +150,75 @@
         "apps"
       ]
     },
+    "AssessFindings": {
+      "type": "object",
+      "properties": {
+        "engagement_id": {
+          "type": "string"
+        },
+        "id": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ProtoFinding"
+          }
+        }
+      },
+      "required": [
+        "engagement_id",
+        "items"
+      ]
+    },
+    "AssessmentStatus": {
+      "description": "Reply to `start_assessment`, and pushed on the `assess` topic as it runs.",
+      "type": "object",
+      "properties": {
+        "device_done": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "device_total": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "engagement_id": {
+          "type": "string"
+        },
+        "finding_count": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "id": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "state": {
+          "description": "`\"running\"`, `\"done\"` or `\"cancelled\"`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "engagement_id",
+        "state",
+        "device_done",
+        "device_total",
+        "finding_count"
+      ]
+    },
     "CaptureMode": {
       "type": "string",
       "enum": [
@@ -848,7 +917,436 @@
           "required": [
             "type"
           ]
+        },
+        {
+          "description": "A request with no parameters besides the optional correlation id.",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "list_engagements"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Creates an engagement; replies `engagements` (the full list).",
+          "type": "object",
+          "properties": {
+            "authorised_by": {
+              "type": "string"
+            },
+            "client": {
+              "type": "string"
+            },
+            "ends_ms": {
+              "type": "integer",
+              "format": "int64"
+            },
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "intrusive": {
+              "description": "Intrusive check ids opted in.",
+              "type": "array",
+              "default": [],
+              "items": {
+                "type": "string"
+              }
+            },
+            "note": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "scope": {
+              "description": "Private IPv4 CIDRs.",
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "starts_ms": {
+              "type": "integer",
+              "format": "int64"
+            },
+            "type": {
+              "type": "string",
+              "const": "create_engagement"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "client",
+            "scope",
+            "authorised_by",
+            "starts_ms",
+            "ends_ms"
+          ]
+        },
+        {
+          "description": "Changes an active engagement. Omitted fields stay as they are.",
+          "type": "object",
+          "properties": {
+            "authorised_by": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "client": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "ends_ms": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            },
+            "engagement_id": {
+              "type": "string"
+            },
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "note": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "scope": {
+              "type": [
+                "array",
+                "null"
+              ],
+              "items": {
+                "type": "string"
+              }
+            },
+            "starts_ms": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            },
+            "type": {
+              "type": "string",
+              "const": "update_engagement"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "engagement_id"
+          ]
+        },
+        {
+          "description": "Names one engagement (`close_engagement`, `get_assess_findings`, `get_report`).",
+          "type": "object",
+          "properties": {
+            "engagement_id": {
+              "type": "string"
+            },
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "close_engagement"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "engagement_id"
+          ]
+        },
+        {
+          "description": "Replaces the engagement's list of opted-in intrusive checks.",
+          "type": "object",
+          "properties": {
+            "checks": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "engagement_id": {
+              "type": "string"
+            },
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "set_intrusive"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "engagement_id",
+            "checks"
+          ]
+        },
+        {
+          "description": "Runs an assessment of the engagement's devices.",
+          "type": "object",
+          "properties": {
+            "devices": {
+              "description": "Device IPv4 addresses to assess; empty means every device in scope.",
+              "type": "array",
+              "default": [],
+              "items": {
+                "type": "string"
+              }
+            },
+            "engagement_id": {
+              "type": "string"
+            },
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "start_assessment"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "engagement_id"
+          ]
+        },
+        {
+          "description": "A request with no parameters besides the optional correlation id.",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "cancel_assessment"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Assessment findings of one engagement (`get_findings` is the alerts).",
+          "type": "object",
+          "properties": {
+            "engagement_id": {
+              "type": "string"
+            },
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "get_assess_findings"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "engagement_id"
+          ]
+        },
+        {
+          "description": "Acknowledges one assessment finding.\n\n`key` format (binding): `\"<ip>|<port>|cve|<cve_id>\"` when the finding has\na `cve_id`, else `\"<ip>|<port>|check|<check_id>\"`. A finding without a\nport uses `0`. See [`ProtoFinding::key`].",
+          "type": "object",
+          "properties": {
+            "engagement_id": {
+              "type": "string"
+            },
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "key": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "acknowledge_finding"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "engagement_id",
+            "key"
+          ]
+        },
+        {
+          "description": "Updates the local CVE database (NVD and CISA KEV). Replies `cve_db_status`.\n\n`nvd_api_key` is a secret: it may appear in this request only. It is\nnever echoed in any reply, push, finding, report or log, and `Debug`\nprints it as `<redacted>`.",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "nvd_api_key": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "type": "string",
+              "const": "update_cve_db"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "A request with no parameters besides the optional correlation id.",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "cancel_cve_update"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "A request with no parameters besides the optional correlation id.",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "get_cve_db_status"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Names one engagement (`close_engagement`, `get_assess_findings`, `get_report`).",
+          "type": "object",
+          "properties": {
+            "engagement_id": {
+              "type": "string"
+            },
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "get_report"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "engagement_id"
+          ]
         }
+      ]
+    },
+    "Confidence": {
+      "description": "How sure the daemon is that a finding applies (`potential` < `likely` < `confirmed`).",
+      "type": "string",
+      "enum": [
+        "potential",
+        "likely",
+        "confirmed"
       ]
     },
     "Counters": {
@@ -895,6 +1393,59 @@
         "dropped_kernel",
         "parse_errors",
         "flows_evicted"
+      ]
+    },
+    "CveDbStatus": {
+      "description": "State of the local CVE database. Never carries the NVD API key.",
+      "type": "object",
+      "properties": {
+        "cves": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "id": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "kev": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "kev_last_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "nvd_last_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "progress": {
+          "description": "Human-readable progress while `updating`, for example `\"NVD 2000/9000\"`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "updating": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "cves",
+        "kev",
+        "updating"
       ]
     },
     "DeviceDetail": {
@@ -1393,6 +1944,37 @@
         }
       ]
     },
+    "EngagementState": {
+      "description": "An engagement: the authorisation envelope every active check runs inside.",
+      "type": "string",
+      "enum": [
+        "active",
+        "closed"
+      ]
+    },
+    "EngagementsReply": {
+      "description": "Reply to the engagement requests: every engagement, newest first.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ProtoEngagement"
+          }
+        }
+      },
+      "required": [
+        "items"
+      ]
+    },
     "ErrorCode": {
       "oneOf": [
         {
@@ -1425,6 +2007,31 @@
           "description": "The feature is switched off or cannot run in this mode.",
           "type": "string",
           "const": "unavailable"
+        },
+        {
+          "description": "The target is outside the engagement's scope.",
+          "type": "string",
+          "const": "out_of_scope"
+        },
+        {
+          "description": "No active engagement covers this action (none, closed or outside its window).",
+          "type": "string",
+          "const": "not_authorised"
+        },
+        {
+          "description": "No device inventory exists yet: scan the network first.",
+          "type": "string",
+          "const": "no_inventory"
+        },
+        {
+          "description": "The CVE database is empty or too old: run `update_cve_db`.",
+          "type": "string",
+          "const": "needs_update"
+        },
+        {
+          "description": "The Mac is no longer on the network the assessment started on.",
+          "type": "string",
+          "const": "network_changed"
         }
       ]
     },
@@ -2097,6 +2704,155 @@
         "start_ms"
       ]
     },
+    "ProtoEngagement": {
+      "type": "object",
+      "properties": {
+        "authorisation_note": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "authorised_by": {
+          "type": "string"
+        },
+        "client": {
+          "type": "string"
+        },
+        "created_ms": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "ends_ms": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "id": {
+          "type": "string"
+        },
+        "intrusive": {
+          "description": "Intrusive check ids opted in.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "scope": {
+          "description": "Private IPv4 CIDRs, `\"a.b.c.d/p\"`.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "starts_ms": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "state": {
+          "$ref": "#/$defs/EngagementState"
+        }
+      },
+      "required": [
+        "id",
+        "client",
+        "scope",
+        "authorised_by",
+        "starts_ms",
+        "ends_ms",
+        "intrusive",
+        "created_ms",
+        "state"
+      ]
+    },
+    "ProtoFinding": {
+      "description": "One assessment finding. Never carries any secret.",
+      "type": "object",
+      "properties": {
+        "check_id": {
+          "type": "string"
+        },
+        "confidence": {
+          "$ref": "#/$defs/Confidence"
+        },
+        "cve_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cvss": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "float"
+        },
+        "device_ip": {
+          "type": "string"
+        },
+        "device_mac": {
+          "type": "string"
+        },
+        "evidence": {
+          "type": "string"
+        },
+        "first_seen_ms": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "kev": {
+          "type": "boolean",
+          "default": false
+        },
+        "last_seen_ms": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "port": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "remediation": {
+          "type": "string"
+        },
+        "severity": {
+          "$ref": "#/$defs/Severity"
+        },
+        "sources": {
+          "description": "Where the finding came from (check ids, `nvd`, `kev`, ...).",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "state": {
+          "description": "`\"open\"`, `\"acknowledged\"` or `\"resolved\"`.",
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "check_id",
+        "severity",
+        "title",
+        "evidence",
+        "remediation",
+        "device_ip",
+        "device_mac",
+        "confidence",
+        "state",
+        "first_seen_ms",
+        "last_seen_ms"
+      ]
+    },
     "RemoteName": {
       "type": "object",
       "properties": {
@@ -2112,6 +2868,26 @@
       },
       "required": [
         "source"
+      ]
+    },
+    "Report": {
+      "description": "The HTML report. The daemon returns the content and never writes a client path.",
+      "type": "object",
+      "properties": {
+        "html": {
+          "type": "string"
+        },
+        "id": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "html"
       ]
     },
     "ResolverStatus": {
@@ -2957,6 +3733,72 @@
           "required": [
             "type"
           ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "engagements"
+            }
+          },
+          "$ref": "#/$defs/EngagementsReply",
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "assessment_status"
+            }
+          },
+          "$ref": "#/$defs/AssessmentStatus",
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Reply to `get_assess_findings`.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "findings"
+            }
+          },
+          "$ref": "#/$defs/AssessFindings",
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "cve_db_status"
+            }
+          },
+          "$ref": "#/$defs/CveDbStatus",
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "report"
+            }
+          },
+          "$ref": "#/$defs/Report",
+          "required": [
+            "type"
+          ]
         }
       ]
     },
@@ -3164,6 +4006,11 @@
           "description": "Device scans: `networks_snapshot` on subscribe, then `scan_progress`,\n`device_updated` and `scan_finished`.",
           "type": "string",
           "const": "devices"
+        },
+        {
+          "description": "Assessment: `assessment_status` and `cve_db_status` pushes.",
+          "type": "string",
+          "const": "assess"
         }
       ]
     },

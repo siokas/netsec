@@ -1,0 +1,15 @@
+{
+  "type": "create_engagement",
+  "id": 40,
+  "client": "Acme Ltd",
+  "scope": [
+    "192.168.1.0/24"
+  ],
+  "authorised_by": "J. Papadopoulos, IT Manager",
+  "note": "SOW-2026-014",
+  "starts_ms": 1765800000000,
+  "ends_ms": 1766400000000,
+  "intrusive": [
+    "verify.http_unauth"
+  ]
+}

@@ -1,0 +1,6 @@
+{
+  "type": "acknowledge_finding",
+  "id": 42,
+  "engagement_id": "0b9f3a52-6c1e-4f0e-9a39-2f4f5d6a7c11",
+  "key": "192.168.1.40|80|cve|CVE-2021-41773"
+}

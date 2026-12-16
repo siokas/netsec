@@ -223,3 +223,196 @@ fn resolver_status_round_trips() {
     assert!(s.contains(r#""type":"resolver_status""#));
     assert_eq!(serde_json::from_str::<ServerMessage>(&s).unwrap(), m);
 }
+
+// ---------------------------------------------------------------- Phase 6: assessment
+
+mod assess {
+    use super::parse;
+    use netsec_proto::v1::*;
+
+    fn fixture(name: &str) -> String {
+        std::fs::read_to_string(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../schema/fixtures")
+                .join(name),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn client_fixtures_round_trip() {
+        for name in [
+            "client_create_engagement.json",
+            "client_start_assessment.json",
+            "client_acknowledge_finding.json",
+        ] {
+            let m = parse(&fixture(name)).unwrap();
+            m.validate().unwrap();
+            let again = parse(&serde_json::to_string(&m).unwrap()).unwrap();
+            assert_eq!(again, m, "{name}");
+        }
+    }
+
+    #[test]
+    fn every_client_request_round_trips() {
+        let eid = "0b9f3a52-6c1e-4f0e-9a39-2f4f5d6a7c11";
+        let msgs = [
+            r#"{"type":"list_engagements","id":1}"#.to_string(),
+            r#"{"type":"cancel_assessment"}"#.to_string(),
+            r#"{"type":"cancel_cve_update"}"#.to_string(),
+            r#"{"type":"get_cve_db_status"}"#.to_string(),
+            format!(
+                r#"{{"type":"update_engagement","engagement_id":"{eid}","client":"X","ends_ms":9}}"#
+            ),
+            format!(r#"{{"type":"close_engagement","engagement_id":"{eid}"}}"#),
+            format!(r#"{{"type":"set_intrusive","engagement_id":"{eid}","checks":["a.b"]}}"#),
+            format!(r#"{{"type":"get_assess_findings","engagement_id":"{eid}"}}"#),
+            format!(r#"{{"type":"get_report","engagement_id":"{eid}"}}"#),
+            r#"{"type":"update_cve_db","nvd_api_key":"k-123"}"#.to_string(),
+            r#"{"type":"update_cve_db"}"#.to_string(),
+        ];
+        for s in msgs {
+            let m = parse(&s).unwrap();
+            m.validate().unwrap_or_else(|e| panic!("{s}: {e}"));
+            assert_eq!(
+                parse(&serde_json::to_string(&m).unwrap()).unwrap(),
+                m,
+                "{s}"
+            );
+        }
+    }
+
+    #[test]
+    fn server_fixtures_round_trip() {
+        for name in [
+            "server_engagements.json",
+            "server_assessment_status.json",
+            "server_findings.json",
+            "server_cve_db_status.json",
+            "server_report.json",
+        ] {
+            let m: ServerMessage = serde_json::from_str(&fixture(name)).unwrap();
+            let again: ServerMessage =
+                serde_json::from_str(&serde_json::to_string(&m).unwrap()).unwrap();
+            assert_eq!(again, m, "{name}");
+        }
+    }
+
+    #[test]
+    fn report_has_html_and_no_path() {
+        let v: serde_json::Value = serde_json::from_str(&fixture("server_report.json")).unwrap();
+        assert_eq!(v["type"], "report");
+        assert!(v["html"].is_string());
+        assert!(v.get("path").is_none());
+    }
+
+    #[test]
+    fn new_error_codes_serialise() {
+        for (c, s) in [
+            (ErrorCode::OutOfScope, "out_of_scope"),
+            (ErrorCode::NotAuthorised, "not_authorised"),
+            (ErrorCode::NoInventory, "no_inventory"),
+            (ErrorCode::NeedsUpdate, "needs_update"),
+            (ErrorCode::NetworkChanged, "network_changed"),
+        ] {
+            assert_eq!(serde_json::to_string(&c).unwrap(), format!("\"{s}\""));
+        }
+        assert_eq!(serde_json::to_string(&Topic::Assess).unwrap(), "\"assess\"");
+    }
+
+    #[test]
+    fn confidence_wire_form_is_lowercase() {
+        assert_eq!(
+            serde_json::to_string(&Confidence::Likely).unwrap(),
+            "\"likely\""
+        );
+    }
+
+    #[test]
+    fn nvd_api_key_is_request_only() {
+        // The key is accepted in the request and redacted from Debug output.
+        let req = parse(r#"{"type":"update_cve_db","nvd_api_key":"SECRET-KEY-1"}"#).unwrap();
+        assert!(!format!("{req:?}").contains("SECRET-KEY-1"));
+        assert!(
+            serde_json::to_string(&req)
+                .unwrap()
+                .contains("SECRET-KEY-1")
+        );
+        // No server message, nor the schema of any of them, has such a field.
+        let schema: serde_json::Value = serde_json::from_str(&schema_json()).unwrap();
+        let server = serde_json::to_string(&schema["$defs"]["ServerMessage"]).unwrap();
+        assert!(!server.contains("nvd_api_key"));
+        for t in [
+            "EngagementsReply",
+            "AssessmentStatus",
+            "AssessFindings",
+            "CveDbStatus",
+            "Report",
+            "ProtoFinding",
+            "ProtoEngagement",
+        ] {
+            let def = serde_json::to_string(&schema["$defs"][t]).unwrap();
+            assert!(!def.contains("nvd_api_key"), "{t}");
+            assert!(!def.contains("api_key"), "{t}");
+        }
+        for name in [
+            "server_engagements.json",
+            "server_assessment_status.json",
+            "server_findings.json",
+            "server_cve_db_status.json",
+            "server_report.json",
+        ] {
+            assert!(!fixture(name).contains("api_key"), "{name}");
+        }
+    }
+
+    #[test]
+    fn schema_has_new_types() {
+        let schema = schema_json();
+        for t in [
+            "create_engagement",
+            "ProtoFinding",
+            "CveDbStatus",
+            "Confidence",
+        ] {
+            assert!(schema.contains(&format!("\"{t}\"")), "{t}");
+        }
+    }
+
+    #[test]
+    fn finding_key_format() {
+        let mut f = match serde_json::from_str::<ServerMessage>(&fixture("server_findings.json"))
+            .unwrap()
+        {
+            ServerMessage::Findings(m) => m.items.into_iter().next().unwrap(),
+            _ => unreachable!(),
+        };
+        assert_eq!(f.key(), "192.168.1.40|80|cve|CVE-2021-41773");
+        f.cve_id = None;
+        assert_eq!(f.key(), "192.168.1.40|80|check|cve.match");
+        f.port = None;
+        assert_eq!(f.key(), "192.168.1.40|0|check|cve.match");
+    }
+
+    #[test]
+    fn rejects_unknown_fields_and_bad_input() {
+        let bad = [
+            r#"{"type":"update_cve_db","extra":1}"#,
+            r#"{"type":"update_cve_db","nvd_api_key":""}"#,
+            r#"{"type":"create_engagement","client":"","scope":["10.0.0.0/8"],"authorised_by":"a","starts_ms":1,"ends_ms":2}"#,
+            r#"{"type":"create_engagement","client":"c","scope":[],"authorised_by":"a","starts_ms":1,"ends_ms":2}"#,
+            r#"{"type":"create_engagement","client":"c","scope":["not-a-cidr"],"authorised_by":"a","starts_ms":1,"ends_ms":2}"#,
+            r#"{"type":"create_engagement","client":"c","scope":["10.0.0.0/8"],"authorised_by":"a","starts_ms":5,"ends_ms":2}"#,
+            r#"{"type":"close_engagement","engagement_id":"../x"}"#,
+            r#"{"type":"set_intrusive","engagement_id":"abc","checks":["Bad Id"]}"#,
+            r#"{"type":"start_assessment","engagement_id":"abc","devices":["nope"]}"#,
+            r#"{"type":"acknowledge_finding","engagement_id":"abc","key":"junk"}"#,
+        ];
+        for b in bad {
+            match parse(b) {
+                Err(_) => {}
+                Ok(m) => assert!(m.validate().is_err(), "{b} should fail"),
+            }
+        }
+    }
+}

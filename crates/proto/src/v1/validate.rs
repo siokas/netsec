@@ -21,6 +21,15 @@ pub mod limits {
     pub const MAX_HOST: usize = 253;
     pub const MAX_NETWORK_KEY: usize = 64;
     pub const MAX_NETWORK_NAME: usize = 32;
+    pub const MAX_ENGAGEMENT_ID: usize = 64;
+    pub const MAX_CLIENT: usize = 128;
+    pub const MAX_NOTE: usize = 512;
+    pub const MAX_SCOPE: usize = 64;
+    pub const MAX_CHECKS: usize = 64;
+    pub const MAX_CHECK_ID: usize = 64;
+    pub const MAX_DEVICES: usize = 1024;
+    pub const MAX_FINDING_KEY: usize = 256;
+    pub const MAX_API_KEY: usize = 128;
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -137,7 +146,66 @@ impl ClientMessage {
                     return Err(err("name", "must be 1..=32 printable characters"));
                 }
             }
-            Self::DeleteRule(_)
+            Self::CreateEngagement(c) => {
+                text("client", &c.client, MAX_CLIENT)?;
+                text("authorised_by", &c.authorised_by, MAX_CLIENT)?;
+                opt_note(&c.note)?;
+                scope(&c.scope)?;
+                checks(&c.intrusive)?;
+                window(c.starts_ms, c.ends_ms)?;
+            }
+            Self::UpdateEngagement(u) => {
+                engagement_id(&u.engagement_id)?;
+                if let Some(v) = &u.client {
+                    text("client", v, MAX_CLIENT)?;
+                }
+                if let Some(v) = &u.authorised_by {
+                    text("authorised_by", v, MAX_CLIENT)?;
+                }
+                opt_note(&u.note)?;
+                if let Some(v) = &u.scope {
+                    scope(v)?;
+                }
+                if let (Some(a), Some(b)) = (u.starts_ms, u.ends_ms) {
+                    window(a, b)?;
+                }
+            }
+            Self::CloseEngagement(r) | Self::GetAssessFindings(r) | Self::GetReport(r) => {
+                engagement_id(&r.engagement_id)?;
+            }
+            Self::SetIntrusive(s) => {
+                engagement_id(&s.engagement_id)?;
+                checks(&s.checks)?;
+            }
+            Self::StartAssessment(s) => {
+                engagement_id(&s.engagement_id)?;
+                if s.devices.len() > MAX_DEVICES
+                    || s.devices
+                        .iter()
+                        .any(|d| d.parse::<std::net::Ipv4Addr>().is_err())
+                {
+                    return Err(err("devices", "at most 1024 IPv4 addresses"));
+                }
+            }
+            Self::AcknowledgeFinding(a) => {
+                engagement_id(&a.engagement_id)?;
+                text("key", &a.key, MAX_FINDING_KEY)?;
+                if a.key.split('|').count() < 4 {
+                    return Err(err("key", "not a finding key (<ip>|<port>|cve|<id>)"));
+                }
+            }
+            Self::UpdateCveDb(u) => {
+                if let Some(k) = &u.nvd_api_key
+                    && (k.trim().is_empty() || k.len() > MAX_API_KEY || !printable(k))
+                {
+                    return Err(err("nvd_api_key", "must be 1..=128 printable characters"));
+                }
+            }
+            Self::ListEngagements(_)
+            | Self::CancelAssessment(_)
+            | Self::CancelCveUpdate(_)
+            | Self::GetCveDbStatus(_)
+            | Self::DeleteRule(_)
             | Self::GetNetworks(_)
             | Self::CancelScan(_)
             | Self::GetRules(_)
@@ -149,6 +217,68 @@ impl ClientMessage {
         }
         Ok(())
     }
+}
+
+fn text(field: &'static str, v: &str, max: usize) -> Result<(), ValidationError> {
+    let t = v.trim();
+    if t.is_empty() || v.chars().count() > max || !printable(v) || t.chars().any(is_format_char) {
+        return Err(err(field, "must be 1..=max printable characters"));
+    }
+    Ok(())
+}
+
+fn opt_note(n: &Option<String>) -> Result<(), ValidationError> {
+    if let Some(n) = n
+        && (n.chars().count() > limits::MAX_NOTE || !printable(n))
+    {
+        return Err(err("note", "too long or not printable"));
+    }
+    Ok(())
+}
+
+fn engagement_id(v: &str) -> Result<(), ValidationError> {
+    if v.is_empty()
+        || v.len() > limits::MAX_ENGAGEMENT_ID
+        || !v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err(err("engagement_id", "not an engagement id"));
+    }
+    Ok(())
+}
+
+/// IPv4 CIDRs; whether they are private is the daemon's call (it knows the rules).
+fn scope(v: &[String]) -> Result<(), ValidationError> {
+    if v.is_empty() || v.len() > limits::MAX_SCOPE {
+        return Err(err("scope", "must list 1..=64 networks"));
+    }
+    for c in v {
+        if !c.contains('/') || !matches!(parse_net(c), Some((std::net::IpAddr::V4(_), _))) {
+            return Err(err("scope", "not an IPv4 network (a.b.c.d/n)"));
+        }
+    }
+    Ok(())
+}
+
+fn checks(v: &[String]) -> Result<(), ValidationError> {
+    if v.len() > limits::MAX_CHECKS
+        || v.iter().any(|c| {
+            c.is_empty()
+                || c.len() > limits::MAX_CHECK_ID
+                || !c
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
+        })
+    {
+        return Err(err("checks", "at most 64 check ids ([a-z0-9._-])"));
+    }
+    Ok(())
+}
+
+fn window(starts: i64, ends: i64) -> Result<(), ValidationError> {
+    if starts < 0 || ends <= starts {
+        return Err(err("ends_ms", "must be after starts_ms"));
+    }
+    Ok(())
 }
 
 /// Parses `addr` or `addr/prefix`, returning the address and prefix length.

@@ -1,0 +1,22 @@
+{
+  "type": "engagements",
+  "id": 40,
+  "items": [
+    {
+      "id": "0b9f3a52-6c1e-4f0e-9a39-2f4f5d6a7c11",
+      "client": "Acme Ltd",
+      "scope": [
+        "192.168.1.0/24"
+      ],
+      "authorised_by": "J. Papadopoulos, IT Manager",
+      "authorisation_note": "SOW-2026-014",
+      "starts_ms": 1765800000000,
+      "ends_ms": 1766400000000,
+      "intrusive": [
+        "verify.http_unauth"
+      ],
+      "created_ms": 1765790000000,
+      "state": "active"
+    }
+  ]
+}

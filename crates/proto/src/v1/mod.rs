@@ -46,6 +46,21 @@ pub enum ClientMessage {
     RenameNetwork(RenameNetwork),
     SetResolver(SetResolver),
     GetResolver(Simple),
+    // Phase 6: vulnerability assessment (see `docs/PROTOCOL.md`, "Assessment").
+    ListEngagements(Simple),
+    CreateEngagement(CreateEngagement),
+    UpdateEngagement(UpdateEngagement),
+    CloseEngagement(EngagementRef),
+    SetIntrusive(SetIntrusive),
+    StartAssessment(StartAssessment),
+    CancelAssessment(Simple),
+    /// Assessment findings of one engagement (`get_findings` is the alerts).
+    GetAssessFindings(EngagementRef),
+    AcknowledgeFinding(AcknowledgeFinding),
+    UpdateCveDb(UpdateCveDb),
+    CancelCveUpdate(Simple),
+    GetCveDbStatus(Simple),
+    GetReport(EngagementRef),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -95,6 +110,8 @@ pub enum Topic {
     /// Device scans: `networks_snapshot` on subscribe, then `scan_progress`,
     /// `device_updated` and `scan_finished`.
     Devices,
+    /// Assessment: `assessment_status` and `cve_db_status` pushes.
+    Assess,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -266,6 +283,13 @@ pub enum ServerMessage {
     /// Success reply to requests that return nothing else.
     Ok(Simple),
     Error(ErrorMsg),
+    // Phase 6: vulnerability assessment.
+    Engagements(EngagementsReply),
+    AssessmentStatus(AssessmentStatus),
+    /// Reply to `get_assess_findings`.
+    Findings(AssessFindings),
+    CveDbStatus(CveDbStatus),
+    Report(Report),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -471,6 +495,17 @@ pub enum ErrorCode {
     Busy,
     /// The feature is switched off or cannot run in this mode.
     Unavailable,
+    // Phase 6: vulnerability assessment.
+    /// The target is outside the engagement's scope.
+    OutOfScope,
+    /// No active engagement covers this action (none, closed or outside its window).
+    NotAuthorised,
+    /// No device inventory exists yet: scan the network first.
+    NoInventory,
+    /// The CVE database is empty or too old: run `update_cve_db`.
+    NeedsUpdate,
+    /// The Mac is no longer on the network the assessment started on.
+    NetworkChanged,
 }
 
 /// Root type used only for JSON Schema export.
@@ -511,6 +546,17 @@ impl ClientMessage {
             Self::RenameNetwork(m) => m.id,
             Self::SetResolver(m) => m.id,
             Self::GetResolver(m) => m.id,
+            Self::ListEngagements(m)
+            | Self::CancelAssessment(m)
+            | Self::CancelCveUpdate(m)
+            | Self::GetCveDbStatus(m) => m.id,
+            Self::CreateEngagement(m) => m.id,
+            Self::UpdateEngagement(m) => m.id,
+            Self::CloseEngagement(m) | Self::GetAssessFindings(m) | Self::GetReport(m) => m.id,
+            Self::SetIntrusive(m) => m.id,
+            Self::StartAssessment(m) => m.id,
+            Self::AcknowledgeFinding(m) => m.id,
+            Self::UpdateCveDb(m) => m.id,
         }
     }
 }

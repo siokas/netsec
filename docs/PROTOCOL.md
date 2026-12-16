@@ -102,6 +102,40 @@ The daemon can run a local DNS resolver that the Mac uses through a temporary ov
 
 For resolver events `server` is `{ip: "127.0.0.1", port: 53}`.
 
+### Assessment (Phase 6, still protocol 1)
+
+Vulnerability assessment is additive: nothing in v1 changed. The capability string is `assess` and the topic is `assess`; clients check `welcome.capabilities`. Until the daemon implements the handlers, every request below replies `error` `unavailable`.
+
+| Client → daemon | Notes |
+|---|---|
+| `list_engagements` | replies `engagements` |
+| `create_engagement` `{client, scope, authorised_by, note?, starts_ms, ends_ms, intrusive}` | `scope` is 1..=64 private IPv4 CIDRs; `ends_ms` after `starts_ms`; `intrusive` lists opted-in check ids. Replies `engagements` (the full list) |
+| `update_engagement` `{engagement_id, client?, scope?, authorised_by?, note?, starts_ms?, ends_ms?}` | omitted fields stay; replies `engagements` |
+| `close_engagement` `{engagement_id}` | replies `engagements` |
+| `set_intrusive` `{engagement_id, checks}` | replaces the opted-in intrusive check ids; replies `engagements` |
+| `start_assessment` `{engagement_id, devices?}` | `devices` are IPv4 addresses; empty means every device in scope. Replies `assessment_status`; progress is pushed on the `assess` topic |
+| `cancel_assessment` | replies `ok` |
+| `get_assess_findings` `{engagement_id}` | replies `findings`. (`get_findings` is the alerts request and keeps its meaning) |
+| `acknowledge_finding` `{engagement_id, key}` | replies `ok`. See the key format below |
+| `update_cve_db` `{nvd_api_key?}` | replies `cve_db_status`; progress is pushed as `cve_db_status` on the `assess` topic |
+| `cancel_cve_update` | replies `ok` |
+| `get_cve_db_status` | replies `cve_db_status` |
+| `get_report` `{engagement_id}` | replies `report` |
+
+| Daemon → client | When |
+|---|---|
+| `engagements` `{items}` | reply to the engagement requests. Each item: `id`, `client`, `scope`, `authorised_by`, `authorisation_note?`, `starts_ms`, `ends_ms`, `intrusive`, `created_ms`, `state` (`active` or `closed`) |
+| `assessment_status` `{engagement_id, state, device_done, device_total, finding_count}` | reply to `start_assessment` and pushed while it runs. `state` is `running`, `done` or `cancelled` |
+| `findings` `{engagement_id, items}` | reply to `get_assess_findings`. Each item: `check_id`, `port?`, `severity`, `title`, `evidence`, `remediation`, `device_ip`, `device_mac`, `cve_id?`, `cvss?`, `kev`, `confidence` (`potential`, `likely`, `confirmed`), `state` (`open`, `acknowledged`, `resolved`), `first_seen_ms`, `last_seen_ms`, `sources` |
+| `cve_db_status` `{cves, kev, nvd_last_ms?, kev_last_ms?, updating, progress?}` | reply to the CVE requests; pushed during an update |
+| `report` `{html}` | reply to `get_report`. The daemon returns the HTML; it never writes a path a client names. The reply may be split into chunks if it does not fit one frame (decided when the daemon handler is built) |
+
+**Finding key.** `acknowledge_finding.key` is `"<ip>|<port>|cve|<cve_id>"` when the finding has a `cve_id`, otherwise `"<ip>|<port>|check|<check_id>"`. A finding without a port uses `0`.
+
+**Secret.** `nvd_api_key` may appear in the `update_cve_db` request only. It is never returned in any reply, push, finding or report, and never logged.
+
+Error codes added with Assessment: `out_of_scope` (target outside the engagement scope), `not_authorised` (no active engagement covers the action, or it is outside its window), `no_inventory` (scan the network first), `needs_update` (the CVE database is empty or too old) and `network_changed` (the Mac left the network the assessment started on). `busy` and `unavailable` are reused.
+
 ### Alerts (`finding`)
 
 `tool_id` names the source: `scan.detect`, `rules` or `devices.scan`. `title` and `detail` are ready to show. `data` holds tool-specific fields:
