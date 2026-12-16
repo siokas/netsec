@@ -14,6 +14,51 @@ pub struct Config {
     pub enforce: EnforceConfig,
     pub alerts: AlertsConfig,
     pub scan: ScanSection,
+    pub devices: DevicesConfig,
+}
+
+/// The Devices tool: on-demand scans of attached private networks.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct DevicesConfig {
+    pub enabled: bool,
+    /// Largest target in addresses; bigger targets are refused.
+    pub max_hosts: usize,
+    /// New TCP connects per second.
+    pub rate_per_sec: u32,
+    /// TCP connects in flight.
+    pub max_in_flight: usize,
+    pub connect_timeout_ms: u64,
+    /// Inventory file, written by the daemon (root, mode 0600).
+    pub path: PathBuf,
+}
+
+impl Default for DevicesConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_hosts: 4096,
+            rate_per_sec: 500,
+            max_in_flight: 256,
+            connect_timeout_ms: 1500,
+            path: "/usr/local/etc/netsec/inventory.json".into(),
+        }
+    }
+}
+
+impl DevicesConfig {
+    pub fn job_config(&self) -> netsec_scan::JobConfig {
+        let d = netsec_scan::Limits::default();
+        netsec_scan::JobConfig::new(
+            netsec_scan::Limits {
+                rate_per_sec: self.rate_per_sec,
+                max_in_flight: self.max_in_flight,
+                per_host: d.per_host.min(self.max_in_flight),
+                connect_timeout: std::time::Duration::from_millis(self.connect_timeout_ms),
+            },
+            self.max_hosts,
+        )
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -260,6 +305,24 @@ impl Config {
         ] {
             anyhow::ensure!((2..=65_535).contains(&v), "scan.{n} must be 2..=65535");
         }
+        let dv = &self.devices;
+        anyhow::ensure!(
+            (1..=4096).contains(&dv.max_hosts),
+            "devices.max_hosts must be 1..=4096"
+        );
+        anyhow::ensure!(
+            (10..=2000).contains(&dv.rate_per_sec),
+            "devices.rate_per_sec must be 10..=2000"
+        );
+        anyhow::ensure!(
+            (1..=1024).contains(&dv.max_in_flight),
+            "devices.max_in_flight must be 1..=1024"
+        );
+        anyhow::ensure!(
+            (200..=10_000).contains(&dv.connect_timeout_ms),
+            "devices.connect_timeout_ms must be 200..=10000"
+        );
+        anyhow::ensure!(dv.path.is_absolute(), "devices.path must be absolute");
         for a in &sc.allow {
             anyhow::ensure!(
                 a.parse::<std::net::IpAddr>().is_ok(),
@@ -280,6 +343,48 @@ mod tests {
         let cfg: Config = toml::from_str(text).unwrap();
         cfg.validate().unwrap();
         assert_eq!(cfg.socket.allowed_uid, Some(501));
+        let d = DevicesConfig::default();
+        assert_eq!(cfg.devices.enabled, d.enabled);
+        assert_eq!(cfg.devices.max_hosts, d.max_hosts);
+        assert_eq!(cfg.devices.rate_per_sec, d.rate_per_sec);
+        assert_eq!(cfg.devices.max_in_flight, d.max_in_flight);
+        assert_eq!(cfg.devices.connect_timeout_ms, d.connect_timeout_ms);
+        assert_eq!(cfg.devices.path, d.path);
+        assert!(text.contains("[devices]"));
+    }
+
+    #[test]
+    fn devices_section_is_range_checked() {
+        let cfg: Config = toml::from_str("").unwrap();
+        assert!(cfg.devices.enabled);
+        assert_eq!(cfg.devices.max_hosts, 4096);
+        assert_eq!(cfg.devices.rate_per_sec, 500);
+        assert_eq!(cfg.devices.max_in_flight, 256);
+        assert_eq!(cfg.devices.connect_timeout_ms, 1500);
+        assert_eq!(
+            cfg.devices.path,
+            PathBuf::from("/usr/local/etc/netsec/inventory.json")
+        );
+        for bad in [
+            "max_hosts = 0",
+            "max_hosts = 4097",
+            "rate_per_sec = 9",
+            "rate_per_sec = 2001",
+            "max_in_flight = 0",
+            "max_in_flight = 1025",
+            "connect_timeout_ms = 199",
+            "connect_timeout_ms = 10001",
+            "path = \"inventory.json\"",
+        ] {
+            let cfg: Config = toml::from_str(&format!("[devices]\n{bad}")).unwrap();
+            assert!(cfg.validate().is_err(), "{bad} accepted");
+        }
+        assert!(toml::from_str::<Config>("[devices]\nports = [22]").is_err());
+        let cfg: Config = toml::from_str("[devices]\nmax_in_flight = 4").unwrap();
+        cfg.validate().unwrap();
+        let j = cfg.devices.job_config();
+        assert_eq!(j.limits.per_host, 4);
+        assert_eq!(j.max_hosts, 4096);
     }
 
     #[test]

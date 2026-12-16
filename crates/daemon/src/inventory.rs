@@ -61,16 +61,6 @@ pub enum InventoryError {
     NotRunning,
 }
 
-impl InventoryError {
-    pub fn code(&self) -> p::ErrorCode {
-        match self {
-            Self::TooManyNetworks | Self::TooManyDevices => p::ErrorCode::LimitReached,
-            Self::UnknownNetwork => p::ErrorCode::NotFound,
-            Self::NotRunning => p::ErrorCode::Internal,
-        }
-    }
-}
-
 /// What one host result changed.
 pub struct Applied {
     pub summary: p::DeviceSummary,
@@ -269,7 +259,7 @@ pub fn port_detail(pi: &PortInfo) -> p::PortDetail {
     }
 }
 
-fn kind_str(k: IfaceKind) -> &'static str {
+pub(crate) fn kind_str(k: IfaceKind) -> &'static str {
     match k {
         IfaceKind::WiFi => "wifi",
         IfaceKind::Ethernet => "ethernet",
@@ -604,12 +594,35 @@ impl Inventory {
 
     /// Records a new scan of `target` as running, creating the network entry
     /// if needed.
+    #[cfg(test)] // the devices actor uses begin_scan_as / its own state
     pub fn begin_scan(
         &mut self,
         key: &str,
         att: &Attached,
         target: Ipv4Net,
         profile: Profile,
+        now_ms: i64,
+    ) -> Result<p::ScanSummary, InventoryError> {
+        let id = self.file.next_scan_id;
+        self.begin_scan_as(key, att, target, profile, id, now_ms)
+    }
+
+    /// Takes the next scan id, for a scan whose network is not known yet
+    /// (the devices actor learns the gateway only after discovery).
+    pub fn reserve_scan_id(&mut self) -> u64 {
+        let id = self.file.next_scan_id;
+        self.file.next_scan_id += 1;
+        id
+    }
+
+    /// [`Self::begin_scan`] with an id from [`Self::reserve_scan_id`].
+    pub fn begin_scan_as(
+        &mut self,
+        key: &str,
+        att: &Attached,
+        target: Ipv4Net,
+        profile: Profile,
+        scan_id: u64,
         now_ms: i64,
     ) -> Result<p::ScanSummary, InventoryError> {
         let nets = &mut self.file.networks;
@@ -635,7 +648,7 @@ impl Inventory {
             s.finished_ms = Some(now_ms);
         }
         let scan = p::ScanSummary {
-            scan_id: self.file.next_scan_id,
+            scan_id,
             target: target.to_string(),
             profile: match profile {
                 Profile::Quick => "quick",
@@ -649,7 +662,7 @@ impl Inventory {
             hosts_up: 0,
             open_ports: 0,
         };
-        self.file.next_scan_id += 1;
+        self.file.next_scan_id = self.file.next_scan_id.max(scan_id + 1);
         net.scans.push(scan.clone());
         let extra = net.scans.len().saturating_sub(MAX_SCANS);
         net.scans.drain(..extra);
@@ -863,6 +876,7 @@ impl Inventory {
     }
 
     /// The scan in progress, with its network key.
+    #[cfg(test)] // the devices actor uses begin_scan_as / its own state
     pub fn running(&self) -> Option<(String, p::ScanSummary)> {
         self.file.networks.iter().find_map(|(k, n)| {
             n.scans
@@ -944,6 +958,7 @@ impl Inventory {
     }
 
     /// Scan summaries of a network, oldest first.
+    #[cfg(test)] // the devices actor uses begin_scan_as / its own state
     pub fn scans(&self, key: &str) -> Vec<p::ScanSummary> {
         self.file
             .networks
@@ -1092,6 +1107,36 @@ mod tests {
 
     fn key1() -> String {
         network_key(net("192.168.1.0/24"), Some(GW1), "en0")
+    }
+
+    #[test]
+    fn reserved_scan_id_is_used_once() {
+        let mut inv = Inventory::empty(None);
+        let id = inv.reserve_scan_id();
+        let s = inv
+            .begin_scan_as(
+                &key1(),
+                &attached("192.168.1.0/24"),
+                net("192.168.1.0/24"),
+                Profile::Quick,
+                id,
+                5,
+            )
+            .unwrap();
+        assert_eq!((s.scan_id, s.started_ms), (id, 5));
+        inv.finish_scan(&key1(), &completed(), 6).unwrap();
+        // A reserved id that never began a scan is not handed out again.
+        let skipped = inv.reserve_scan_id();
+        let next = inv
+            .begin_scan(
+                &key1(),
+                &attached("192.168.1.0/24"),
+                net("192.168.1.0/24"),
+                Profile::Quick,
+                7,
+            )
+            .unwrap();
+        assert!(next.scan_id > skipped && skipped > id);
     }
 
     #[test]

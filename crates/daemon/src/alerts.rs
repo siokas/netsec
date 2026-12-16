@@ -156,6 +156,32 @@ impl AlertStore {
             .collect()
     }
 
+    pub fn has_key(&self, key: &str) -> bool {
+        self.by_key.contains_key(key)
+    }
+
+    /// The keys starting with `prefix` of the alerts `ids`.
+    pub fn keys_with_prefix(&self, ids: &[u64], prefix: &str) -> Vec<String> {
+        let wanted: std::collections::HashSet<u64> = ids.iter().copied().collect();
+        let mut keys: Vec<String> = self
+            .by_key
+            .iter()
+            .filter(|(k, id)| wanted.contains(id) && k.starts_with(prefix))
+            .map(|(k, _)| k.clone())
+            .collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    /// Removes the alerts with these keys; returns the ids removed.
+    pub fn remove_keys(&mut self, keys: &[String]) -> Vec<u64> {
+        let ids: Vec<u64> = keys
+            .iter()
+            .filter_map(|k| self.by_key.get(k).copied())
+            .collect();
+        ids.into_iter().filter(|id| self.remove(*id)).collect()
+    }
+
     pub fn unacknowledged(&self) -> u64 {
         self.items.values().filter(|f| !f.acknowledged).count() as u64
     }
@@ -228,5 +254,29 @@ mod tests {
         assert_eq!(s.delete(&[2], false), vec![2]);
         assert_eq!(s.delete(&[], true).len(), 3);
         assert_eq!(s.len(), 0);
+    }
+
+    #[test]
+    fn keys_by_prefix_and_removal_by_key() {
+        let mut s = AlertStore::new(10);
+        let a = s.record(alert(
+            Some("device:n:m:telnet.open:23"),
+            1,
+            p::Severity::High,
+        ));
+        let b = s.record(alert(Some("rule:1:app:host"), 2, p::Severity::Low));
+        let c = s.record(alert(None, 3, p::Severity::Low));
+        assert!(s.has_key("device:n:m:telnet.open:23"));
+        assert!(!s.has_key("device:other"));
+        assert_eq!(
+            s.keys_with_prefix(&[a.finding_id, b.finding_id, c.finding_id], "device:"),
+            vec!["device:n:m:telnet.open:23".to_string()]
+        );
+        assert_eq!(
+            s.remove_keys(&["device:n:m:telnet.open:23".into(), "device:gone".into()]),
+            vec![a.finding_id]
+        );
+        assert!(!s.has_key("device:n:m:telnet.open:23"));
+        assert_eq!(s.len(), 2);
     }
 }

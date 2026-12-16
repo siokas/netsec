@@ -7,11 +7,10 @@ mod alerts;
 mod attrib;
 mod config;
 mod convert;
+mod devices;
 mod enforce;
 mod engine;
 mod hub;
-// Used by the devices actor (wired in with the Devices IPC handlers).
-#[allow(dead_code)]
 mod inventory;
 mod ipc;
 mod logging;
@@ -53,6 +52,12 @@ struct Args {
     /// Never block (block rules only raise alerts).
     #[arg(long)]
     no_enforce: bool,
+    /// Refuse device scans (the device inventory stays readable).
+    #[arg(long)]
+    no_scan: bool,
+    /// Override devices.path, the device inventory (development).
+    #[arg(long)]
+    inventory: Option<PathBuf>,
 }
 
 fn load_config(args: &Args) -> anyhow::Result<Config> {
@@ -68,6 +73,9 @@ fn load_config(args: &Args) -> anyhow::Result<Config> {
     }
     if let Some(r) = &args.rules {
         cfg.rules.path = std::path::absolute(r)?;
+    }
+    if let Some(i) = &args.inventory {
+        cfg.devices.path = std::path::absolute(i)?;
     }
     cfg.validate()?;
     Ok(cfg)
@@ -129,6 +137,7 @@ async fn run(cfg: Config, args: Args) -> anyhow::Result<()> {
     let enforcer = enforce::Enforcer::start(&cfg.enforce, why_disabled, enforce_tx)?;
 
     let rules = rules::RuleSet::load(&cfg.rules.path);
+    let (ack_tx, ack_rx) = tokio::sync::mpsc::channel(64);
     let (hub, mut handle, hub_reqs) = hub::Hub::new(
         engine.names.clone(),
         engine.registry.clone(),
@@ -137,11 +146,27 @@ async fn run(cfg: Config, args: Args) -> anyhow::Result<()> {
         rules,
         cfg.alerts.max,
         enforcer.handle.clone(),
+        ack_tx,
     );
     handle.scan_enabled = cfg.scan.enabled;
     let hub_task = tokio::spawn(hub.run(delta_rx, attrib_res_rx, hub_reqs, enforce_rx));
+
+    // Device scans send packets: never from a replay, and only when allowed.
+    let scans = if replaying {
+        Err("replay mode".to_string())
+    } else if args.no_scan {
+        Err("started with --no-scan".to_string())
+    } else if !cfg.devices.enabled {
+        Err("devices.enabled = false".to_string())
+    } else {
+        Ok(())
+    };
+    let inventory = inventory::Inventory::load(&cfg.devices.path);
+    let (devices, devices_task) =
+        devices::start(&cfg.devices, inventory, scans, handle.clone(), ack_rx);
+
     let socket_path = server_cfg.path.clone();
-    let server = tokio::spawn(ipc::serve(listener, server_cfg, handle));
+    let server = tokio::spawn(ipc::serve(listener, server_cfg, handle, devices.clone()));
 
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     tokio::select! {
@@ -152,6 +177,14 @@ async fn run(cfg: Config, args: Args) -> anyhow::Result<()> {
     tracing::info!("shutting down");
     server.abort();
     ipc::remove_socket(&socket_path);
+    // Stop any scan and save the inventory with the scan marked interrupted.
+    if tokio::time::timeout(std::time::Duration::from_secs(3), devices.shutdown())
+        .await
+        .is_err()
+    {
+        tracing::warn!("devices actor did not stop in time");
+    }
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), devices_task).await;
     // Remove pf rules and release the pf reference before anything else.
     tokio::task::spawn_blocking(move || enforcer.shutdown()).await?;
     tokio::task::spawn_blocking(move || engine.shutdown()).await?;

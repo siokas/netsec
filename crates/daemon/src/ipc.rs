@@ -6,6 +6,7 @@
 //! complete within 2 s, requests are rate limited, and every request is
 //! validated before it reaches the hub.
 
+use crate::devices::DevicesHandle;
 use crate::hub::{HubHandle, HubReq};
 use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
@@ -65,7 +66,12 @@ pub fn remove_socket(path: &Path) {
     }
 }
 
-pub async fn serve(listener: UnixListener, cfg: ServerConfig, hub: HubHandle) {
+pub async fn serve(
+    listener: UnixListener,
+    cfg: ServerConfig,
+    hub: HubHandle,
+    devices: DevicesHandle,
+) {
     let slots = Arc::new(Semaphore::new(cfg.max_clients));
     loop {
         let (stream, _) = match listener.accept().await {
@@ -94,9 +100,10 @@ pub async fn serve(listener: UnixListener, cfg: ServerConfig, hub: HubHandle) {
             continue;
         };
         let hub = hub.clone();
+        let devices = devices.clone();
         tokio::spawn(async move {
             let started = Instant::now();
-            match session(stream, hub).await {
+            match session(stream, hub, devices).await {
                 Ok(()) => tracing::info!(
                     uid,
                     secs = started.elapsed().as_secs(),
@@ -202,6 +209,7 @@ async fn handshake(conn: &mut Conn) -> anyhow::Result<()> {
             "tools".into(),
             "findings".into(),
             "rules".into(),
+            "devices".into(),
         ],
     });
     send_msg(conn, &welcome).await
@@ -242,6 +250,7 @@ async fn ask<T>(
 async fn snapshot(
     conn: &mut Conn,
     hub: &HubHandle,
+    devices: &DevicesHandle,
     topic: Topic,
     id: Option<u64>,
 ) -> anyhow::Result<()> {
@@ -298,12 +307,17 @@ async fn snapshot(
             let reply = ask(hub, |reply| HubReq::Call { msg, reply }).await?;
             send_msg(conn, &reply).await
         }
-        // Served by the devices actor once it is wired in; nothing to send yet.
-        Topic::Devices => Ok(()),
+        // Networks and the scan in progress; the app then asks get_devices.
+        Topic::Devices => {
+            let reply = devices
+                .call(ClientMessage::GetNetworks(p::Simple { id }))
+                .await;
+            send_msg(conn, &reply).await
+        }
     }
 }
 
-async fn session(stream: UnixStream, hub: HubHandle) -> anyhow::Result<()> {
+async fn session(stream: UnixStream, hub: HubHandle, devices: DevicesHandle) -> anyhow::Result<()> {
     let mut conn = Framed::new(stream, codec());
     handshake(&mut conn).await?;
     // Subscribe to the broadcast before any snapshot so no update is missed
@@ -335,14 +349,14 @@ async fn session(stream: UnixStream, hub: HubHandle) -> anyhow::Result<()> {
                         continue;
                     }
                 };
-                handle(&mut conn, &hub, &mut topics, msg).await?;
+                handle(&mut conn, &hub, &devices, &mut topics, msg).await?;
             }
             ev = events.recv() => match ev {
                 Ok(ev) => if topics.contains(&ev.topic) { send(&mut conn, ev.payload).await? },
                 Err(broadcast::error::RecvError::Lagged(n)) => {
                     tracing::debug!(missed = n, "client lagging; resending snapshots");
                     for t in topics.clone() {
-                        snapshot(&mut conn, &hub, t, None).await?;
+                        snapshot(&mut conn, &hub, &devices, t, None).await?;
                     }
                 }
                 Err(broadcast::error::RecvError::Closed) => return Ok(()),
@@ -354,6 +368,7 @@ async fn session(stream: UnixStream, hub: HubHandle) -> anyhow::Result<()> {
 async fn handle(
     conn: &mut Conn,
     hub: &HubHandle,
+    devices: &DevicesHandle,
     topics: &mut HashSet<Topic>,
     msg: ClientMessage,
 ) -> anyhow::Result<()> {
@@ -369,7 +384,7 @@ async fn handle(
         ClientMessage::Subscribe(s) => {
             for t in s.topics {
                 if topics.insert(t) {
-                    snapshot(conn, hub, t, id).await?;
+                    snapshot(conn, hub, devices, t, id).await?;
                 }
             }
             Ok(())
@@ -414,7 +429,7 @@ async fn handle(
             .await?;
             send_msg(conn, &ServerMessage::DnsEvents(p::DnsEvents { id, events })).await
         }
-        ClientMessage::GetStatus(_) => snapshot(conn, hub, Topic::Status, id).await,
+        ClientMessage::GetStatus(_) => snapshot(conn, hub, devices, Topic::Status, id).await,
         ClientMessage::GetTools(_) => {
             let tools = vec![
                 p::ToolInfo {
@@ -442,6 +457,11 @@ async fn handle(
                     name: "Rules (alert and block)".into(),
                     enabled: true,
                 },
+                p::ToolInfo {
+                    id: "devices.scan".into(),
+                    name: "Devices (network scan)".into(),
+                    enabled: devices.enabled,
+                },
             ];
             send_msg(conn, &ServerMessage::Tools(p::Tools { id, tools })).await
         }
@@ -455,15 +475,12 @@ async fn handle(
             let reply = ask(hub, |reply| HubReq::Call { msg: m, reply }).await?;
             send_msg(conn, &reply).await
         }
-        // Until the devices actor is wired in, scanning is off.
-        ClientMessage::GetNetworks(_)
+        m @ (ClientMessage::GetNetworks(_)
         | ClientMessage::StartScan(_)
         | ClientMessage::CancelScan(_)
         | ClientMessage::GetDevices(_)
         | ClientMessage::GetDevice(_)
         | ClientMessage::ForgetDevice(_)
-        | ClientMessage::RenameNetwork(_) => {
-            send_msg(conn, &error(id, ErrorCode::Unavailable, "scanning is off")).await
-        }
+        | ClientMessage::RenameNetwork(_)) => send_msg(conn, &devices.call(m).await).await,
     }
 }

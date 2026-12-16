@@ -47,3 +47,15 @@ arp_threshold = 30    # distinct ARP targets
 ping_threshold = 10   # distinct ping targets
 # Sources that are never reported, e.g. your router:
 allow = []
+
+[devices]
+# The Devices tool: on-demand ARP discovery and port scans of the private
+# Wi-Fi or Ethernet network this Mac is on. Started with --no-scan (or in
+# replay mode), scans are refused but the inventory stays readable.
+enabled = true
+max_hosts = 4096          # largest target in addresses (1..=4096, a /20)
+rate_per_sec = 500        # new TCP connects per second (10..=2000)
+max_in_flight = 256       # TCP connects in flight (1..=1024)
+connect_timeout_ms = 1500 # 200..=10000
+# Remembered devices, written by the daemon (root, mode 0600).
+path = "/usr/local/etc/netsec/inventory.json"

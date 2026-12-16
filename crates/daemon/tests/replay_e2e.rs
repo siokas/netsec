@@ -172,6 +172,8 @@ fn replay_end_to_end() {
                 "--no-file-log",
                 "--rules",
                 dir.path().join("rules.json").to_str().unwrap(),
+                "--inventory",
+                dir.path().join("inventory.json").to_str().unwrap(),
             ])
             .spawn()
             .unwrap(),
@@ -297,6 +299,10 @@ fn rules_alerts_and_scan_detection() {
             .args(["--socket", sock.to_str().unwrap()])
             .args(["--replay", pcap.to_str().unwrap(), "--replay-loop"])
             .args(["--rules", rules.to_str().unwrap(), "--no-file-log"])
+            .args([
+                "--inventory",
+                dir.path().join("inventory.json").to_str().unwrap(),
+            ])
             .spawn()
             .unwrap(),
     );
@@ -407,4 +413,112 @@ fn rules_alerts_and_scan_detection() {
     let stored: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&rules).unwrap()).unwrap();
     assert_eq!(stored["rules"].as_array().unwrap().len(), 0);
+}
+
+#[test]
+fn devices_refused_in_replay() {
+    use netsec_proto::v1::ErrorCode;
+    let dir = tempfile::tempdir().unwrap();
+    let pcap = dir.path().join("t.pcap");
+    let sock = dir.path().join("netsecd.sock");
+    let inventory = dir.path().join("inventory.json");
+    write_pcap(&pcap);
+    std::fs::write(dir.path().join("empty.toml"), "").unwrap();
+    let _d = Daemon(
+        Command::new(env!("CARGO_BIN_EXE_netsecd"))
+            .args(["--config", dir.path().join("empty.toml").to_str().unwrap()])
+            .args(["--socket", sock.to_str().unwrap()])
+            .args(["--replay", pcap.to_str().unwrap(), "--replay-loop"])
+            .args(["--rules", dir.path().join("rules.json").to_str().unwrap()])
+            .args(["--inventory", inventory.to_str().unwrap(), "--no-file-log"])
+            .spawn()
+            .unwrap(),
+    );
+    let mut s = connect(&sock);
+    send(&mut s, &hello());
+    let w = wait_for(&mut s, 5, |m| match m {
+        ServerMessage::Welcome(w) => Some(w),
+        _ => None,
+    });
+    assert!(w.capabilities.iter().any(|c| c == "devices"), "{w:?}");
+
+    // Subscribing to devices sends the networks snapshot, with no scan.
+    send_raw(
+        &mut s,
+        br#"{"type":"subscribe","id":1,"topics":["devices"]}"#,
+    );
+    let snap = wait_for(&mut s, 5, |m| match m {
+        ServerMessage::NetworksSnapshot(n) => Some(n),
+        _ => None,
+    });
+    assert_eq!(snap.id, Some(1));
+    assert!(snap.active_scan.is_none());
+    assert!(snap.networks.iter().all(|n| n.devices == 0));
+
+    send_raw(&mut s, br#"{"type":"get_networks","id":2}"#);
+    wait_for(&mut s, 5, |m| match m {
+        ServerMessage::NetworksSnapshot(n) if n.id == Some(2) => Some(()),
+        _ => None,
+    });
+
+    let mut expect_error = |body: &[u8], id: u64| {
+        send_raw(&mut s, body);
+        wait_for(&mut s, 5, |m| match m {
+            // Validation errors from the proto layer carry no id.
+            ServerMessage::Error(e) if e.id == Some(id) || e.id.is_none() => Some(e),
+            _ => None,
+        })
+    };
+    // A valid-looking scan is refused: replay mode never sends packets.
+    let e = expect_error(
+        br#"{"type":"start_scan","id":3,"target":"192.168.1.0/24","interface":"en0","profile":"quick"}"#,
+        3,
+    );
+    assert_eq!(e.code, ErrorCode::Unavailable);
+    assert!(e.message.contains("scanning is off"), "{}", e.message);
+    // Bad targets are named as such.
+    let e = expect_error(
+        br#"{"type":"start_scan","id":4,"target":"8.8.8.0/24","interface":"en0","profile":"quick"}"#,
+        4,
+    );
+    assert_eq!(e.code, ErrorCode::InvalidRequest);
+    assert!(e.message.contains("private"), "{}", e.message);
+    let e = expect_error(
+        br#"{"type":"start_scan","id":5,"target":"192.168.1.0/24","interface":"utun3","profile":"quick"}"#,
+        5,
+    );
+    assert_eq!(e.code, ErrorCode::InvalidRequest);
+    let e = expect_error(
+        br#"{"type":"start_scan","id":6,"target":"192.168.1.0/24","interface":"en0","profile":"full"}"#,
+        6,
+    );
+    assert_eq!(e.code, ErrorCode::InvalidRequest);
+    // Unknown network and device.
+    let e = expect_error(
+        br#"{"type":"get_device","id":7,"network":"192.168.1.0/24@en0","mac":"02:00:00:00:00:01"}"#,
+        7,
+    );
+    assert_eq!(e.code, ErrorCode::NotFound);
+    let e = expect_error(
+        br#"{"type":"forget_device","id":8,"network":"192.168.1.0/24@en0","mac":"02:00:00:00:00:01"}"#,
+        8,
+    );
+    assert_eq!(e.code, ErrorCode::NotFound);
+    let e = expect_error(
+        br#"{"type":"rename_network","id":9,"network":"192.168.1.0/24@en0","name":"Office"}"#,
+        9,
+    );
+    assert_eq!(e.code, ErrorCode::NotFound);
+
+    send_raw(&mut s, br#"{"type":"get_tools","id":10}"#);
+    let tools = wait_for(&mut s, 5, |m| match m {
+        ServerMessage::Tools(t) => Some(t.tools),
+        _ => None,
+    });
+    let dev = tools
+        .iter()
+        .find(|t| t.id == "devices.scan")
+        .expect("devices.scan listed");
+    assert!(!dev.enabled, "scans are off in replay mode");
+    assert!(!inventory.exists(), "nothing written without a change");
 }

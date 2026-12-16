@@ -63,7 +63,17 @@ pub enum HubReq {
         msg: ClientMessage,
         reply: oneshot::Sender<ServerMessage>,
     },
+    /// Alerts from the devices actor (new or returning risks, changes).
+    RaiseAlerts(Vec<NewAlert>),
+    /// Alerts to raise only if no alert with that key is held (re-raised
+    /// open risks after a restart).
+    RestoreAlerts(Vec<NewAlert>),
+    /// Removes the alerts with these keys (resolved device risks).
+    RemoveAlerts(Vec<String>),
 }
+
+/// Key prefix of the devices actor's alerts.
+pub const DEVICE_ALERT_PREFIX: &str = "device:";
 
 #[derive(Clone)]
 pub struct HubHandle {
@@ -158,6 +168,8 @@ pub struct Hub {
     targets_dirty: bool,
     /// Rule counters changed and clients should get a `rules` push.
     rules_dirty: bool,
+    /// Keys of acknowledged device alerts go to the devices actor.
+    device_acks: mpsc::Sender<Vec<String>>,
 }
 
 fn now_ms() -> i64 {
@@ -169,6 +181,7 @@ fn encode(msg: &ServerMessage) -> Bytes {
 }
 
 impl Hub {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         names: Arc<IfaceNames>,
         registry: Arc<CaptureRegistry>,
@@ -177,6 +190,7 @@ impl Hub {
         rules: RuleSet,
         alerts_max: usize,
         enforce: EnforceHandle,
+        device_acks: mpsc::Sender<Vec<String>>,
     ) -> (Self, HubHandle, mpsc::Receiver<HubReq>) {
         let (events, _) = broadcast::channel(256);
         let (req_tx, req_rx) = mpsc::channel(64);
@@ -200,6 +214,7 @@ impl Hub {
             rules,
             enforce,
             rules_dirty: false,
+            device_acks,
         };
         (
             hub,
@@ -707,6 +722,12 @@ impl Hub {
             }),
             ClientMessage::AckFindings(s) => {
                 let ids = self.alerts.acknowledge(&s.finding_ids, s.all);
+                let keys = self.alerts.keys_with_prefix(&ids, DEVICE_ALERT_PREFIX);
+                if !keys.is_empty() && self.device_acks.try_send(keys).is_err() {
+                    tracing::warn!(
+                        "devices actor busy; acknowledgement not recorded in the inventory"
+                    );
+                }
                 if !ids.is_empty() {
                     self.publish(
                         Topic::Findings,
@@ -796,6 +817,30 @@ impl Hub {
             }
             HubReq::Call { msg, reply } => {
                 let _ = reply.send(self.call(msg));
+            }
+            HubReq::RaiseAlerts(alerts) => {
+                for a in alerts {
+                    self.raise(a);
+                }
+            }
+            HubReq::RestoreAlerts(alerts) => {
+                for a in alerts {
+                    if !a.key.as_deref().is_some_and(|k| self.alerts.has_key(k)) {
+                        self.raise(a);
+                    }
+                }
+            }
+            HubReq::RemoveAlerts(keys) => {
+                let removed = self.alerts.remove_keys(&keys);
+                if !removed.is_empty() {
+                    self.publish(
+                        Topic::Findings,
+                        &ServerMessage::FindingsChanged(p::FindingsChanged {
+                            acknowledged: Vec::new(),
+                            removed,
+                        }),
+                    );
+                }
             }
         }
     }
