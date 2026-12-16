@@ -1299,7 +1299,6 @@ dependencies = [
  "rustls",
  "serde",
  "sha2",
- "tempfile",
  "thiserror",
  "tokio",
  "tokio-rustls",

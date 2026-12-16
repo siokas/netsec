@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 use crate::arp::Found;
 use crate::connect::{Limits, PortState, scan_ports};
 use crate::error::ScanError;
-use crate::names::{Names, os_guess, resolve_names};
+use crate::names::{Names, dns_servers, os_guess, rdns_server, resolve_names};
 use crate::ports::TOP_100;
 use crate::probe::{PortInfo, inspect_port};
 use crate::risk::{Risk, risks};
@@ -138,7 +138,7 @@ impl JobConfig {
         if let Some(r) = &self.test.resolver {
             return Arc::clone(r);
         }
-        Arc::new(|ip| Box::pin(resolve_names(ip)))
+        Arc::new(|ip, dns| Box::pin(resolve_names(ip, dns)))
     }
 
     fn validate(&self, target: Ipv4Net, iface: &str, attached: &[Attached]) -> Option<Attached> {
@@ -153,7 +153,8 @@ impl JobConfig {
 }
 
 type Inspector = Arc<dyn Fn(IpAddr, u16) -> BoxFuture<'static, PortInfo> + Send + Sync>;
-type Resolver = Arc<dyn Fn(Ipv4Addr) -> BoxFuture<'static, Names> + Send + Sync>;
+/// Name lookup of a host; the second argument is the reverse-DNS resolver, if any.
+type Resolver = Arc<dyn Fn(Ipv4Addr, Option<Ipv4Addr>) -> BoxFuture<'static, Names> + Send + Sync>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
@@ -521,6 +522,8 @@ async fn phases(
     let sem = Arc::new(Semaphore::new(INSPECT_IN_FLIGHT));
     let inspector = cfg.inspector();
     let resolver = cfg.resolver();
+    // Reverse DNS only to a resolver on the scanned network itself; read once per job.
+    let dns = rdns_server(&dns_servers(), att.net);
     let mut work = Vec::new();
     for (ip, f) in &live {
         let mut p = open.remove(ip).unwrap_or_default();
@@ -555,6 +558,7 @@ async fn phases(
             Arc::clone(counters),
             Arc::clone(&inspector),
             Arc::clone(&resolver),
+            dns,
         ));
         bare.insert(handle.id(), host);
     }
@@ -608,11 +612,12 @@ async fn inspect_host(
     counters: Arc<Counters>,
     inspector: Inspector,
     resolver: Resolver,
+    dns: Option<Ipv4Addr>,
 ) -> HostResult {
     let ip = host.ip;
     let names = async {
         let _permit = sem.acquire().await;
-        let n = resolver(ip).await;
+        let n = resolver(ip, dns).await;
         counters.add_done();
         n
     };
@@ -1048,7 +1053,7 @@ mod tests {
     }
 
     fn quiet_names() -> Resolver {
-        Arc::new(|_| Box::pin(async { Names::default() }))
+        Arc::new(|_, _| Box::pin(async { Names::default() }))
     }
 
     async fn run_collect(

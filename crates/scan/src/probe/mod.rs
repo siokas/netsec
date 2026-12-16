@@ -1,6 +1,7 @@
 //! Read-only service inspection. Parsers are pure functions over bytes; only [`inspect_port`]
 //! and [`read_capped`] touch the network. The only bytes ever sent are the HTTP `GET`, the SMB
-//! negotiate requests, the RDP connection request and Redis `PING`.
+//! negotiate requests, the RDP connection request and Redis `PING`, and never any of them to
+//! a [`CONNECT_ONLY_PORTS`] port.
 
 pub mod banner;
 pub mod http;
@@ -40,6 +41,13 @@ const MAX_READ: usize = 64 * 1024;
 const BANNER_MAX: usize = 1024;
 const HTTP_PORTS: [u16; 6] = [80, 8000, 8008, 8080, 8081, 8888];
 const TLS_PORTS: [u16; 9] = [443, 465, 636, 853, 993, 995, 5986, 8443, 9443];
+
+/// Ports that are only connect-scanned: no bytes are sent, no banner is read and no HTTP
+/// fallback runs. A printer prints whatever arrives on its raw ports, so even an HTTP `GET` to
+/// one would waste a page:
+/// - 9100-9107: raw printing (HP JetDirect / AppSocket), one port per printer queue.
+/// - 515: LPD (line printer daemon).
+pub const CONNECT_ONLY_PORTS: [u16; 9] = [9100, 9101, 9102, 9103, 9104, 9105, 9106, 9107, 515];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Service {
@@ -165,6 +173,7 @@ pub(crate) fn plan(port: u16) -> Plan {
         tls: false,
     };
     match port {
+        p if CONNECT_ONLY_PORTS.contains(&p) => none,
         445 => Plan { smb: true, ..none },
         3389 => Plan { rdp: true, ..none },
         6379 => Plan {
@@ -529,6 +538,47 @@ mod tests {
         assert!(u.banner && u.http && only(u) == 2);
         let t = plan(443);
         assert!(t.tls && only(t) == 1);
+    }
+
+    #[test]
+    fn printer_ports_are_connect_only() {
+        for port in [9100, 9101, 9102, 9103, 9104, 9105, 9106, 9107, 515] {
+            let p = plan(port);
+            assert!(
+                !(p.banner || p.http || p.smb || p.rdp || p.redis || p.tls),
+                "port {port} must get no probe: {p:?}"
+            );
+        }
+        // Neighbours keep the default plan.
+        assert!(plan(9108).http && plan(514).http);
+    }
+
+    #[tokio::test]
+    async fn raw_printer_port_receives_nothing() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let got = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let g = std::sync::Arc::clone(&got);
+        tokio::spawn(async move {
+            // A silent JetDirect-like server: never speaks, counts every byte received.
+            while let Ok((mut s, _)) = l.accept().await {
+                let g = std::sync::Arc::clone(&g);
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    while let Ok(n) = s.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        g.fetch_add(n, std::sync::atomic::Ordering::SeqCst);
+                    }
+                });
+            }
+        });
+        let info = inspect_port_as(LO, port, 9100).await;
+        // Anything sent late would still arrive within this window.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(got.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(info.http.is_none() && info.tls.is_none());
     }
 
     #[tokio::test]

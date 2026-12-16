@@ -17,6 +17,7 @@ use tokio::time::{Instant, timeout_at};
 use crate::probe::PortInfo;
 use crate::probe::Service;
 use crate::probe::text::sanitize;
+use crate::target::Ipv4Net;
 
 /// Longest stored name.
 const NAME_MAX: usize = 253;
@@ -254,6 +255,16 @@ pub fn dns_servers() -> Vec<IpAddr> {
         .unwrap_or_default()
 }
 
+/// The resolver that may be asked for reverse names of hosts on `net`: the first IPv4
+/// resolver inside `net` itself (normally the router). A public, IPv6, VPN or other-network
+/// resolver would learn every address scanned, so with none on `net` reverse DNS is skipped.
+pub fn rdns_server(servers: &[IpAddr], net: Ipv4Net) -> Option<Ipv4Addr> {
+    servers.iter().find_map(|s| match s {
+        IpAddr::V4(a) if net.contains(*a) => Some(*a),
+        _ => None,
+    })
+}
+
 /// Reverse lookup (PTR) query for `ip`.
 pub fn ptr_query(ip: Ipv4Addr) -> Vec<u8> {
     let [a, b, c, d] = ip.octets();
@@ -317,21 +328,24 @@ async fn netbios_names(ip: Ipv4Addr, deadline: Instant) -> Option<(String, Optio
     parse_nbstat(&udp_exchange(target, &nbstat_query(), deadline).await?)
 }
 
-async fn reverse_dns(ip: Ipv4Addr, deadline: Instant) -> Option<String> {
-    let server = *dns_servers().first()?;
-    let target = SocketAddr::new(server, DNS_PORT);
+async fn reverse_dns(ip: Ipv4Addr, server: Ipv4Addr, deadline: Instant) -> Option<String> {
+    let target = SocketAddr::new(server.into(), DNS_PORT);
     parse_ptr(&udp_exchange(target, &ptr_query(ip), deadline).await?)
 }
 
 /// Look up the names of one host: mDNS, NetBIOS and reverse DNS, concurrently, all within one
-/// 3 s deadline.
-pub async fn resolve_names(ip: Ipv4Addr) -> Names {
+/// 3 s deadline. Reverse DNS goes only to `dns`, the resolver chosen by [`rdns_server`]; with
+/// `None` it is skipped.
+pub async fn resolve_names(ip: Ipv4Addr, dns: Option<Ipv4Addr>) -> Names {
     let deadline = Instant::now() + DEADLINE;
-    let (mut names, nb, rdns) = tokio::join!(
-        mdns_names(ip, deadline),
-        netbios_names(ip, deadline),
-        reverse_dns(ip, deadline)
-    );
+    let rdns = async {
+        match dns {
+            Some(server) => reverse_dns(ip, server, deadline).await,
+            None => None,
+        }
+    };
+    let (mut names, nb, rdns) =
+        tokio::join!(mdns_names(ip, deadline), netbios_names(ip, deadline), rdns);
     if let Some((name, workgroup)) = nb {
         names.netbios = Some(name);
         names.workgroup = workgroup;
@@ -345,6 +359,19 @@ const SSH_DISTROS: [&str; 10] = [
     "Red Hat",
 ];
 
+/// Whether `word` occurs in `text` with no letter or digit right before or after it, so
+/// `arch` matches "Arch-1" but not "search" or "march".
+fn contains_word(text: &str, word: &str) -> bool {
+    let b = text.as_bytes();
+    text.match_indices(word).any(|(i, _)| {
+        let end = i + word.len();
+        let before = i.checked_sub(1).and_then(|j| b.get(j));
+        let after = b.get(end);
+        !before.is_some_and(u8::is_ascii_alphanumeric)
+            && !after.is_some_and(u8::is_ascii_alphanumeric)
+    })
+}
+
 fn ssh_distro(p: &PortInfo) -> Option<(&'static str, String)> {
     if p.service != Service::Ssh {
         return None;
@@ -356,7 +383,7 @@ fn ssh_distro(p: &PortInfo) -> Option<(&'static str, String)> {
     } else {
         SSH_DISTROS
             .iter()
-            .find(|d| lower.contains(&d.to_ascii_lowercase()))?
+            .find(|d| contains_word(&lower, &d.to_ascii_lowercase()))?
     };
     Some((tag, format!("SSH banner on port {}: {text}", p.port)))
 }
@@ -378,7 +405,7 @@ fn model_guess(model: &str) -> String {
 }
 
 /// A one-line OS guess and the evidence behind it. Preference: SSH distribution tag, NetBIOS
-/// (Windows), mDNS model, HTTP `Server`. `None` when there is no evidence.
+/// (Windows or Samba), mDNS model, HTTP `Server`. `None` when there is no evidence.
 pub fn os_guess(names: &Names, ports: &[PortInfo]) -> Option<(String, Vec<String>)> {
     let mut guesses: Vec<String> = Vec::new();
     let mut evidence: Vec<String> = Vec::new();
@@ -387,7 +414,8 @@ pub fn os_guess(names: &Names, ports: &[PortInfo]) -> Option<(String, Vec<String
         evidence.push(ev);
     }
     if let Some(nb) = &names.netbios {
-        guesses.push("Windows".to_string());
+        // Samba (NAS boxes, Linux servers) answers NetBIOS too.
+        guesses.push("Windows or Samba".to_string());
         evidence.push(format!("NetBIOS name {nb}"));
     }
     if let Some(model) = &names.model {
@@ -641,6 +669,35 @@ mod tests {
     }
 
     #[test]
+    fn rdns_only_to_a_resolver_inside_the_network() {
+        let net: Ipv4Net = "192.168.1.0/24".parse().unwrap();
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        // The router on the scanned network is used.
+        assert_eq!(
+            rdns_server(&[ip("192.168.1.1")], net),
+            Some(Ipv4Addr::new(192, 168, 1, 1))
+        );
+        // Public, IPv6 and other private (VPN, other LAN) resolvers are skipped.
+        for s in ["8.8.8.8", "1.1.1.1", "fe80::1", "2001:db8::53", "10.8.0.1"] {
+            assert_eq!(rdns_server(&[ip(s)], net), None, "{s}");
+        }
+        // The first one inside the network wins, wherever it is listed.
+        assert_eq!(
+            rdns_server(
+                &[
+                    ip("1.1.1.1"),
+                    ip("10.8.0.1"),
+                    ip("192.168.1.53"),
+                    ip("192.168.1.1")
+                ],
+                net
+            ),
+            Some(Ipv4Addr::new(192, 168, 1, 53))
+        );
+        assert_eq!(rdns_server(&[], net), None);
+    }
+
+    #[test]
     fn resolv_conf_parsing() {
         let text = "# comment\nsearch lan\nnameserver 192.168.1.1\nnameserver   fe80::1%en0\n\
                     nameserver 2001:db8::1 # trailing\nnameserver garbage\nnameserver\n\
@@ -729,8 +786,26 @@ mod tests {
             ..Names::default()
         };
         let (g, ev) = os_guess(&n, &[]).unwrap();
-        assert_eq!(g, "Windows");
+        // NetBIOS alone cannot tell Windows from a Samba server (NAS, Linux).
+        assert_eq!(g, "Windows or Samba");
         assert!(ev.iter().any(|e| e.contains("OFFICE-PC")));
+    }
+
+    #[test]
+    fn distro_tags_match_whole_words() {
+        let guess = |v: &str| os_guess(&Names::default(), &[pi(22, Service::Ssh, Some(v))]);
+        assert_eq!(guess("OpenSSH_9.6 research-build"), None);
+        assert_eq!(guess("OpenSSH_9.6 march2024"), None);
+        assert_eq!(guess("OpenSSH_9.6 searchd"), None);
+        assert_eq!(guess("OpenSSH_9.6 Arch-1").unwrap().0, "Arch");
+        assert_eq!(guess("OpenSSH_9.6 arch").unwrap().0, "Arch");
+        assert_eq!(guess("OpenSSH_9.3 FreeBSD-20230719").unwrap().0, "FreeBSD");
+        assert_eq!(guess("OpenSSH_8.0 Red Hat 8").unwrap().0, "Red Hat");
+        // A tag only inside another word further on does not count; a whole one later does.
+        assert_eq!(
+            guess("OpenSSH_9.6p1 xubuntux Ubuntu-3").unwrap().0,
+            "Ubuntu"
+        );
     }
 
     #[test]

@@ -21,9 +21,6 @@ thiserror.workspace = true
 tracing.workspace = true
 libc.workspace = true
 
-[dev-dependencies]
-tempfile.workspace = true
-
 [lints.rust]
 # only route.rs: sysctl routing-table dump, if_nametoindex, getifaddrs (interface MAC)
 unsafe_code = "allow"
