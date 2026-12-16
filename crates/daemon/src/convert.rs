@@ -170,3 +170,61 @@ pub fn finding(f: analyzer::Finding) -> NewAlert {
         data: f.data,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use netsec_procmap::{ProcDetails, SignInfo};
+
+    fn info(details: Option<ProcDetails>) -> AppInfo {
+        AppInfo {
+            pid: 812,
+            name: "curl".into(),
+            exe_path: Some("/usr/bin/curl".into()),
+            bundle_path: None,
+            signing: SignInfo {
+                status: SignStatus::Valid,
+                team_id: None,
+                signing_id: Some("com.apple.curl".into()),
+                platform_binary: true,
+            },
+            details,
+        }
+    }
+
+    #[test]
+    fn app_converts_details_and_start_time() {
+        let r = app(&info(Some(ProcDetails {
+            ppid: 400,
+            parent_name: Some("zsh".into()),
+            uid: 501,
+            user: Some("alex".into()),
+            start_secs: 1_765_800_000,
+            args: Some(vec!["curl".into(), "--token".into(), "•••".into()]),
+        })));
+        assert_eq!(r.pid, 812);
+        assert_eq!(r.signing.status, p::SigningStatus::Valid);
+        assert_eq!(
+            r.details,
+            Some(p::ProcessDetails {
+                ppid: 400,
+                parent_name: Some("zsh".into()),
+                uid: 501,
+                user: Some("alex".into()),
+                start_ms: 1_765_800_000_000,
+                args: Some(vec!["curl".into(), "--token".into(), "•••".into()]),
+            })
+        );
+        assert_eq!(app(&info(None)).details, None);
+        // A start time too large for milliseconds saturates instead of wrapping.
+        let huge = app(&info(Some(ProcDetails {
+            ppid: 1,
+            parent_name: None,
+            uid: 0,
+            user: None,
+            start_secs: i64::MAX,
+            args: None,
+        })));
+        assert_eq!(huge.details.unwrap().start_ms, i64::MAX);
+    }
+}
