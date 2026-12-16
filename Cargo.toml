@@ -15,6 +15,7 @@ netsec-capture-bpf = { path = "crates/capture-bpf" }
 netsec-enforce-pf = { path = "crates/enforce-pf" }
 netsec-procmap = { path = "crates/procmap" }
 netsec-scan = { path = "crates/scan" }
+netsec-dns = { path = "crates/dns" }
 
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"

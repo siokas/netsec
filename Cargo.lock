@@ -1256,6 +1256,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "netsec-dns"
+version = "0.1.0"
+dependencies = [
+ "hickory-proto",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "netsec-enforce-pf"
 version = "0.1.0"
 dependencies = [
