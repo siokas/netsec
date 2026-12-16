@@ -147,6 +147,45 @@ public struct DnsEvent: Codable, Sendable, Hashable {
     public var answers: [String]
     public var server: Endpoint
     public var app: AppRef?
+    /// Absent on older daemons (capture).
+    public var source: DnsSource?
+    /// Resolver events only: a later event with the same `seq` replaces the earlier one.
+    public var seq: UInt64?
+    /// The upstream server that answered (resolver events).
+    public var upstream: Endpoint?
+    /// Id of the block rule that matched (resolver events).
+    public var blockedBy: UInt64?
+    /// With `blockedBy`: whether the block was actually enforced.
+    public var enforced: Bool?
+    /// Time from query to reply (resolver events).
+    public var durationMs: UInt32?
+}
+
+public enum DnsSource: String, Codable, Sendable, Hashable {
+    case capture, resolver
+    /// A source from a newer daemon.
+    case unknown
+
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = DnsSource(rawValue: raw) ?? .unknown
+    }
+}
+
+/// State of the local resolver. Sent on the `status` topic and as the reply to `get_resolver` / `set_resolver`.
+public struct ResolverStatus: Codable, Sendable, Hashable {
+    public var id: UInt64?
+    /// False when the resolver cannot run at all (`--no-dns`, `allowed = false`, replay).
+    public var allowed: Bool
+    /// The user's choice.
+    public var enabled: Bool
+    /// The override is in place and the resolver is answering.
+    public var active: Bool
+    /// The network's own DNS servers the resolver forwards to.
+    public var upstream: [Endpoint]
+    /// Why the resolver is off or degraded, when it is.
+    public var message: String?
+    public var sinceMs: Int64?
 }
 
 public struct InterfaceInfo: Codable, Sendable, Hashable {
@@ -615,6 +654,7 @@ public enum ServerMessage: Sendable {
     case appsSnapshot(AppsSnapshot)
     case appsDelta(AppsDelta)
     case dnsEvents(DnsEvents)
+    case resolverStatus(ResolverStatus)
     case finding(Finding)
     case findingsSnapshot(FindingsSnapshot)
     case findingsChanged(FindingsChanged)
@@ -642,6 +682,7 @@ public enum ServerMessage: Sendable {
         case .scanStarted(let m): m.id
         case .devicesSnapshot(let m): m.id
         case .device(let m): m.id
+        case .resolverStatus(let m): m.id
         case .ok(let m), .pong(let m): m.id
         case .error(let m): m.id
         default: nil
@@ -662,6 +703,7 @@ extension ServerMessage: Decodable {
         case "apps_snapshot": self = .appsSnapshot(try AppsSnapshot(from: decoder))
         case "apps_delta": self = .appsDelta(try AppsDelta(from: decoder))
         case "dns_events": self = .dnsEvents(try DnsEvents(from: decoder))
+        case "resolver_status": self = .resolverStatus(try ResolverStatus(from: decoder))
         case "finding": self = .finding(try Finding(from: decoder))
         case "findings_snapshot": self = .findingsSnapshot(try FindingsSnapshot(from: decoder))
         case "findings_changed": self = .findingsChanged(try FindingsChanged(from: decoder))
@@ -710,6 +752,8 @@ public enum ClientMessage: Sendable {
     case getDevice(id: UInt64, network: String, mac: String)
     case forgetDevice(id: UInt64, network: String, mac: String)
     case renameNetwork(id: UInt64, network: String, name: String)
+    case setResolver(id: UInt64, enabled: Bool)
+    case getResolver(id: UInt64)
 
     public static let protocolVersion: UInt32 = 1
 
@@ -752,6 +796,10 @@ public enum ClientMessage: Sendable {
             ["type": "forget_device", "id": id, "network": network, "mac": mac]
         case .renameNetwork(let id, let network, let name):
             ["type": "rename_network", "id": id, "network": network, "name": name]
+        case .setResolver(let id, let enabled):
+            ["type": "set_resolver", "id": id, "enabled": enabled]
+        case .getResolver(let id):
+            ["type": "get_resolver", "id": id]
         }
         return try JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys])
     }

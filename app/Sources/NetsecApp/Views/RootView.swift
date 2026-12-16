@@ -45,7 +45,7 @@ struct RootView: View {
             switch selection {
             case .flows: LiveFlowsView()
             case .apps: AppsView()
-            case .dns: ComingSoonView(title: "DNS", symbol: "globe", phase: "Phase 4", text: "A log of every DNS query, with blocking, arrives with the local resolver.")
+            case .dns: DNSView()
             case .devices: DevicesView(savedNetwork: $devicesNetwork)
             case .alerts: AlertsView()
             case .rules: RulesView()

@@ -468,3 +468,49 @@ struct DevicesStoreTests {
         #expect(results.allSatisfy { if case .failure = $0 { true } else { false } })
     }
 }
+
+@Suite("Resolver protocol")
+struct ResolverProtocolTests {
+    @Test func decodesResolverStatus() throws {
+        guard case .resolverStatus(let r) = try ServerMessage.decode(try fixture("server_resolver_status.json")) else {
+            Issue.record("wrong type"); return
+        }
+        #expect(r.id == 30)
+        #expect(r.allowed && r.enabled && r.active)
+        #expect(r.upstream == [Endpoint(ip: "192.168.1.1", port: 53)])
+        #expect(r.message == nil)
+        #expect(r.sinceMs == 1_765_823_000_000)
+    }
+
+    @Test func decodesExtendedDnsEvents() throws {
+        guard case .dnsEvents(let d) = try ServerMessage.decode(try fixture("server_dns_events.json")) else {
+            Issue.record("wrong type"); return
+        }
+        #expect(d.events.count == 2)
+        // Old shape: the new fields are absent.
+        #expect(d.events[0].source == nil && d.events[0].seq == nil && d.events[0].blockedBy == nil)
+        let e = d.events[1]
+        #expect(e.source == .resolver)
+        #expect(e.seq == 17)
+        #expect(e.upstream == Endpoint(ip: "192.168.1.1", port: 53))
+        #expect(e.blockedBy == 3)
+        #expect(e.enforced == true)
+        #expect(e.durationMs == 2)
+        #expect(e.app?.name == "Safari")
+    }
+
+    @Test func resolverClientMessagesMatchRust() throws {
+        func object(_ d: Data) throws -> NSDictionary {
+            try #require(JSONSerialization.jsonObject(with: d) as? NSDictionary)
+        }
+        #expect(try object(ClientMessage.setResolver(id: 28, enabled: true).encoded())
+                == (try object(fixture("client_set_resolver.json"))))
+        #expect(try object(ClientMessage.getResolver(id: 29).encoded())
+                == (try object(fixture("client_get_resolver.json"))))
+    }
+
+    @Test func resolverStatusIsAReply() throws {
+        let msg = try ServerMessage.decode(try fixture("server_resolver_status.json"))
+        #expect(msg.replyID == 30)
+    }
+}

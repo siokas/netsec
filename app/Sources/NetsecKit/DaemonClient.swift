@@ -22,6 +22,8 @@ public enum ConnectionState: Equatable, Sendable {
 public final class DaemonClient {
     public private(set) var state: ConnectionState = .disconnected(reason: nil)
     public let socketPath: String
+    /// The daemon's capabilities from its last `welcome`.
+    public private(set) var capabilities: [String] = []
 
     /// Called for every message after the handshake.
     @ObservationIgnored public var onMessage: (@MainActor (ServerMessage) -> Void)?
@@ -141,6 +143,7 @@ public final class DaemonClient {
             case .welcome(let w):
                 handshakeDone = true
                 backoff = .milliseconds(500)
+                capabilities = w.capabilities
                 state = .connected(daemonVersion: w.daemon)
                 onConnected?()
             case .error(let e):

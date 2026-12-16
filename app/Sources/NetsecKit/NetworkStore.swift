@@ -26,6 +26,8 @@ public final class NetworkStore {
     public private(set) var devicesError: [String: RequestError] = [:]
     /// Why the last `loadDevice` failed, by `detailKey`; cleared on a new request and on success.
     public private(set) var deviceDetailError: [String: RequestError] = [:]
+    /// The DNS page's log and resolver status.
+    public let dns = DnsModel()
     /// Bumped on every change so views can animate or throttle.
     public private(set) var revision: UInt64 = 0
     /// When paused, updates are buffered by the daemon-side snapshot instead.
@@ -41,6 +43,7 @@ public final class NetworkStore {
         self.client = client
         client.onConnected = { [weak self] in self?.subscribe() }
         client.onMessage = { [weak self] msg in self?.apply(msg) }
+        dns.sender = { [weak self] on, done in self?.setResolver(on, completion: done) }
     }
 
     public func start() { client.start() }
@@ -56,8 +59,10 @@ public final class NetworkStore {
         deviceDetail = [:]
         devicesError = [:]
         deviceDetailError = [:]
+        dns.reset()
+        dns.supported = client.capabilities.contains("resolver")
         failPending("The connection to the daemon was reset.")
-        client.send(.subscribe(id: client.makeID(), topics: [.flows, .apps, .status, .findings, .rules, .devices]))
+        client.send(.subscribe(id: client.makeID(), topics: [.flows, .apps, .dns, .status, .findings, .rules, .devices]))
     }
 
     private func failPending(_ message: String) {
@@ -116,6 +121,29 @@ public final class NetworkStore {
     public func delete(_ rule: Rule) {
         request { .deleteRule(id: $0, ruleId: rule.ruleId) }
         rules.removeAll { $0.ruleId == rule.ruleId }
+    }
+
+    // MARK: DNS
+
+    /// Turns the resolver on or off. The reply is the new status, or the daemon's
+    /// error (`unavailable` carries the reason in its message).
+    public func setResolver(_ enabled: Bool,
+                            completion: @escaping @MainActor (Result<ResolverStatus, RequestError>) -> Void) {
+        guard client.state.isConnected else {
+            completion(.failure(RequestError(message: "Not connected to the daemon.")))
+            return
+        }
+        guard dns.supported == true else {
+            completion(.failure(RequestError(message: "This version of netsecd has no resolver.", code: .unavailable)))
+            return
+        }
+        request({ .setResolver(id: $0, enabled: enabled) }) { reply in
+            switch reply {
+            case .resolverStatus(let s): completion(.success(s))
+            case .error(let e): completion(.failure(RequestError(message: e.message, code: e.errorCode)))
+            default: completion(.failure(RequestError(message: "Unexpected reply from the daemon.")))
+            }
+        }
     }
 
     // MARK: Devices
@@ -247,6 +275,11 @@ public final class NetworkStore {
         case .status(let s):
             status = s
             if let e = s.enforcement { enforcement = e }
+        case .dnsEvents(let d):
+            dns.apply(d.events)
+        case .resolverStatus(let r):
+            // Also the second reply to `get_status` (same id, no waiter left): just a status.
+            dns.status = r
         case .finding(let f):
             findings[f.findingId] = f
         case .findingsSnapshot(let s):
