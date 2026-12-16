@@ -1,5 +1,8 @@
 //! SQLite-backed CVE store.
 
+pub mod kev;
+pub mod nvd;
+
 use crate::error::AssessError;
 use netsec_proto::v1::Severity;
 use rusqlite::{Connection, OptionalExtension, params};
