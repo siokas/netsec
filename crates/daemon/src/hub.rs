@@ -568,7 +568,7 @@ impl Hub {
         let Ok(server) = e.server.ip.parse::<IpAddr>() else {
             return false;
         };
-        if server.is_loopback() {
+        if server.is_loopback() && e.server.port == 53 {
             return true;
         }
         self.resolver_upstreams.iter().any(|u| u.ip() == server)
@@ -585,7 +585,7 @@ impl Hub {
             .filter(|e| !self.passive_duplicate(e, now))
             .collect();
         for e in &events {
-            self.dns_preblock(e);
+            self.dns_preblock(e, None);
         }
         self.push_dns(events);
     }
@@ -599,8 +599,13 @@ impl Hub {
             let ev = convert::resolver_dns(&r, seq);
             match r.decision {
                 Decision::Block { rule_id } => self.resolver_hit(rule_id, &ev, true, now),
-                Decision::WouldBlock { rule_id } => self.resolver_hit(rule_id, &ev, false, now),
-                Decision::Allow => self.dns_preblock(&ev),
+                Decision::WouldBlock { rule_id } => {
+                    // Forwarded normally: learn the answer's addresses, so
+                    // they are blocked once enforcement is back.
+                    self.resolver_hit(rule_id, &ev, false, now);
+                    self.dns_preblock(&ev, Some(rule_id));
+                }
+                Decision::Allow => self.dns_preblock(&ev, None),
             }
             self.resolver_queries
                 .insert((ev.query.clone(), ev.qtype.clone()), seq, now);
@@ -860,8 +865,9 @@ impl Hub {
     }
 
     /// Host block rules act on DNS answers, so the addresses are blocked
-    /// before the first connection.
-    fn dns_preblock(&mut self, e: &p::DnsEvent) {
+    /// before the first connection. `counted`: a rule whose hit and alert
+    /// the caller already recorded; its targets are still learned.
+    fn dns_preblock(&mut self, e: &p::DnsEvent, counted: Option<u64>) {
         let addrs: Vec<IpAddr> = e.answers.iter().filter_map(|a| a.parse().ok()).collect();
         if addrs.is_empty() {
             return;
@@ -890,6 +896,10 @@ impl Hub {
                     if self.rules.add_target(rule_id, t) {
                         added.push(t.to_string());
                     }
+                }
+                if counted == Some(rule_id) {
+                    self.targets_dirty |= !added.is_empty();
+                    continue;
                 }
                 self.rules.note_hit(rule_id, now);
                 self.rules_dirty = true;
@@ -1510,20 +1520,27 @@ mod tests {
                 captured("example.com", "127.0.0.1:53"),
                 captured("example.com", "192.168.1.1:53"),
                 captured("example.com", "8.8.8.8:53"),
+                captured("example.com", "127.0.0.1:5300"),
             ],
             now + 1000,
         );
         let ev = dns_pushes(&mut t.events);
-        assert_eq!(ev.len(), 1);
-        assert_eq!(ev[0].server.ip, "8.8.8.8");
-        assert_eq!(ev[0].source, Some(p::DnsSource::Capture));
+        let servers: Vec<String> = ev
+            .iter()
+            .map(|e| format!("{}:{}", e.server.ip, e.server.port))
+            .collect();
+        // A local DNS proxy on another port is not the resolver's traffic.
+        assert_eq!(servers, vec!["8.8.8.8:53", "127.0.0.1:5300"]);
+        assert!(ev.iter().all(|e| e.source == Some(p::DnsSource::Capture)));
+        // A different name to the upstream is kept.
+        t.hub.on_captured_dns(
+            vec![captured("other.example", "192.168.1.1:53")],
+            now + 1500,
+        );
+        assert_eq!(dns_pushes(&mut t.events).len(), 1);
         // After 2 s, a query to the upstream is no longer a duplicate.
         t.hub
             .on_captured_dns(vec![captured("example.com", "192.168.1.1:53")], now + 2500);
-        assert_eq!(dns_pushes(&mut t.events).len(), 1);
-        // A different name to the upstream is kept.
-        t.hub
-            .on_captured_dns(vec![captured("other.example", "192.168.1.1:53")], now + 500);
         assert_eq!(dns_pushes(&mut t.events).len(), 1);
         // Not active: nothing is dropped.
         t.hub.on_request(HubReq::ResolverActive {
@@ -1531,8 +1548,41 @@ mod tests {
             upstreams: Vec::new(),
         });
         t.hub
-            .on_captured_dns(vec![captured("example.com", "127.0.0.1:53")], now + 600);
+            .on_captured_dns(vec![captured("example.com", "127.0.0.1:53")], now + 3000);
         assert_eq!(dns_pushes(&mut t.events).len(), 1);
+    }
+
+    #[test]
+    fn would_block_answers_still_learn_targets() {
+        let mut t = test_hub(p::EnforcementState::Disabled, 100);
+        let host_only = save_rule(&mut t.hub, host_rule("ads.example", None)).rule_id;
+        let with_port = save_rule(&mut t.hub, host_rule("ads.example", Some(443))).rule_id;
+        t.hub.on_request(HubReq::ResolverRecords(vec![record(
+            "ads.example",
+            &["203.0.113.5"],
+            Decision::WouldBlock { rule_id: host_only },
+        )]));
+        let mut targets: Vec<String> = t
+            .hub
+            .rules
+            .targets()
+            .iter()
+            .map(|t| t.to_string())
+            .collect();
+        targets.sort();
+        assert_eq!(targets, vec!["203.0.113.5", "203.0.113.5 port 443"]);
+        assert_eq!(t.hub.rules.get(host_only).unwrap().hits, 1);
+        assert_eq!(t.hub.rules.get(host_only).unwrap().blocked, 1);
+        assert_eq!(t.hub.rules.get(with_port).unwrap().hits, 1);
+        assert_eq!(t.hub.rules.get(with_port).unwrap().blocked, 1);
+        let alerts = t.hub.alerts.list(10, None);
+        let resolver = alerts
+            .iter()
+            .filter(|a| a.rule_id == Some(host_only))
+            .collect::<Vec<_>>();
+        assert_eq!(resolver.len(), 1);
+        assert_eq!(resolver[0].count, 1);
+        assert_eq!(resolver[0].data["source"], "resolver");
     }
 
     #[test]
