@@ -14,6 +14,7 @@ netsec-core = { path = "crates/core" }
 netsec-capture-bpf = { path = "crates/capture-bpf" }
 netsec-enforce-pf = { path = "crates/enforce-pf" }
 netsec-procmap = { path = "crates/procmap" }
+netsec-scan = { path = "crates/scan" }
 
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
@@ -50,6 +51,9 @@ criterion = "0.8.2"
 sha2 = "0.11.3"
 pfctl = "0.7.0"
 libc = "0.2.191"
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
+x509-parser = "0.18.1"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

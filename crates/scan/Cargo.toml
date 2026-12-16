@@ -1,0 +1,33 @@
+[package]
+name = "netsec-scan"
+description = "Local network device discovery, port scanning and read-only service inspection"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+netsec-core.workspace = true
+pcap.workspace = true
+etherparse.workspace = true
+hickory-proto.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+futures.workspace = true
+rustls.workspace = true
+tokio-rustls.workspace = true
+x509-parser.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints.rust]
+# only route.rs: sysctl routing-table dump
+unsafe_code = "allow"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
