@@ -137,7 +137,7 @@ struct ProtocolTests {
         let eid = "0b9f3a52-6c1e-4f0e-9a39-2f4f5d6a7c11"
         let draft = EngagementDraft(client: "Acme Ltd", scope: ["192.168.1.0/24"],
                                     authorisedBy: "J. Papadopoulos, IT Manager", note: "SOW-2026-014",
-                                    startsMs: 1765800000000, endsMs: 1766400000000, intrusive: ["verify.http_unauth"])
+                                    startsMs: 1765800000000, endsMs: 1766400000000, intrusive: ["verify.http.unauth"])
         let pairs: [(ClientMessage, String)] = [
             (.createEngagement(id: 40, draft: draft), "client_create_engagement.json"),
             (.startAssessment(id: 41, engagementId: eid, devices: ["192.168.1.40"]), "client_start_assessment.json"),

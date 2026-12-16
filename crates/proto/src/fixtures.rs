@@ -39,7 +39,7 @@ fn engagement() -> ProtoEngagement {
         authorisation_note: Some("SOW-2026-014".into()),
         starts_ms: 1_765_800_000_000,
         ends_ms: 1_766_400_000_000,
-        intrusive: vec!["verify.http_unauth".into()],
+        intrusive: vec!["verify.http.unauth".into()],
         created_ms: 1_765_790_000_000,
         state: EngagementState::Active,
     }
@@ -460,7 +460,7 @@ pub fn client_messages() -> Vec<(&'static str, ClientMessage)> {
                 note: Some("SOW-2026-014".into()),
                 starts_ms: 1_765_800_000_000,
                 ends_ms: 1_766_400_000_000,
-                intrusive: vec!["verify.http_unauth".into()],
+                intrusive: vec!["verify.http.unauth".into()],
             }),
         ),
         (

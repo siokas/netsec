@@ -12,7 +12,6 @@ netsec-scan.workspace = true
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 thiserror.workspace = true
 serde.workspace = true
-webpki-roots = "1.0.12"
 serde_json.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
 

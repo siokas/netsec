@@ -10,6 +10,6 @@
   "starts_ms": 1765800000000,
   "ends_ms": 1766400000000,
   "intrusive": [
-    "verify.http_unauth"
+    "verify.http.unauth"
   ]
 }

@@ -114,7 +114,7 @@ pub struct RunSummary {
 
 /// Identity of a finding across checks and runs.
 pub fn finding_key(f: &AssessFinding) -> String {
-    let port = f.port.map(|p| p.to_string()).unwrap_or_default();
+    let port = f.port.unwrap_or(0);
     match &f.cve_id {
         Some(cve) => format!("{}|{}|cve|{}", f.device_ip, port, cve),
         None => format!("{}|{}|check|{}", f.device_ip, port, f.check_id),
