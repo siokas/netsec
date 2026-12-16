@@ -6,7 +6,7 @@ use netsec_proto::v1::Severity;
 use serde::{Deserialize, Serialize};
 
 /// How sure we are that a CVE applies to the observed service.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Confidence {
     Potential,
