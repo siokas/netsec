@@ -52,7 +52,7 @@ pub struct JobConfig {
 
 /// Test-only overrides. Not compiled into the daemon.
 #[cfg(test)]
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 struct TestHooks {
     /// Skip the private-address and interface-name checks (never the size check).
     loopback: bool,
@@ -60,6 +60,21 @@ struct TestHooks {
     ports: Option<Vec<u16>>,
     /// Inspect a port as if it were another, well-known one (see `probe::inspect_port_as`).
     roles: HashMap<u16, u16>,
+    /// Replace port inspection entirely.
+    inspector: Option<Inspector>,
+    /// Replace name lookup entirely.
+    resolver: Option<Resolver>,
+}
+
+#[cfg(test)]
+impl std::fmt::Debug for TestHooks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TestHooks")
+            .field("loopback", &self.loopback)
+            .field("ports", &self.ports)
+            .field("roles", &self.roles)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for JobConfig {
@@ -104,6 +119,10 @@ impl JobConfig {
 
     fn inspector(&self) -> Inspector {
         #[cfg(test)]
+        if let Some(i) = &self.test.inspector {
+            return Arc::clone(i);
+        }
+        #[cfg(test)]
         if !self.test.roles.is_empty() {
             let roles = self.test.roles.clone();
             return Arc::new(move |ip, port| {
@@ -114,16 +133,27 @@ impl JobConfig {
         Arc::new(|ip, port| Box::pin(inspect_port(ip, port)))
     }
 
+    fn resolver(&self) -> Resolver {
+        #[cfg(test)]
+        if let Some(r) = &self.test.resolver {
+            return Arc::clone(r);
+        }
+        Arc::new(|ip| Box::pin(resolve_names(ip)))
+    }
+
     fn validate(&self, target: Ipv4Net, iface: &str, attached: &[Attached]) -> Option<Attached> {
+        // The crate enforces the /20 cap whatever the caller configured.
+        let max_hosts = self.max_hosts.min(MAX_HOSTS);
         #[cfg(test)]
         if self.test.loopback {
-            return crate::target::validate_attached(target, iface, attached, self.max_hosts).ok();
+            return crate::target::validate_attached(target, iface, attached, max_hosts).ok();
         }
-        validate_target(target, iface, attached, self.max_hosts).ok()
+        validate_target(target, iface, attached, max_hosts).ok()
     }
 }
 
 type Inspector = Arc<dyn Fn(IpAddr, u16) -> BoxFuture<'static, PortInfo> + Send + Sync>;
+type Resolver = Arc<dyn Fn(Ipv4Addr) -> BoxFuture<'static, Names> + Send + Sync>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
@@ -304,12 +334,17 @@ async fn drive<F: Future>(
     rep: &mut Reporter<'_>,
 ) -> Option<F::Output> {
     let cancel = rep.cancel.clone();
+    let tx = rep.tx;
     tokio::pin!(fut);
     let mut tick = ticker();
     loop {
         tokio::select! {
             biased;
             () = cancel.cancelled() => return None,
+            () = tx.closed() => {
+                cancel.cancel();
+                return None;
+            }
             out = &mut fut => return Some(out),
             _ = tick.tick() => {
                 if !rep.progress(phase, c, false).await {
@@ -328,6 +363,14 @@ fn now_ms() -> i64 {
 
 fn network_changed() -> JobStatus {
     JobStatus::Failed(NETWORK_CHANGED.into())
+}
+
+fn scan_error(e: ScanError) -> JobStatus {
+    match e {
+        ScanError::Cancelled => JobStatus::Cancelled,
+        ScanError::NetworkChanged => network_changed(),
+        ScanError::Io(m) => JobStatus::Failed(m),
+    }
 }
 
 /// Run one scan job. Events go to `events`; if its receiver goes away the job cancels itself.
@@ -393,12 +436,20 @@ async fn phases(
 
     // Discovery.
     let att = check()?;
-    let targets: Vec<Ipv4Addr> = target.hosts().collect();
-    counters.start_phase(targets.len());
+    let mut targets: Vec<Ipv4Addr> = target.hosts().collect();
+    let n = targets.len();
+    // Always ask the default gateway too (ARP only), so its MAC (the network key) is known
+    // for /32 and sub-range scans. It is never port-scanned or reported unless in the target.
+    let gateway = env.gateway(iface).filter(|g| att.net.contains(*g));
+    if let Some(g) = gateway.filter(|g| !target.contains(*g)) {
+        targets.push(g);
+    }
+    counters.start_phase(n);
     let c = Arc::clone(counters);
+    // Progress counts target addresses only: scale the ARP request count to `n`.
     let on_progress = move |sent: usize, total: usize| {
-        c.total.store(total, Ordering::Relaxed);
-        c.done.store(sent, Ordering::Relaxed);
+        let done = (sent.min(total) * n).checked_div(total).unwrap_or(0);
+        c.done.store(done, Ordering::Relaxed);
     };
     let found = drive(
         env.discover(&att, targets, cancel, &on_progress),
@@ -408,14 +459,8 @@ async fn phases(
     )
     .await
     .ok_or(JobStatus::Cancelled)?
-    .map_err(|e| match e {
-        ScanError::Cancelled => JobStatus::Cancelled,
-        ScanError::NetworkChanged => network_changed(),
-        ScanError::Io(m) => JobStatus::Failed(m),
-    })?;
-    // The gateway may lie outside the target (a /32 full scan), so look in everything found.
-    out.gateway_mac = env
-        .gateway(iface)
+    .map_err(scan_error)?;
+    out.gateway_mac = gateway
         .and_then(|g| found.iter().find(|f| f.ip == g))
         .map(|f| f.mac);
     let live: BTreeMap<Ipv4Addr, Found> = found
@@ -450,7 +495,7 @@ async fn phases(
     drive(scan, Phase::Ports, counters, rep)
         .await
         .ok_or(JobStatus::Cancelled)?
-        .map_err(|_| JobStatus::Cancelled)?;
+        .map_err(scan_error)?;
     out.open_ports = open.values().map(Vec::len).sum();
     if !rep.progress(Phase::Ports, counters, true).await {
         return Err(JobStatus::Cancelled);
@@ -464,6 +509,7 @@ async fn phases(
     };
     let sem = Arc::new(Semaphore::new(INSPECT_IN_FLIGHT));
     let inspector = cfg.inspector();
+    let resolver = cfg.resolver();
     let mut work = Vec::new();
     for (ip, f) in &live {
         let mut p = open.remove(ip).unwrap_or_default();
@@ -477,6 +523,8 @@ async fn phases(
     counters.start_phase(work.iter().map(|w| w.2.len() + 1).sum());
     // Dropping `set` (cancel, early return) aborts every host task and, with it, its probes.
     let mut set = JoinSet::new();
+    // A bare result per task, sent if the task panics, so every live host gets one event.
+    let mut bare: HashMap<tokio::task::Id, HostResult> = HashMap::new();
     for (ip, mac, ports, answers_all_ports) in work {
         let host = HostResult {
             ip,
@@ -489,28 +537,45 @@ async fn phases(
             risks: Vec::new(),
             answers_all_ports,
         };
-        set.spawn(inspect_host(
-            host,
+        let handle = set.spawn(inspect_host(
+            host.clone(),
             ports,
             Arc::clone(&sem),
             Arc::clone(counters),
             Arc::clone(&inspector),
+            Arc::clone(&resolver),
         ));
+        bare.insert(handle.id(), host);
     }
+    let tx = rep.tx;
     let mut tick = ticker();
     loop {
         tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(JobStatus::Cancelled),
-            r = set.join_next() => match r {
-                None => break,
-                Some(Ok(host)) => {
-                    if !rep.send(JobEvent::Host(host)).await {
-                        return Err(JobStatus::Cancelled);
+            () = tx.closed() => {
+                cancel.cancel();
+                return Err(JobStatus::Cancelled);
+            }
+            r = set.join_next_with_id() => {
+                let host = match r {
+                    None => break,
+                    Some(Ok((id, host))) => {
+                        bare.remove(&id);
+                        host
                     }
+                    Some(Err(e)) => {
+                        tracing::warn!(error = %e, "scan job: host inspection failed");
+                        match bare.remove(&e.id()) {
+                            Some(h) => h,
+                            None => continue,
+                        }
+                    }
+                };
+                if !rep.send(JobEvent::Host(host)).await {
+                    return Err(JobStatus::Cancelled);
                 }
-                Some(Err(e)) => tracing::warn!(error = %e, "scan job: host inspection failed"),
-            },
+            }
             _ = tick.tick() => {
                 if !rep.progress(Phase::Inspection, counters, false).await {
                     return Err(JobStatus::Cancelled);
@@ -531,11 +596,12 @@ async fn inspect_host(
     sem: Arc<Semaphore>,
     counters: Arc<Counters>,
     inspector: Inspector,
+    resolver: Resolver,
 ) -> HostResult {
     let ip = host.ip;
     let names = async {
         let _permit = sem.acquire().await;
-        let n = resolve_names(ip).await;
+        let n = resolver(ip).await;
         counters.add_done();
         n
     };
@@ -584,13 +650,22 @@ mod tests {
 
     const LO: Ipv4Addr = Ipv4Addr::LOCALHOST;
     const LO_MAC: [u8; 6] = [2, 0, 0, 0, 0, 1];
+    const GW: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 254);
+    const GW_MAC: [u8; 6] = [2, 0, 0, 0, 0, 0xfe];
 
     struct TestEnv {
         att: Attached,
         gateway: Option<Ipv4Addr>,
         /// `attached()` returns nothing once discovery has run (the laptop moved).
         vanish_after_discovery: bool,
+        /// `attached()` returns nothing from this call on (1-based).
+        vanish_from_call: Option<usize>,
+        attached_calls: AtomicUsize,
         discovered: AtomicBool,
+        /// Addresses that answer ARP, if asked.
+        answer: Vec<(Ipv4Addr, [u8; 6])>,
+        /// Every target list `discover` was given.
+        seen: std::sync::Mutex<Vec<Vec<Ipv4Addr>>>,
     }
 
     impl TestEnv {
@@ -604,14 +679,21 @@ mod tests {
                 },
                 gateway: Some(LO),
                 vanish_after_discovery: false,
+                vanish_from_call: None,
+                attached_calls: AtomicUsize::new(0),
                 discovered: AtomicBool::new(false),
+                answer: vec![(LO, LO_MAC)],
+                seen: std::sync::Mutex::new(Vec::new()),
             }
         }
     }
 
     impl Env for TestEnv {
         fn attached(&self) -> Vec<Attached> {
-            if self.vanish_after_discovery && self.discovered.load(Ordering::SeqCst) {
+            let call = self.attached_calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if self.vanish_from_call.is_some_and(|n| call >= n)
+                || (self.vanish_after_discovery && self.discovered.load(Ordering::SeqCst))
+            {
                 Vec::new()
             } else {
                 vec![self.att.clone()]
@@ -626,16 +708,15 @@ mod tests {
             progress: &'a (dyn Fn(usize, usize) + Send + Sync),
         ) -> BoxFuture<'a, Result<Vec<Found>, ScanError>> {
             Box::pin(async move {
-                progress(targets.len(), targets.len());
+                // Like ARP: two requests per address.
+                progress(2 * targets.len(), 2 * targets.len());
                 self.discovered.store(true, Ordering::SeqCst);
-                Ok(targets
+                self.seen.lock().unwrap().push(targets.clone());
+                Ok(self
+                    .answer
                     .iter()
-                    .filter(|ip| **ip == LO)
-                    .map(|&ip| Found {
-                        ip,
-                        mac: LO_MAC,
-                        rtt_ms: 0,
-                    })
+                    .filter(|(ip, _)| targets.contains(ip))
+                    .map(|&(ip, mac)| Found { ip, mac, rtt_ms: 0 })
                     .collect())
             })
         }
@@ -935,6 +1016,214 @@ mod tests {
         let cancelled_at = cancelled_at.expect("inspection never started");
         let took = ended_at.duration_since(cancelled_at);
         assert!(took < Duration::from_secs(1), "{took:?}");
+    }
+
+    fn final_progress(events: &[JobEvent], ph: Phase) -> Option<(usize, usize)> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                JobEvent::Progress {
+                    phase, done, total, ..
+                } if *phase == ph => Some((*done, *total)),
+                _ => None,
+            })
+            .next_back()
+    }
+
+    fn quiet_names() -> Resolver {
+        Arc::new(|_| Box::pin(async { Names::default() }))
+    }
+
+    async fn run_collect(
+        env: &TestEnv,
+        target: &str,
+        profile: Profile,
+        cfg: &JobConfig,
+    ) -> (JobOutcome, Vec<JobEvent>) {
+        let (tx, rx) = mpsc::channel(4096);
+        tokio::join!(
+            run(
+                env,
+                target.parse().unwrap(),
+                "en0",
+                profile,
+                cfg,
+                CancellationToken::new(),
+                tx
+            ),
+            collect(rx)
+        )
+    }
+
+    #[tokio::test]
+    async fn gateway_is_arped_for_single_host_scan() {
+        let open = listen(|_s| async {}).await;
+        let mut cfg = JobConfig::loopback_for_tests();
+        cfg.test.ports = Some(vec![open]);
+        cfg.test.resolver = Some(quiet_names());
+        let mut env = TestEnv::new();
+        env.gateway = Some(GW);
+        env.answer = vec![(LO, LO_MAC), (GW, GW_MAC)];
+        let (out, events) = run_collect(&env, "127.0.0.1/32", Profile::Full, &cfg).await;
+        assert_eq!(out.status, JobStatus::Completed);
+        assert_eq!(*env.seen.lock().unwrap(), vec![vec![LO, GW]]);
+        assert_eq!(out.gateway_mac, Some(GW_MAC));
+        assert_eq!(out.hosts_up, 1);
+        let hs = hosts(&events);
+        assert_eq!(hs.iter().map(|h| h.ip).collect::<Vec<_>>(), vec![LO]);
+        // The gateway is not counted in progress, nor port-scanned.
+        assert_eq!(final_progress(&events, Phase::Discovery), Some((1, 1)));
+        assert_eq!(final_progress(&events, Phase::Ports), Some((1, 1)));
+    }
+
+    #[tokio::test]
+    async fn gateway_in_target_is_not_asked_twice() {
+        let mut cfg = JobConfig::loopback_for_tests();
+        cfg.test.ports = Some(Vec::new());
+        cfg.test.resolver = Some(quiet_names());
+        let mut env = TestEnv::new();
+        env.gateway = Some(GW);
+        env.answer = vec![(LO, LO_MAC), (GW, GW_MAC)];
+        let (out, events) = run_collect(&env, "127.0.0.0/24", Profile::Quick, &cfg).await;
+        assert_eq!(out.status, JobStatus::Completed);
+        let seen = env.seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].len(), 254);
+        assert_eq!(seen[0].iter().filter(|ip| **ip == GW).count(), 1);
+        assert_eq!(out.gateway_mac, Some(GW_MAC));
+        // Inside the target, the gateway is a host like any other.
+        let mut ips: Vec<_> = hosts(&events).iter().map(|h| h.ip).collect();
+        ips.sort_unstable();
+        assert_eq!(ips, vec![LO, GW]);
+        assert_eq!(final_progress(&events, Phase::Discovery), Some((254, 254)));
+    }
+
+    #[tokio::test]
+    async fn aborts_when_network_vanishes_before_inspection() {
+        let open = listen(|_s| async {}).await;
+        let mut cfg = JobConfig::loopback_for_tests();
+        cfg.test.ports = Some(vec![open]);
+        let mut env = TestEnv::new();
+        // Calls: 1 before discovery, 2 before ports, 3 before inspection.
+        env.vanish_from_call = Some(3);
+        let (out, events) = run_collect(&env, "127.0.0.1/32", Profile::Quick, &cfg).await;
+        assert_eq!(out.status, JobStatus::Failed("network changed".into()));
+        assert_eq!(env.attached_calls.load(Ordering::SeqCst), 3);
+        assert!(hosts(&events).is_empty(), "{events:?}");
+        assert!(!phases(&events).contains(&Phase::Inspection), "{events:?}");
+    }
+
+    #[tokio::test]
+    async fn inspection_cap_holds_across_job() {
+        let mut ports = Vec::new();
+        for _ in 0..100 {
+            ports.push(listen(|_s| async {}).await);
+        }
+        #[derive(Default)]
+        struct Gauge {
+            cur: usize,
+            peak: usize,
+        }
+        let gauge = Arc::new(std::sync::Mutex::new(Gauge::default()));
+        let g = Arc::clone(&gauge);
+        let mut cfg = JobConfig::loopback_for_tests();
+        cfg.test.ports = Some(ports);
+        cfg.test.resolver = Some(quiet_names());
+        cfg.test.inspector = Some(Arc::new(move |_ip, port| {
+            let g = Arc::clone(&g);
+            Box::pin(async move {
+                {
+                    let mut g = g.lock().unwrap();
+                    g.cur += 1;
+                    g.peak = g.peak.max(g.cur);
+                }
+                sleep(Duration::from_millis(50)).await;
+                g.lock().unwrap().cur -= 1;
+                PortInfo {
+                    port,
+                    service: Service::Unknown,
+                    version: None,
+                    banner: None,
+                    http: None,
+                    tls: None,
+                    smb: None,
+                    rdp: None,
+                    redis: None,
+                }
+            })
+        }));
+        let env = TestEnv::new();
+        let (out, events) = run_collect(&env, "127.0.0.1/32", Profile::Quick, &cfg).await;
+        assert_eq!(out.status, JobStatus::Completed);
+        assert_eq!(hosts(&events)[0].open.len(), 100);
+        let peak = gauge.lock().unwrap().peak;
+        assert_eq!(peak, INSPECT_IN_FLIGHT, "peak {peak}");
+    }
+
+    #[tokio::test]
+    async fn panicking_host_task_still_reports_host() {
+        let open = listen(|_s| async {}).await;
+        let mut cfg = JobConfig::loopback_for_tests();
+        cfg.test.ports = Some(vec![open]);
+        cfg.test.resolver = Some(quiet_names());
+        // Panics in the host task itself (the inspector is called there).
+        cfg.test.inspector = Some(Arc::new(|_, _| panic!("inspector blew up")));
+        let env = TestEnv::new();
+        let (out, events) = run_collect(&env, "127.0.0.1/32", Profile::Quick, &cfg).await;
+        assert_eq!(out.status, JobStatus::Completed);
+        let hs = hosts(&events);
+        assert_eq!(hs.len(), 1);
+        assert_eq!((hs[0].ip, hs[0].mac), (LO, Some(LO_MAC)));
+        assert!(hs[0].open.is_empty());
+    }
+
+    #[tokio::test]
+    async fn dropped_receiver_mid_inspection_cancels() {
+        let mut ports = Vec::new();
+        for _ in 0..4 {
+            ports.push(
+                listen(|_s| async move {
+                    sleep(Duration::from_secs(30)).await;
+                })
+                .await,
+            );
+        }
+        let mut cfg = JobConfig::loopback_for_tests();
+        cfg.test.ports = Some(ports);
+        let env = TestEnv::new();
+        let (tx, mut rx) = mpsc::channel(1024);
+        let watcher = async move {
+            while let Some(e) = rx.recv().await {
+                if matches!(
+                    e,
+                    JobEvent::Progress {
+                        phase: Phase::Inspection,
+                        ..
+                    }
+                ) {
+                    drop(rx);
+                    return Some(Instant::now());
+                }
+            }
+            None
+        };
+        let job = async {
+            let out = run(
+                &env,
+                lo32(),
+                "en0",
+                Profile::Quick,
+                &cfg,
+                CancellationToken::new(),
+                tx,
+            )
+            .await;
+            (out, Instant::now())
+        };
+        let (dropped_at, (out, ended_at)) = tokio::join!(watcher, job);
+        assert_eq!(out.status, JobStatus::Cancelled);
+        let took = ended_at.duration_since(dropped_at.expect("inspection never started"));
+        assert!(took < Duration::from_millis(1500), "{took:?}");
     }
 
     /// The daemon spawns the job, so its future must be `Send`.
