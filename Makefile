@@ -13,7 +13,11 @@ CONF_DIR   := /usr/local/etc/netsec
 CONF       := $(CONF_DIR)/netsecd.toml
 INVENTORY  := $(CONF_DIR)/inventory.json
 RESOLVER   := $(CONF_DIR)/resolver.json
+CVE_DB     := $(CONF_DIR)/cve.db
+ENGAGEMENTS := $(CONF_DIR)/engagements.json
+ASSESSMENTS := $(CONF_DIR)/assessments.json
 VAR_DIR    := /usr/local/var/netsec
+ASSESS_AUDIT := $(VAR_DIR)/assess-audit.log
 PLIST      := /Library/LaunchDaemons/$(LABEL).plist
 LOG_DIR    := /var/log/netsec
 SOCKET     := /var/run/netsecd.sock
@@ -156,7 +160,8 @@ uninstall: require-root ## Stop the daemon and remove every file and system chan
 .PHONY: verify-removed
 verify-removed: ## Check that nothing netsec installed is left behind
 	@ok=1; \
-	for p in $(DAEMON_DST) $(PLIST) $(CONF_DIR) $(LOG_DIR) $(VAR_DIR) $(SOCKET) $(PF_TOKEN) $(APP_DST); do \
+	for p in $(DAEMON_DST) $(PLIST) $(CONF_DIR) $(LOG_DIR) $(VAR_DIR) $(SOCKET) $(PF_TOKEN) $(APP_DST) \
+		$(CVE_DB) $(CVE_DB)-wal $(CVE_DB)-shm $(ENGAGEMENTS) $(ASSESSMENTS) $(ASSESS_AUDIT); do \
 		if [ -e $$p ]; then echo "still present: $$p"; ok=0; fi; done; \
 	if launchctl print system/$(LABEL) >/dev/null 2>&1; then echo "still loaded: $(LABEL)"; ok=0; fi; \
 	if pgrep -x netsecd >/dev/null; then echo "still running: netsecd"; ok=0; fi; \
@@ -175,6 +180,10 @@ status: ## Show whether the daemon is loaded and running
 	@ls -l $(SOCKET) 2>/dev/null || echo "no socket at $(SOCKET)"
 	@if [ -f $(INVENTORY) ]; then echo "devices: inventory present ($(INVENTORY))"; \
 	else echo "devices: no inventory yet ($(INVENTORY))"; fi
+	@if [ ! -f $(CVE_DB) ]; then echo "assess: no CVE database yet ($(CVE_DB))"; \
+	elif [ ! -r $(CVE_DB) ]; then echo "assess: CVE database present, root-only (needs sudo to count CVEs)"; \
+	elif command -v sqlite3 >/dev/null 2>&1; then echo "assess: CVE database present, $$(sqlite3 $(CVE_DB) 'select count(*) from cve' 2>/dev/null || echo '?') CVEs ($(CVE_DB))"; \
+	else echo "assess: CVE database present ($(CVE_DB))"; fi
 	@if [ ! -f $(RESOLVER) ]; then echo "dns: resolver is off (no $(RESOLVER) yet)"; \
 	elif [ ! -r $(RESOLVER) ]; then echo "dns: saved choice is root-only (needs sudo: sudo cat $(RESOLVER))"; \
 	elif grep -Eq '"enabled"[[:space:]]*:[[:space:]]*true' $(RESOLVER); then echo "dns: resolver is enabled ($(RESOLVER))"; \

@@ -4,14 +4,16 @@ A network security monitor for your own Mac. A Rust daemon running as root captu
 
 It needs no paid Apple Developer account: no Network Extension, no Endpoint Security, no special entitlements. Everything is signed ad hoc (`codesign -s -`).
 
-**Status: Phase 4.**
+**Status: Phase 6 (Phase 5 is not built yet).**
 - Phase 1: live flows with process attribution, TLS SNI/ALPN, DNS-based names, and per-app traffic.
 - Phase 2: alerts, network scan detection, JA4 TLS fingerprints, rules that alert on or block traffic, and blocking through a pf anchor.
 - Phase 3: Devices. On demand, it finds the devices on your private Wi-Fi or Ethernet network, scans their ports and inspects the services it finds, read-only. It remembers devices and alerts on changes.
 
 - Phase 4: a local DNS resolver, off until you turn it on. It forwards queries to the network's own DNS servers, keeps a query log in memory, and answers names blocked by your host-only block rules with NXDOMAIN.
 
-The optional TLS proxy is Phase 5; vulnerability assessment and reports are Phase 6. See [docs/PROPOSAL.md](docs/PROPOSAL.md).
+- Phase 6: Assessment. It matches the services found by a Devices scan against a local CVE database, flags devices that are likely exposed to default credentials, optionally confirms a suspected CVE with a safe active check, and produces a BACKLOG-branded report for the client. Every active step is held inside an engagement (scope, time window, authorisation). See [Assessment](#assessment).
+
+The optional TLS proxy is Phase 5 and is not built yet. See [docs/PROPOSAL.md](docs/PROPOSAL.md).
 
 ## How it works
 
@@ -50,16 +52,17 @@ The optional TLS proxy is Phase 5; vulnerability assessment and reports are Phas
 | `crates/capture-bpf` | `PacketSource` over libpcap (pktap, or per-interface BPF) |
 | `crates/procmap` | socket → pid → executable / bundle / code signature |
 | `crates/scan` | `netsec-scan`: the Devices scanner (target checks, ARP discovery, TCP connect scan, read-only service probes, risk checks, OS guess) |
+| `crates/assess` | `netsec-assess`: the Assessment engine (SQLite CVE store with NVD and CISA KEV updates, version matching, the check plugins `cve.match`, `cred.exposure` and `verify.*`, the engagement gate, the audit log, the HTML report) |
 | `crates/dns` | `netsec-dns`: the forwarder (UDP and TCP on loopback, limits, decision trait) and `sysdns`, the configd session that adds and removes the DNS override |
 | `crates/enforce-pf` | `VerdictSink` over the pf anchor `com.apple/netsec`, with the reference-counted pf enable |
-| `crates/daemon` | `netsecd`: config, logging, threads, hub, rules, alerts, enforcement thread, Devices actor and inventory, DNS actor, IPC server |
+| `crates/daemon` | `netsecd`: config, logging, threads, hub, rules, alerts, enforcement thread, Devices actor and inventory, DNS actor, Assessment actor, IPC server |
 | `app/` | SwiftUI app (SwiftPM). `NetsecKit` holds the protocol and client code; `NetsecApp` holds the UI |
 | `packaging/` | LaunchDaemon plist template, example config |
 | `scripts/` | app bundling, fixture capture |
 
 ## Devices
 
-The Devices page scans the network this Mac is on, when you ask it to. Nothing is scanned in the background and nothing is scanned on a schedule. It is a read-only inventory tool: it finds devices and open ports, reads what the services say about themselves, and flags configurations that deserve a look. It does not try to exploit anything, and it is not a vulnerability assessment (that is Phase 6).
+The Devices page scans the network this Mac is on, when you ask it to. Nothing is scanned in the background and nothing is scanned on a schedule. It is a read-only inventory tool: it finds devices and open ports, reads what the services say about themselves, and flags configurations that deserve a look. It does not try to exploit anything, and it is not a vulnerability assessment (that is the Assessment page, below).
 
 **What it sends.**
 1. **Discovery:** ARP requests for each address in the target, at most 200 per second, in 2 rounds. The default gateway is always asked too, so the network can be identified.
@@ -120,6 +123,41 @@ The DNS page runs a small forwarding resolver inside `netsecd`. It is **off unti
 - `[::1]` is not used: macOS does not advertise it for this entry, so only `127.0.0.1` is bound.
 - The Devices scanner's reverse DNS keeps using the network's own servers, not the resolver.
 - The status shows the upstream servers but not the network's name.
+
+## Assessment
+
+The Assessment page turns the device inventory from a Devices scan into a vulnerability assessment and a client report. It runs only when you click Run. Nothing is assessed in the background or on a schedule.
+
+**What it does.**
+- **Version to CVE matching.** The services and versions found by the Devices scan are matched against a local CVE database. Each finding says how sure the match is (a version match is "potential", not proof) and whether the CVE is on the CISA list of vulnerabilities known to be exploited.
+- **Default-credential exposure.** A device is flagged as likely exposed to default credentials from what the Devices probes already saw: a login page on a product known to ship with factory defaults, or a service that asks for no authentication. netsec never tries a login.
+- **Safe active verification.** An opt-in check can confirm that a service behaves like a vulnerable version. It sends a plain `GET /` or reads a banner. It sends no payload and never logs in.
+
+**Authorised use only.** Use it only on networks you own or have written permission to assess. The daemon enforces this itself; the app cannot widen it. An assessment belongs to an **engagement**, which records the client, the scope (private IPv4 CIDRs), who authorised the work, an optional reference (ticket or statement of work line) and the time window. Before any active check:
+- an engagement must be active and the device must be inside its scope;
+- the current time must be inside its window;
+- an intrusive check must be switched on for that engagement;
+- for any check that sends traffic, this Mac must be attached to a network in scope right now, and that network's gateway MAC must match the network the inventory was scanned on. This stops a stored `192.168.1.50` from reaching the wrong host when two sites use the same address range. If the network changes during a run, the run stops.
+
+Version matching sends nothing, so it works on the stored inventory without attachment, but it still needs an active engagement that covers the device. Every active probe is written to an append-only audit log, `/usr/local/var/netsec/assess-audit.log` (root, 0600): time, engagement, target address and port, check, and a one-line description of what was sent. A captured credential is never logged, because none is ever captured.
+
+**The CVE database.** It is a SQLite file, `/usr/local/etc/netsec/cve.db`, built from two public sources: the NVD API 2.0 (the CVEs and the affected products) and the CISA Known Exploited Vulnerabilities list. It is empty until you update it, and an update runs only when you press Update on the page. Updating downloads the feeds and uploads nothing. An NVD API key is optional and only raises the download rate: type it into the page (it is kept in memory, sent with the update and cleared) or set `nvd_api_key` in `[assess]` of `netsecd.toml`. The key is never logged, shown in a status or written to a report. A run is refused while the database is empty.
+
+**No exploits, no logins.** netsec ships no exploit code and performs no logins. Default-credential risk is detected from existing probe data only. Trying credentials against a device is not built in: it is a documented plugin point that BACKLOG can supply for an engagement, and nothing in this repository does it.
+
+**Active checks need the network.** Checks that send traffic run only while this Mac is on the scoped network (see the gate above). Without it they are skipped and counted in the run summary, and the passive findings still appear.
+
+**The report.** The report is a BACKLOG-branded HTML document: an executive summary, findings by severity, per-device detail with evidence, and the engagement's authorisation record with the audit entries. The app saves it or prints it to PDF; the daemon writes no report file. Resolved findings are left out of it. Findings can be acknowledged on the page.
+
+**Configuration.** In `[assess]` of `netsecd.toml`: `enabled` (default `true`), `rate_per_sec` (default 20, probes per second during a run), `connect_timeout_ms` (default 3000), `nvd_api_key`, and the paths `engagements_path`, `assessments_path`, `cve_db_path` and `audit_path`. `--no-assess` and replay mode turn the actor off, and the Assessment requests then return `unavailable`.
+
+**Limits.**
+- A run needs a device inventory from a Devices scan. It warns when that inventory is more than 24 hours old, and still runs.
+- A run is refused when the CVE database is empty. Update it first, otherwise "no findings" would mean nothing.
+- The report travels to the app in one IPC frame (1 MiB). If an oversized audit appendix has to be trimmed, the report says how many entries were left out. If it still does not fit, the app is told to acknowledge or resolve findings, or to narrow the scope, and ask again.
+- Matching works from the version text a service reports. A backported fix, a missing or vague version, or a product name the database does not know can give a false positive or a miss. The confidence level on each finding shows how much to trust it.
+- Only IPv4 devices on a network this Mac is attached to can be assessed, as in Devices.
+- netsec does not read patch levels from inside a device (no SSH or WinRM), and it does not fix anything.
 
 ## Requirements
 
@@ -186,7 +224,10 @@ make status
 | Created by the daemon when you add a rule: rules file (root, 0600) | `/usr/local/etc/netsec/rules.json` |
 | Created by the daemon after your first device scan: device inventory (root, 0600) | `/usr/local/etc/netsec/inventory.json` |
 | Created by the daemon when you turn the DNS resolver on or off: the saved choice (root, 0600) | `/usr/local/etc/netsec/resolver.json` |
-| Created by `install`: directory for the resolver marker (root:wheel, 0755). The daemon writes `resolver.marker` there while the resolver is on | `/usr/local/var/netsec/` |
+| Created by the daemon when you use Assessment: engagements (root, 0600) | `/usr/local/etc/netsec/engagements.json` |
+| Created by the daemon when you run an assessment: findings per engagement (root, 0600) | `/usr/local/etc/netsec/assessments.json` |
+| Created by the daemon when you update the CVE database: the CVE store (root, 0600), with SQLite's `cve.db-wal` and `cve.db-shm` beside it while it is open | `/usr/local/etc/netsec/cve.db` |
+| Created by `install`: directory for the resolver marker and the assessment audit log (root:wheel, 0755). The daemon writes `resolver.marker` there while the resolver is on, and `assess-audit.log` (root, 0600) when an active check runs | `/usr/local/var/netsec/` |
 | Created by the daemon while block rules are installed: pf rules | anchor `com.apple/netsec` |
 | Created by the daemon while block rules are installed: pf enable token (root, 0600) | `/var/run/netsecd.pftoken` |
 
@@ -228,9 +269,9 @@ make verify-removed
 1. Stops the daemon (`launchctl bootout system/com.netsec.daemon`). A daemon that stops normally removes its pf rules and releases its pf token itself.
 2. Flushes the pf anchor `com.apple/netsec`.
 3. Releases a leftover pf token from `/var/run/netsecd.pftoken`, if one exists (`pfctl -X <token>`, only when the file holds a plain number).
-4. Deletes every path in the install table above, including the configuration, your rules, the device inventory, the resolver choice, `/usr/local/var/netsec` and the logs. The DNS override itself needs no cleanup: it exists only in the memory of the running daemon's configd session.
+4. Deletes every path in the install table above, including the configuration, your rules, the device inventory, the resolver choice, the engagements, findings and CVE database, `/usr/local/var/netsec` (with the audit log) and the logs. The DNS override itself needs no cleanup: it exists only in the memory of the running daemon's configd session.
 
-`verify-removed` checks each one, checks that netsec's own DNS entry `State:/Network/Service/netsec/DNS` is gone (a failed `scutil` read counts as a failure, not as clean), and prints `netsec is fully removed.` when nothing is left.
+`verify-removed` checks each one (including `cve.db` and `assess-audit.log` by name), checks that netsec's own DNS entry `State:/Network/Service/netsec/DNS` is gone (a failed `scutil` read counts as a failure, not as clean), and prints `netsec is fully removed.` when nothing is left.
 
 To check by hand:
 
@@ -241,6 +282,7 @@ ls /usr/local/libexec/netsecd /usr/local/etc/netsec /var/log/netsec \
    /Library/LaunchDaemons/com.netsec.daemon.plist /var/run/netsecd.sock \
    /var/run/netsecd.pftoken /Applications/Netsec.app   # "No such file or directory" for each
 ls /usr/local/var/netsec                         # "No such file or directory"
+ls /usr/local/etc/netsec/cve.db /usr/local/var/netsec/assess-audit.log   # "No such file or directory" for each
 echo "show State:/Network/Service/netsec/DNS" | scutil   # "No such key"
 sudo pfctl -a com.apple/netsec -s rules          # no output
 sudo pfctl -s References                         # no token owned by netsecd
@@ -285,4 +327,8 @@ One trace stays outside this list. macOS keeps a record of past background items
 - **Devices: other routers' networks.** Devices behind another router or in another subnet do not answer ARP and are not found. Only networks this Mac is attached to can be scanned.
 - **Devices: scans leave traces.** A TCP connect scan shows up in the logs of the devices and firewalls it touches, and a device that detects scans may report this Mac. Scan only networks you are allowed to scan.
 - **Devices: guesses.** The OS guess and the service version come from what the device says about itself and can be wrong. A device that does not answer ARP (for example one that sleeps) is shown offline until a scan finds it again.
+- **Assessment: matches are leads, not proof.** A CVE match comes from the version a service reports, so a backported fix or an unclear version can give a false positive or a miss. Only a verification that confirms it raises the confidence.
+- **Assessment: no credential login and no exploits.** Default-credential findings are exposure only. Whether a default login works is not tested.
+- **Assessment: the CVE database is manual.** It is only as fresh as your last update, and an empty one blocks runs.
+- **Assessment: reports are one frame.** A very large report may need findings acknowledged or resolved, or the scope narrowed. A device inventory older than 24 hours still runs, with a warning.
 - **Packets pf drops never reach capture**, so blocked connection attempts do not show up as flows.
