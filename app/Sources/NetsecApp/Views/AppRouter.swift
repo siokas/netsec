@@ -21,4 +21,25 @@ final class AppRouter {
     func edit(_ rule: Rule) {
         draft = RuleDraft(spec: rule.spec)
     }
+
+    /// Set by Network > Scan Network. The Devices page shows itself and runs
+    /// the scan (with its confirmation), then clears it.
+    var scanRequest: UUID?
+
+    /// Why the daemon refuses scans, learned from a refused start
+    /// (`unavailable`). Cleared on reconnect.
+    var scanRefused: String?
+
+    func requestScan() { scanRequest = UUID() }
+
+    /// Why scanning is off, if it is: replay mode shows in the status, other
+    /// reasons only once a start was refused.
+    func scanningOff(_ store: NetworkStore) -> String? {
+        store.status?.captureMode == .replay ? "replay mode" : scanRefused
+    }
+
+    func scanAvailability(_ store: NetworkStore, network: ScanNetwork?) -> ScanAvailability {
+        ScanAvailability(connected: store.client.state.isConnected, scanningOff: scanningOff(store),
+                         running: store.activeScan != nil, network: network)
+    }
 }

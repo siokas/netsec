@@ -2,7 +2,7 @@ import NetsecKit
 import SwiftUI
 
 enum SidebarItem: String, Hashable, CaseIterable, Identifiable {
-    case flows, apps, dns, alerts, rules, settings
+    case flows, apps, dns, devices, alerts, rules, settings
     var id: Self { self }
 
     var title: String {
@@ -10,6 +10,7 @@ enum SidebarItem: String, Hashable, CaseIterable, Identifiable {
         case .flows: "Live Flows"
         case .apps: "Apps"
         case .dns: "DNS"
+        case .devices: "Devices"
         case .alerts: "Alerts"
         case .rules: "Rules"
         case .settings: "Settings"
@@ -21,6 +22,7 @@ enum SidebarItem: String, Hashable, CaseIterable, Identifiable {
         case .flows: "arrow.left.arrow.right"
         case .apps: "square.grid.2x2"
         case .dns: "globe"
+        case .devices: "desktopcomputer"
         case .alerts: "exclamationmark.triangle"
         case .rules: "list.bullet.rectangle"
         case .settings: "gearshape"
@@ -31,6 +33,7 @@ enum SidebarItem: String, Hashable, CaseIterable, Identifiable {
 struct RootView: View {
     @SceneStorage("sidebarSelection") private var selection: SidebarItem = .flows
     @Environment(AppRouter.self) private var router
+    @Environment(NetworkStore.self) private var store
 
     var body: some View {
         NavigationSplitView {
@@ -40,7 +43,8 @@ struct RootView: View {
             switch selection {
             case .flows: LiveFlowsView()
             case .apps: AppsView()
-            case .dns: ComingSoonView(title: "DNS", symbol: "globe", phase: "Phase 3", text: "A log of every DNS query, with blocking, arrives with the local resolver.")
+            case .dns: ComingSoonView(title: "DNS", symbol: "globe", phase: "Phase 4", text: "A log of every DNS query, with blocking, arrives with the local resolver.")
+            case .devices: DevicesView()
             case .alerts: AlertsView()
             case .rules: RulesView()
             case .settings: SettingsView()
@@ -49,6 +53,12 @@ struct RootView: View {
         .sheet(item: Bindable(router).draft) { draft in
             RuleEditor(spec: draft.spec)
         }
+        // Network > Scan Network shows the Devices page, which runs the scan.
+        .onChange(of: router.scanRequest) { _, request in
+            if request != nil { selection = .devices }
+        }
+        // A reconnected daemon may have scanning back on.
+        .onChange(of: store.client.state.isConnected) { router.scanRefused = nil }
     }
 }
 
@@ -64,6 +74,8 @@ struct SidebarView: View {
                 }
             }
             Section("Protect") {
+                Label(SidebarItem.devices.title, systemImage: SidebarItem.devices.symbol)
+                    .tag(SidebarItem.devices)
                 Label(SidebarItem.alerts.title, systemImage: SidebarItem.alerts.symbol)
                     .badge(store.unacknowledgedCount)
                     .tag(SidebarItem.alerts)
