@@ -1322,6 +1322,7 @@ dependencies = [
  "netsec-enforce-pf",
  "netsec-procmap",
  "netsec-proto",
+ "netsec-scan",
  "pcap",
  "pcap-file",
  "serde",

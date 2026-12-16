@@ -1,0 +1,1546 @@
+//! Persistent device inventory of the Devices tool (spec §7.5).
+//!
+//! One entry per network, keyed by `<cidr>@<gateway mac>` (or `<cidr>@<iface>`
+//! without a gateway). Partial scans merge into what is known: a scan only
+//! updates the addresses and ports it checked. Risks keep a state (`open`,
+//! `acknowledged`, `resolved`) across scans and restarts; change detection
+//! (`change.new_device`, `change.new_port`) only fires where an earlier scan
+//! looked and saw something different.
+//!
+//! Stored as JSON, written atomically with mode 0600. A file that cannot be
+//! parsed is moved aside as `<name>.bad-<ms>`, like the rules file.
+
+use crate::alerts::NewAlert;
+use netsec_proto::v1 as p;
+use netsec_scan::job::{HostResult, JobOutcome, JobStatus, PortSet, Profile};
+use netsec_scan::ports::TOP_100;
+use netsec_scan::probe::{PortInfo, RdpProto, RedisAuth, Service};
+use netsec_scan::risk::{Risk, Severity};
+use netsec_scan::target::{Attached, IfaceKind, Ipv4Net};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::net::Ipv4Addr;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+
+pub const MAX_NETWORKS: usize = 8;
+pub const MAX_DEVICES: usize = 4096;
+/// Scan summaries kept per network.
+pub const MAX_SCANS: usize = 20;
+pub const TOOL_ID: &str = "devices.scan";
+
+const BANNER_MAX: usize = 1024;
+const TITLE_MAX: usize = 256;
+const SANS_MAX: usize = 32;
+
+const RUNNING: &str = "running";
+const COMPLETED: &str = "completed";
+const CANCELLED: &str = "cancelled";
+const FAILED: &str = "failed";
+
+const OPEN: &str = "open";
+const ACKNOWLEDGED: &str = "acknowledged";
+const RESOLVED: &str = "resolved";
+
+const NEW_DEVICE: &str = "change.new_device";
+const NEW_PORT: &str = "change.new_port";
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum InventoryError {
+    #[error("at most {MAX_NETWORKS} networks are remembered; forget one first")]
+    TooManyNetworks,
+    #[error("at most {MAX_DEVICES} devices are remembered per network")]
+    TooManyDevices,
+    #[error("unknown network")]
+    UnknownNetwork,
+}
+
+impl InventoryError {
+    pub fn code(&self) -> p::ErrorCode {
+        match self {
+            Self::TooManyNetworks | Self::TooManyDevices => p::ErrorCode::LimitReached,
+            Self::UnknownNetwork => p::ErrorCode::NotFound,
+        }
+    }
+}
+
+/// What one host result changed.
+pub struct Applied {
+    pub summary: p::DeviceSummary,
+    /// Alerts to raise: new or returning risks, and change alerts.
+    pub alerts: Vec<NewAlert>,
+    /// Alert keys of risks that are gone; their alerts are removed.
+    pub resolved: Vec<String>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct InventoryFile {
+    version: u32,
+    next_scan_id: u64,
+    #[serde(default)]
+    networks: BTreeMap<String, Network>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Network {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    cidr: String,
+    iface: String,
+    /// `"wifi"` or `"ethernet"`.
+    kind: String,
+    /// This Mac's address when last scanned.
+    address: String,
+    /// Inclusive address ranges covered by completed scans, sorted, disjoint.
+    #[serde(default)]
+    covered: Vec<[Ipv4Addr; 2]>,
+    /// Oldest first.
+    #[serde(default)]
+    scans: Vec<p::ScanSummary>,
+    #[serde(default)]
+    devices: BTreeMap<String, Device>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Device {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mac: Option<String>,
+    ip: Ipv4Addr,
+    #[serde(default)]
+    is_self: bool,
+    #[serde(default)]
+    names: p::DeviceNames,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    os_guess: Option<String>,
+    #[serde(default)]
+    os_evidence: Vec<String>,
+    first_seen_ms: i64,
+    last_seen_ms: i64,
+    last_scan_id: u64,
+    #[serde(default)]
+    online: bool,
+    /// The open set: every port seen open by the latest scan that checked it.
+    #[serde(default)]
+    ports: BTreeMap<u16, p::PortDetail>,
+    /// When the top-100 set was last checked (a full scan checks it too).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checked_top100_ms: Option<i64>,
+    /// When all 65,535 ports were last checked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    checked_all_ms: Option<i64>,
+    #[serde(default)]
+    answers_all_ports: bool,
+    #[serde(default)]
+    risks: Vec<p::DeviceRisk>,
+}
+
+pub struct Inventory {
+    path: Option<PathBuf>,
+    file: InventoryFile,
+}
+
+fn mac_str(m: [u8; 6]) -> String {
+    m.iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<Vec<_>>()
+        .join(":")
+}
+
+/// `<cidr>@<gateway mac>`, or `<cidr>@<iface>` without a gateway MAC.
+pub fn network_key(cidr: Ipv4Net, gateway_mac: Option<[u8; 6]>, iface: &str) -> String {
+    match gateway_mac {
+        Some(m) => format!("{cidr}@{}", mac_str(m)),
+        None => format!("{cidr}@{iface}"),
+    }
+}
+
+/// Device id within a network: the MAC, or `ip:<addr>` for this Mac and
+/// devices without one.
+fn device_id(h: &HostResult) -> String {
+    match h.mac {
+        Some(m) if !h.is_self => mac_str(m),
+        _ => format!("ip:{}", h.ip),
+    }
+}
+
+fn alert_key(network: &str, device: &str, check: &str, port: Option<u16>) -> String {
+    match port {
+        Some(port) => format!("device:{network}:{device}:{check}:{port}"),
+        None => format!("device:{network}:{device}:{check}"),
+    }
+}
+
+fn severity(s: Severity) -> p::Severity {
+    match s {
+        Severity::Low => p::Severity::Low,
+        Severity::Medium => p::Severity::Medium,
+        Severity::High => p::Severity::High,
+    }
+}
+
+fn in_top100(port: u16) -> bool {
+    TOP_100.binary_search(&port).is_ok()
+}
+
+/// At most `max` bytes, cut on a character boundary.
+fn cap(s: &str, max: usize) -> String {
+    let mut end = s.len().min(max);
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
+fn service_name(s: Service) -> &'static str {
+    match s {
+        Service::Ssh => "ssh",
+        Service::Ftp => "ftp",
+        Service::Smtp => "smtp",
+        Service::Pop3 => "pop3",
+        Service::Imap => "imap",
+        Service::Mysql => "mysql",
+        Service::Vnc => "vnc",
+        Service::Http => "http",
+        Service::Https => "https",
+        Service::Smb => "smb",
+        Service::Rdp => "rdp",
+        Service::Redis => "redis",
+        Service::Telnet => "telnet",
+        Service::Unknown => "unknown",
+    }
+}
+
+/// Protocol view of an inspected port, with the protocol's detail caps.
+pub fn port_detail(pi: &PortInfo) -> p::PortDetail {
+    p::PortDetail {
+        port: pi.port,
+        service: service_name(pi.service).into(),
+        version: pi.version.clone(),
+        banner: pi.banner.as_deref().map(|b| cap(b, BANNER_MAX)),
+        http: pi.http.as_ref().map(|h| p::PortHttp {
+            status: h.status,
+            server: h.server.clone(),
+            title: h.title.as_deref().map(|t| cap(t, TITLE_MAX)),
+            auth_scheme: h.auth_scheme.clone(),
+            location: h.location.clone(),
+            password_form: h.password_form,
+        }),
+        tls: pi.tls.as_ref().map(|t| p::PortTls {
+            version: t.version.clone(),
+            cipher: t.cipher.clone(),
+            subject: t.subject.clone(),
+            sans: t.sans.iter().take(SANS_MAX).cloned().collect(),
+            issuer: t.issuer.clone(),
+            not_before_ms: t.not_before_ms,
+            not_after_ms: t.not_after_ms,
+            self_signed: t.self_signed,
+            key: t.key.clone(),
+            rsa_bits: t.rsa_bits,
+            sha256: t.sha256.clone(),
+        }),
+        smb: pi.smb.as_ref().map(|s| p::PortSmb {
+            dialects: s.dialects.clone(),
+            smb1: s.smb1,
+            signing_required: s.signing_required,
+            guid: s.guid.clone(),
+        }),
+        rdp: pi.rdp.map(|r| {
+            match r {
+                RdpProto::Standard => "standard",
+                RdpProto::Tls => "tls",
+                RdpProto::Nla => "nla",
+            }
+            .into()
+        }),
+        redis: pi.redis.map(|r| {
+            match r {
+                RedisAuth::Open => "open",
+                RedisAuth::Required => "required",
+            }
+            .into()
+        }),
+    }
+}
+
+fn kind_str(k: IfaceKind) -> &'static str {
+    match k {
+        IfaceKind::WiFi => "wifi",
+        IfaceKind::Ethernet => "ethernet",
+    }
+}
+
+fn to_u32(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+/// Risks of one device, for an alert.
+struct AlertCtx<'a> {
+    network: &'a str,
+    device: &'a str,
+    ip: Ipv4Addr,
+}
+
+impl AlertCtx<'_> {
+    #[allow(clippy::too_many_arguments)]
+    fn alert(
+        &self,
+        check_id: &str,
+        port: Option<u16>,
+        sev: p::Severity,
+        title: String,
+        detail: String,
+        evidence: &str,
+        remediation: &str,
+        ts_ms: i64,
+    ) -> NewAlert {
+        NewAlert {
+            key: Some(alert_key(self.network, self.device, check_id, port)),
+            tool_id: TOOL_ID.into(),
+            severity: sev,
+            title,
+            detail,
+            ts_ms,
+            flow_id: None,
+            app: None,
+            rule_id: None,
+            data: serde_json::json!({
+                "network": self.network,
+                "mac": self.device,
+                "ip": self.ip.to_string(),
+                "check_id": check_id,
+                "port": port,
+                "evidence": evidence,
+                "remediation": remediation,
+            }),
+        }
+    }
+
+    fn risk_alert(&self, r: &p::DeviceRisk, ts_ms: i64) -> NewAlert {
+        let detail = match r.port {
+            Some(port) => format!("{}:{port}: {}", self.ip, r.evidence),
+            None => format!("{}: {}", self.ip, r.evidence),
+        };
+        self.alert(
+            &r.check_id,
+            r.port,
+            r.severity,
+            r.title.clone(),
+            detail,
+            &r.evidence,
+            &r.remediation,
+            ts_ms,
+        )
+    }
+}
+
+impl Network {
+    fn covers(&self, ip: Ipv4Addr) -> bool {
+        self.covered.iter().any(|[lo, hi]| *lo <= ip && ip <= *hi)
+    }
+
+    fn add_covered(&mut self, net: Ipv4Net) {
+        let lo = u32::from(net.addr());
+        let size = 1u64 << (32 - u32::from(net.prefix()));
+        let hi = u32::try_from(u64::from(lo) + size - 1).unwrap_or(u32::MAX);
+        let mut ranges: Vec<(u32, u32)> = self
+            .covered
+            .iter()
+            .map(|[a, b]| (u32::from(*a), u32::from(*b)))
+            .collect();
+        ranges.push((lo, hi));
+        ranges.sort_unstable();
+        let mut merged: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
+        for (a, b) in ranges {
+            match merged.last_mut() {
+                Some(last) if a <= last.1.saturating_add(1) => last.1 = last.1.max(b),
+                _ => merged.push((a, b)),
+            }
+        }
+        self.covered = merged
+            .into_iter()
+            .map(|(a, b)| [Ipv4Addr::from(a), Ipv4Addr::from(b)])
+            .collect();
+    }
+
+    fn running_mut(&mut self) -> Option<&mut p::ScanSummary> {
+        self.scans.iter_mut().rev().find(|s| s.status == RUNNING)
+    }
+
+    fn display_name(&self) -> String {
+        if let Some(n) = &self.name {
+            return n.clone();
+        }
+        let kind = if self.kind == "wifi" {
+            "Wi-Fi"
+        } else {
+            "Ethernet"
+        };
+        format!("{kind} — {}", self.cidr)
+    }
+
+    fn open_risks(&self) -> u32 {
+        to_u32(
+            self.devices
+                .values()
+                .flat_map(|d| &d.risks)
+                .filter(|r| r.state == OPEN)
+                .count(),
+        )
+    }
+}
+
+impl Device {
+    fn new(h: &HostResult, now_ms: i64) -> Self {
+        Self {
+            mac: h.mac.filter(|_| !h.is_self).map(mac_str),
+            ip: h.ip,
+            is_self: h.is_self,
+            names: p::DeviceNames::default(),
+            os_guess: None,
+            os_evidence: Vec::new(),
+            first_seen_ms: now_ms,
+            last_seen_ms: now_ms,
+            last_scan_id: 0,
+            online: true,
+            ports: BTreeMap::new(),
+            checked_top100_ms: None,
+            checked_all_ms: None,
+            answers_all_ports: false,
+            risks: Vec::new(),
+        }
+    }
+
+    /// Whether an earlier scan of this device checked `port`.
+    fn checked_before(&self, port: u16) -> bool {
+        self.checked_all_ms.is_some() || (self.checked_top100_ms.is_some() && in_top100(port))
+    }
+
+    fn summary(&self, id: &str) -> p::DeviceSummary {
+        let n = &self.names;
+        p::DeviceSummary {
+            mac: id.to_string(),
+            ip: self.ip.to_string(),
+            name: n.mdns.clone().or(n.netbios.clone()).or(n.rdns.clone()),
+            os_guess: self.os_guess.clone(),
+            open_ports: self.ports.keys().copied().collect(),
+            top_risk: self
+                .risks
+                .iter()
+                .filter(|r| r.state != RESOLVED)
+                .map(|r| r.severity)
+                .max(),
+            online: self.online,
+            first_seen_ms: self.first_seen_ms,
+            last_seen_ms: self.last_seen_ms,
+            is_self: self.is_self,
+        }
+    }
+
+    fn merge_names(&mut self, h: &HostResult) {
+        let n = &h.names;
+        let d = &mut self.names;
+        for (dst, src) in [
+            (&mut d.mdns, &n.mdns),
+            (&mut d.netbios, &n.netbios),
+            (&mut d.workgroup, &n.workgroup),
+            (&mut d.rdns, &n.rdns),
+            (&mut d.model, &n.model),
+        ] {
+            if src.is_some() {
+                dst.clone_from(src);
+            }
+        }
+        if !n.services.is_empty() {
+            d.services.clone_from(&n.services);
+        }
+        if let Some((guess, evidence)) = &h.os {
+            self.os_guess = Some(guess.clone());
+            self.os_evidence.clone_from(evidence);
+        }
+    }
+}
+
+/// Whether this host result checked the port a risk is about.
+fn risk_checked(h: &HostResult, port: Option<u16>) -> bool {
+    let Some(port) = port else {
+        return true;
+    };
+    let in_set = h.ports_checked == PortSet::All || in_top100(port);
+    // On a host that answers every port only the lowest 256 open ports were inspected.
+    let inspected = !h.answers_all_ports || h.open.last().is_some_and(|last| port <= last.port);
+    in_set && inspected
+}
+
+fn stored_risk(r: &Risk, now_ms: i64) -> p::DeviceRisk {
+    p::DeviceRisk {
+        check_id: r.check_id.to_string(),
+        port: r.port,
+        severity: severity(r.severity),
+        title: r.title.clone(),
+        evidence: r.evidence.clone(),
+        remediation: r.remediation.to_string(),
+        state: OPEN.into(),
+        first_seen_ms: now_ms,
+        last_seen_ms: now_ms,
+    }
+}
+
+impl Inventory {
+    pub fn empty(path: Option<PathBuf>) -> Self {
+        Self {
+            path,
+            file: InventoryFile {
+                version: 1,
+                next_scan_id: 1,
+                networks: BTreeMap::new(),
+            },
+        }
+    }
+
+    /// Loads the inventory. A missing file means an empty inventory; a file
+    /// that cannot be parsed is moved aside. A scan recorded as running (the
+    /// daemon stopped mid-scan) becomes `cancelled`.
+    pub fn load(path: &Path) -> Self {
+        let mut inv = Self::empty(Some(path.to_owned()));
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return inv,
+            Err(e) => {
+                tracing::error!(path = %path.display(), error = %e, "cannot read inventory; starting empty");
+                inv.path = None; // do not overwrite a file we could not read
+                return inv;
+            }
+        };
+        let mut file: InventoryFile = match serde_json::from_str(&text) {
+            Ok(f) => f,
+            Err(e) => {
+                let aside = path.with_extension(format!("bad-{}", now_ms()));
+                tracing::error!(path = %path.display(), moved_to = %aside.display(), error = %e, "inventory file is invalid; moved aside");
+                let _ = std::fs::rename(path, &aside);
+                return inv;
+            }
+        };
+        // Enforce the limits on whatever was stored.
+        while file.networks.len() > MAX_NETWORKS {
+            file.networks.pop_last();
+        }
+        let mut max_id = 0;
+        for n in file.networks.values_mut() {
+            while n.devices.len() > MAX_DEVICES {
+                n.devices.pop_last();
+            }
+            let extra = n.scans.len().saturating_sub(MAX_SCANS);
+            n.scans.drain(..extra);
+            max_id = n.scans.iter().map(|s| s.scan_id).fold(max_id, u64::max);
+        }
+        file.version = 1;
+        file.next_scan_id = file.next_scan_id.max(max_id + 1).max(1);
+        inv.file = file;
+        inv.interrupt_running();
+        tracing::info!(networks = inv.file.networks.len(), "inventory loaded");
+        inv
+    }
+
+    /// Writes the inventory atomically (temp file + rename, mode 0600).
+    pub fn save(&self) -> std::io::Result<()> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        let body = serde_json::to_vec(&self.file).map_err(std::io::Error::other)?;
+        let tmp = path.with_extension("json.tmp");
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp)?;
+            f.write_all(&body)?;
+            f.sync_all()?;
+        }
+        std::fs::rename(&tmp, path)
+    }
+
+    /// Records a new scan of `target` as running, creating the network entry
+    /// if needed.
+    pub fn begin_scan(
+        &mut self,
+        key: &str,
+        att: &Attached,
+        target: Ipv4Net,
+        profile: Profile,
+        now_ms: i64,
+    ) -> Result<p::ScanSummary, InventoryError> {
+        let nets = &mut self.file.networks;
+        if !nets.contains_key(key) && nets.len() >= MAX_NETWORKS {
+            return Err(InventoryError::TooManyNetworks);
+        }
+        let net = nets.entry(key.to_string()).or_insert_with(|| Network {
+            name: None,
+            cidr: att.net.to_string(),
+            iface: String::new(),
+            kind: String::new(),
+            address: String::new(),
+            covered: Vec::new(),
+            scans: Vec::new(),
+            devices: BTreeMap::new(),
+        });
+        net.iface.clone_from(&att.iface);
+        net.kind = kind_str(att.kind).into();
+        net.address = att.addr.to_string();
+        // One scan at a time: anything still marked running was interrupted.
+        while let Some(s) = net.running_mut() {
+            s.status = CANCELLED.into();
+        }
+        let scan = p::ScanSummary {
+            scan_id: self.file.next_scan_id,
+            target: target.to_string(),
+            profile: match profile {
+                Profile::Quick => "quick",
+                Profile::Full => "full",
+            }
+            .into(),
+            started_ms: now_ms,
+            finished_ms: None,
+            status: RUNNING.into(),
+            message: None,
+            hosts_up: 0,
+            open_ports: 0,
+        };
+        self.file.next_scan_id += 1;
+        net.scans.push(scan.clone());
+        let extra = net.scans.len().saturating_sub(MAX_SCANS);
+        net.scans.drain(..extra);
+        Ok(scan)
+    }
+
+    /// Merges one host result of the running scan into the inventory.
+    pub fn apply_host(
+        &mut self,
+        key: &str,
+        h: &HostResult,
+        now_ms: i64,
+    ) -> Result<Applied, InventoryError> {
+        let net = self
+            .file
+            .networks
+            .get_mut(key)
+            .ok_or(InventoryError::UnknownNetwork)?;
+        let scan_id = net.running_mut().map_or(0, |s| s.scan_id);
+        let id = device_id(h);
+        let is_new = !net.devices.contains_key(&id);
+        if is_new && net.devices.len() >= MAX_DEVICES {
+            return Err(InventoryError::TooManyDevices);
+        }
+        let ctx = AlertCtx {
+            network: key,
+            device: &id,
+            ip: h.ip,
+        };
+        let mut alerts = Vec::new();
+        let mut resolved = Vec::new();
+
+        // change.new_device: an earlier scan looked at this address and did not
+        // find this device there. Never on a network's first scan.
+        let earlier_scan = net.scans.iter().any(|s| s.scan_id != scan_id);
+        if is_new
+            && !h.is_self
+            && earlier_scan
+            && (net.covers(h.ip)
+                || net
+                    .devices
+                    .values()
+                    .any(|d| d.ip == h.ip && d.last_scan_id != scan_id))
+        {
+            let evidence = format!("{id} answered at {}", h.ip);
+            alerts.push(ctx.alert(
+                NEW_DEVICE,
+                None,
+                p::Severity::Low,
+                "New device on the network".into(),
+                format!("{id} at {} was not seen here before.", h.ip),
+                &evidence,
+                "Check that you recognise this device.",
+                now_ms,
+            ));
+        }
+
+        if let Some(s) = net.running_mut() {
+            s.hosts_up = s.hosts_up.saturating_add(1);
+            s.open_ports = s.open_ports.saturating_add(to_u32(h.open.len()));
+        }
+        let dev = net
+            .devices
+            .entry(id.clone())
+            .or_insert_with(|| Device::new(h, now_ms));
+
+        // change.new_port: open now, checked and not open by the previous scan
+        // that checked it. A host answering every port gives no signal.
+        if !is_new && !h.answers_all_ports && !dev.answers_all_ports {
+            for pi in &h.open {
+                if dev.checked_before(pi.port) && !dev.ports.contains_key(&pi.port) {
+                    let evidence = format!("port {} open; closed or filtered before", pi.port);
+                    alerts.push(ctx.alert(
+                        NEW_PORT,
+                        Some(pi.port),
+                        p::Severity::Medium,
+                        format!("New open port {}", pi.port),
+                        format!(
+                            "Port {} is open on {}; it was closed or filtered in the previous scan.",
+                            pi.port, h.ip
+                        ),
+                        &evidence,
+                        "Close the port if the service is not needed.",
+                        now_ms,
+                    ));
+                }
+            }
+        }
+
+        // Ports: replace what this scan checked, keep the rest.
+        match h.ports_checked {
+            PortSet::All => {
+                dev.ports.clear();
+                dev.checked_all_ms = Some(now_ms);
+                dev.checked_top100_ms = Some(now_ms);
+                dev.answers_all_ports = h.answers_all_ports;
+            }
+            PortSet::Top100 => {
+                dev.ports.retain(|port, _| !in_top100(*port));
+                dev.checked_top100_ms = Some(now_ms);
+                dev.answers_all_ports |= h.answers_all_ports;
+            }
+        }
+        for pi in &h.open {
+            dev.ports.insert(pi.port, port_detail(pi));
+        }
+
+        // Risks: new or returning ones alert; known ones keep their state.
+        for r in &h.risks {
+            let found = dev
+                .risks
+                .iter_mut()
+                .find(|s| s.check_id == r.check_id && s.port == r.port);
+            match found {
+                Some(s) => {
+                    s.severity = severity(r.severity);
+                    s.title.clone_from(&r.title);
+                    s.evidence.clone_from(&r.evidence);
+                    s.remediation = r.remediation.to_string();
+                    s.last_seen_ms = now_ms;
+                    if s.state == RESOLVED {
+                        s.state = OPEN.into();
+                        alerts.push(ctx.risk_alert(s, now_ms));
+                    }
+                }
+                None => {
+                    let s = stored_risk(r, now_ms);
+                    alerts.push(ctx.risk_alert(&s, now_ms));
+                    dev.risks.push(s);
+                }
+            }
+        }
+        for s in dev.risks.iter_mut().filter(|s| s.state != RESOLVED) {
+            let present = h
+                .risks
+                .iter()
+                .any(|r| r.check_id == s.check_id && r.port == s.port);
+            if !present && risk_checked(h, s.port) {
+                s.state = RESOLVED.into();
+                resolved.push(alert_key(key, &id, &s.check_id, s.port));
+            }
+        }
+
+        dev.ip = h.ip;
+        dev.is_self = h.is_self;
+        if !h.is_self && h.mac.is_some() {
+            dev.mac = h.mac.map(mac_str);
+        }
+        dev.merge_names(h);
+        dev.online = true;
+        dev.last_seen_ms = now_ms;
+        dev.last_scan_id = scan_id;
+
+        Ok(Applied {
+            summary: dev.summary(&id),
+            alerts,
+            resolved,
+        })
+    }
+
+    /// Ends the running scan of `key`. A completed scan marks its target as
+    /// covered and the devices in it that did not answer as offline.
+    pub fn finish_scan(
+        &mut self,
+        key: &str,
+        outcome: &JobOutcome,
+        now_ms: i64,
+    ) -> Option<p::ScanSummary> {
+        let net = self.file.networks.get_mut(key)?;
+        let s = net.running_mut()?;
+        let (status, message) = match &outcome.status {
+            JobStatus::Completed => (COMPLETED, None),
+            JobStatus::Cancelled => (CANCELLED, None),
+            JobStatus::Failed(m) => (FAILED, Some(m.clone())),
+        };
+        s.status = status.into();
+        s.message = message;
+        s.finished_ms = Some(now_ms);
+        s.hosts_up = to_u32(outcome.hosts_up);
+        s.open_ports = to_u32(outcome.open_ports);
+        let summary = s.clone();
+        if outcome.status == JobStatus::Completed
+            && let Ok(target) = summary.target.parse::<Ipv4Net>()
+        {
+            net.add_covered(target);
+            for d in net.devices.values_mut() {
+                if target.contains(d.ip) && d.last_scan_id != summary.scan_id {
+                    d.online = false;
+                }
+            }
+        }
+        Some(summary)
+    }
+
+    /// Marks every running scan `cancelled`. Called on load and at shutdown.
+    pub fn interrupt_running(&mut self) {
+        for n in self.file.networks.values_mut() {
+            while let Some(s) = n.running_mut() {
+                s.status = CANCELLED.into();
+                s.message = Some("interrupted".into());
+            }
+        }
+    }
+
+    /// The scan in progress, with its network key.
+    pub fn running(&self) -> Option<(String, p::ScanSummary)> {
+        self.file.networks.iter().find_map(|(k, n)| {
+            n.scans
+                .iter()
+                .rev()
+                .find(|s| s.status == RUNNING)
+                .map(|s| (k.clone(), s.clone()))
+        })
+    }
+
+    /// Acknowledges the risk behind a `devices.scan` alert. False if no open
+    /// or acknowledged risk has that key.
+    pub fn acknowledge(&mut self, alert: &str) -> bool {
+        for (k, n) in &mut self.file.networks {
+            for (id, d) in &mut n.devices {
+                for r in &mut d.risks {
+                    if r.state != RESOLVED && alert_key(k, id, &r.check_id, r.port) == alert {
+                        r.state = ACKNOWLEDGED.into();
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Alerts for every `open` risk (not acknowledged ones), to raise again
+    /// after a restart.
+    pub fn open_risk_alerts(&self) -> Vec<NewAlert> {
+        let mut out = Vec::new();
+        for (k, n) in &self.file.networks {
+            for (id, d) in &n.devices {
+                let ctx = AlertCtx {
+                    network: k,
+                    device: id,
+                    ip: d.ip,
+                };
+                out.extend(
+                    d.risks
+                        .iter()
+                        .filter(|r| r.state == OPEN)
+                        .map(|r| ctx.risk_alert(r, r.last_seen_ms)),
+                );
+            }
+        }
+        out
+    }
+
+    pub fn forget(&mut self, key: &str, device: &str) -> bool {
+        self.file
+            .networks
+            .get_mut(key)
+            .is_some_and(|n| n.devices.remove(device).is_some())
+    }
+
+    pub fn rename(&mut self, key: &str, name: &str) -> bool {
+        let Some(n) = self.file.networks.get_mut(key) else {
+            return false;
+        };
+        n.name = Some(name.trim().to_string());
+        true
+    }
+
+    pub fn summaries(&self, key: &str) -> Option<Vec<p::DeviceSummary>> {
+        let n = self.file.networks.get(key)?;
+        Some(n.devices.iter().map(|(id, d)| d.summary(id)).collect())
+    }
+
+    pub fn detail(&self, key: &str, device: &str) -> Option<p::DeviceDetail> {
+        let d = self.file.networks.get(key)?.devices.get(device)?;
+        Some(p::DeviceDetail {
+            summary: d.summary(device),
+            names: d.names.clone(),
+            os_evidence: d.os_evidence.clone(),
+            ports: d.ports.values().cloned().collect(),
+            risks: d.risks.clone(),
+            answers_all_ports: d.answers_all_ports,
+        })
+    }
+
+    /// Scan summaries of a network, oldest first.
+    pub fn scans(&self, key: &str) -> Vec<p::ScanSummary> {
+        self.file
+            .networks
+            .get(key)
+            .map(|n| n.scans.clone())
+            .unwrap_or_default()
+    }
+
+    /// Remembered networks. `attached` is always false here: the caller
+    /// knows which networks the Mac is on.
+    pub fn networks(&self) -> Vec<p::ScanNetwork> {
+        self.file
+            .networks
+            .iter()
+            .map(|(k, n)| p::ScanNetwork {
+                key: k.clone(),
+                name: n.display_name(),
+                iface: n.iface.clone(),
+                kind: n.kind.clone(),
+                cidr: n.cidr.clone(),
+                address: n.address.clone(),
+                hosts: n.cidr.parse::<Ipv4Net>().map_or(0, |c| to_u32(c.len())),
+                attached: false,
+                devices: to_u32(n.devices.len()),
+                open_risks: n.open_risks(),
+                last_scan: n.scans.last().cloned(),
+            })
+            .collect()
+    }
+}
+
+fn now_ms() -> i64 {
+    netsec_core::Timestamp::now().as_millis()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use netsec_scan::job::{JobOutcome, JobStatus};
+    use netsec_scan::names::Names;
+    use netsec_scan::probe::{HttpInfo, PortInfo, Service, TlsInfo};
+    use netsec_scan::risk::{Risk, Severity};
+    use netsec_scan::target::IfaceKind;
+
+    const GW1: [u8; 6] = [0xa4, 0x91, 0xb1, 0x0c, 0x22, 0x01];
+    const GW2: [u8; 6] = [0xa4, 0x91, 0xb1, 0x0c, 0x22, 0x02];
+
+    fn net(cidr: &str) -> Ipv4Net {
+        cidr.parse().unwrap()
+    }
+
+    fn attached(cidr: &str) -> Attached {
+        Attached {
+            iface: "en0".into(),
+            kind: IfaceKind::WiFi,
+            addr: "192.168.1.20".parse().unwrap(),
+            net: net(cidr),
+        }
+    }
+
+    fn mac(n: u8) -> [u8; 6] {
+        [0x02, 0, 0, 0, 0, n]
+    }
+
+    fn mac_s(n: u8) -> String {
+        format!("02:00:00:00:00:{n:02x}")
+    }
+
+    fn port(p: u16) -> PortInfo {
+        PortInfo {
+            port: p,
+            service: Service::Unknown,
+            version: None,
+            banner: None,
+            http: None,
+            tls: None,
+            smb: None,
+            rdp: None,
+            redis: None,
+        }
+    }
+
+    fn host(last: u8, m: u8, open: &[u16], set: PortSet) -> HostResult {
+        HostResult {
+            ip: Ipv4Addr::new(192, 168, 1, last),
+            mac: Some(mac(m)),
+            is_self: false,
+            ports_checked: set,
+            open: open.iter().map(|&p| port(p)).collect(),
+            names: Names::default(),
+            os: None,
+            risks: Vec::new(),
+            answers_all_ports: false,
+        }
+    }
+
+    fn telnet_risk() -> Risk {
+        Risk {
+            check_id: "telnet.open",
+            port: Some(23),
+            severity: Severity::High,
+            title: "Telnet is open".into(),
+            evidence: "port 23 accepts connections".into(),
+            remediation: "Turn off Telnet and use SSH.",
+        }
+    }
+
+    fn completed() -> JobOutcome {
+        JobOutcome {
+            status: JobStatus::Completed,
+            gateway_mac: Some(GW1),
+            hosts_up: 0,
+            open_ports: 0,
+        }
+    }
+
+    /// Runs one completed scan of `target` with `hosts`; returns every `Applied`.
+    fn scan(inv: &mut Inventory, key: &str, target: &str, hosts: &[HostResult]) -> Vec<Applied> {
+        let profile = if hosts.iter().any(|h| h.ports_checked == PortSet::All) {
+            Profile::Full
+        } else {
+            Profile::Quick
+        };
+        inv.begin_scan(
+            key,
+            &attached("192.168.1.0/24"),
+            net(target),
+            profile,
+            1_000,
+        )
+        .unwrap();
+        let out = hosts
+            .iter()
+            .map(|h| inv.apply_host(key, h, 2_000).unwrap())
+            .collect();
+        inv.finish_scan(key, &completed(), 3_000).unwrap();
+        out
+    }
+
+    fn keys(applied: &[Applied]) -> Vec<String> {
+        applied
+            .iter()
+            .flat_map(|a| a.alerts.iter().filter_map(|x| x.key.clone()))
+            .collect()
+    }
+
+    fn key1() -> String {
+        network_key(net("192.168.1.0/24"), Some(GW1), "en0")
+    }
+
+    #[test]
+    fn same_cidr_different_gateway_are_separate() {
+        let k1 = key1();
+        let k2 = network_key(net("192.168.1.0/24"), Some(GW2), "en0");
+        assert_eq!(k1, "192.168.1.0/24@a4:91:b1:0c:22:01");
+        assert_ne!(k1, k2);
+        assert_eq!(
+            network_key(net("192.168.1.0/24"), None, "en0"),
+            "192.168.1.0/24@en0"
+        );
+        let mut inv = Inventory::empty(None);
+        scan(
+            &mut inv,
+            &k1,
+            "192.168.1.0/24",
+            &[host(5, 5, &[22], PortSet::Top100)],
+        );
+        scan(
+            &mut inv,
+            &k2,
+            "192.168.1.0/24",
+            &[host(6, 6, &[80], PortSet::Top100)],
+        );
+        let d1 = inv.summaries(&k1).unwrap();
+        let d2 = inv.summaries(&k2).unwrap();
+        assert_eq!(d1.len(), 1);
+        assert_eq!(d1[0].mac, mac_s(5));
+        assert_eq!(d2.len(), 1);
+        assert_eq!(d2[0].mac, mac_s(6));
+        assert_eq!(inv.networks().len(), 2);
+    }
+
+    #[test]
+    fn first_scan_no_new_device_alerts() {
+        let mut inv = Inventory::empty(None);
+        let a = scan(
+            &mut inv,
+            &key1(),
+            "192.168.1.0/24",
+            &[
+                host(5, 5, &[22], PortSet::Top100),
+                host(6, 6, &[], PortSet::Top100),
+            ],
+        );
+        assert!(keys(&a).is_empty(), "{:?}", keys(&a));
+    }
+
+    #[test]
+    fn new_device_alert_only_in_covered_range() {
+        let k = key1();
+        let mut inv = Inventory::empty(None);
+        scan(
+            &mut inv,
+            &k,
+            "192.168.1.0/26",
+            &[host(5, 5, &[], PortSet::Top100)],
+        );
+        let a = scan(
+            &mut inv,
+            &k,
+            "192.168.1.0/24",
+            &[
+                host(5, 5, &[], PortSet::Top100),
+                // newly appears inside the range covered before
+                host(10, 10, &[], PortSet::Top100),
+                // never covered before
+                host(70, 70, &[], PortSet::Top100),
+                host(254, 254, &[], PortSet::Top100),
+            ],
+        );
+        assert_eq!(
+            keys(&a),
+            vec![format!("device:{k}:{}:change.new_device", mac_s(10))]
+        );
+        // A new MAC at an address where another device was seen.
+        let a = scan(
+            &mut inv,
+            &k,
+            "192.168.1.64/26",
+            &[host(70, 71, &[], PortSet::Top100)],
+        );
+        assert_eq!(
+            keys(&a),
+            vec![format!("device:{k}:{}:change.new_device", mac_s(71))]
+        );
+        // .70 (mac 70) did not answer the latest scan that covered it.
+        let s = inv.summaries(&k).unwrap();
+        let d70 = s.iter().find(|d| d.mac == mac_s(70)).unwrap();
+        assert!(!d70.online);
+        let d5 = s.iter().find(|d| d.mac == mac_s(5)).unwrap();
+        assert!(d5.online, "not covered by the last scan, stays online");
+    }
+
+    #[test]
+    fn quick_after_full_keeps_extra_ports() {
+        let k = key1();
+        let mut inv = Inventory::empty(None);
+        scan(
+            &mut inv,
+            &k,
+            "192.168.1.5/32",
+            &[host(5, 5, &[22, 8123], PortSet::All)],
+        );
+        scan(
+            &mut inv,
+            &k,
+            "192.168.1.0/24",
+            &[host(5, 5, &[22], PortSet::Top100)],
+        );
+        assert_eq!(inv.summaries(&k).unwrap()[0].open_ports, vec![22, 8123]);
+        // 22 closed in a quick scan: dropped. 8123 was not checked: kept.
+        scan(
+            &mut inv,
+            &k,
+            "192.168.1.0/24",
+            &[host(5, 5, &[], PortSet::Top100)],
+        );
+        assert_eq!(inv.summaries(&k).unwrap()[0].open_ports, vec![8123]);
+        // A full scan replaces everything.
+        scan(
+            &mut inv,
+            &k,
+            "192.168.1.5/32",
+            &[host(5, 5, &[80], PortSet::All)],
+        );
+        assert_eq!(inv.summaries(&k).unwrap()[0].open_ports, vec![80]);
+    }
+
+    #[test]
+    fn new_port_only_if_previously_checked_closed() {
+        let k = key1();
+        let mut inv = Inventory::empty(None);
+        scan(
+            &mut inv,
+            &k,
+            "192.168.1.0/24",
+            &[host(5, 5, &[80], PortSet::Top100)],
+        );
+        // 8123 was never checked before: recorded without an alert.
+        let a = scan(
+            &mut inv,
+            &k,
+            "192.168.1.5/32",
+            &[host(5, 5, &[80, 8123], PortSet::All)],
+        );
+        assert!(keys(&a).is_empty(), "{:?}", keys(&a));
+        // 22 was checked (and closed) by both earlier scans.
+        let a = scan(
+            &mut inv,
+            &k,
+            "192.168.1.0/24",
+            &[host(5, 5, &[22, 80], PortSet::Top100)],
+        );
+        assert_eq!(
+            keys(&a),
+            vec![format!("device:{k}:{}:change.new_port:22", mac_s(5))]
+        );
+        let alert = &a[0].alerts[0];
+        assert_eq!(alert.tool_id, "devices.scan");
+        assert_eq!(alert.severity, p::Severity::Medium);
+        assert_eq!(alert.data["port"], 22);
+        // Still open next time: no new alert.
+        let a = scan(
+            &mut inv,
+            &k,
+            "192.168.1.0/24",
+            &[host(5, 5, &[22, 80], PortSet::Top100)],
+        );
+        assert!(keys(&a).is_empty());
+    }
+
+    #[test]
+    fn known_risk_stays_acknowledged() {
+        let k = key1();
+        let mut inv = Inventory::empty(None);
+        let mut h = host(5, 5, &[23], PortSet::Top100);
+        h.risks = vec![telnet_risk()];
+        let a = scan(&mut inv, &k, "192.168.1.0/24", std::slice::from_ref(&h));
+        let rk = format!("device:{k}:{}:telnet.open:23", mac_s(5));
+        assert_eq!(keys(&a), vec![rk.clone()]);
+        let alert = &a[0].alerts[0];
+        assert_eq!(alert.severity, p::Severity::High);
+        assert_eq!(alert.title, "Telnet is open");
+        assert_eq!(alert.data["check_id"], "telnet.open");
+        assert_eq!(alert.data["mac"], mac_s(5));
+        assert_eq!(alert.data["ip"], "192.168.1.5");
+        assert_eq!(alert.data["network"], k);
+        assert!(alert.flow_id.is_none() && alert.app.is_none() && alert.rule_id.is_none());
+        assert_eq!(a[0].summary.top_risk, Some(p::Severity::High));
+
+        assert!(inv.acknowledge(&rk));
+        assert!(!inv.acknowledge("device:nope"));
+        let a = scan(&mut inv, &k, "192.168.1.0/24", &[h]);
+        assert!(keys(&a).is_empty(), "known risk is not raised again");
+        let d = inv.detail(&k, &mac_s(5)).unwrap();
+        assert_eq!(d.risks.len(), 1);
+        assert_eq!(d.risks[0].state, "acknowledged");
+        assert_eq!(d.risks[0].first_seen_ms, 2_000);
+        assert!(inv.open_risk_alerts().is_empty());
+    }
+
+    #[test]
+    fn resolved_risk_removes_alert() {
+        let k = key1();
+        let mut inv = Inventory::empty(None);
+        let mut h = host(5, 5, &[23], PortSet::Top100);
+        h.risks = vec![telnet_risk()];
+        scan(&mut inv, &k, "192.168.1.0/24", std::slice::from_ref(&h));
+        let rk = format!("device:{k}:{}:telnet.open:23", mac_s(5));
+        // A quick scan checks 23 and finds it closed: the risk is gone.
+        let a = scan(
+            &mut inv,
+            &k,
+            "192.168.1.0/24",
+            &[host(5, 5, &[], PortSet::Top100)],
+        );
+        assert_eq!(a[0].resolved, vec![rk.clone()]);
+        assert!(keys(&a).is_empty());
+        let d = inv.detail(&k, &mac_s(5)).unwrap();
+        assert_eq!(d.risks[0].state, "resolved");
+        assert_eq!(d.summary.top_risk, None);
+        // Resolved stays resolved without another alert or resolution.
+        let a = scan(
+            &mut inv,
+            &k,
+            "192.168.1.0/24",
+            &[host(5, 5, &[], PortSet::Top100)],
+        );
+        assert!(a[0].resolved.is_empty());
+        // It comes back: open again and alerted again (port 23 reopening is
+        // also a new port: it was checked and closed by the previous scan).
+        let a = scan(&mut inv, &k, "192.168.1.0/24", &[h]);
+        assert_eq!(
+            keys(&a),
+            vec![format!("device:{k}:{}:change.new_port:23", mac_s(5)), rk]
+        );
+        assert_eq!(inv.detail(&k, &mac_s(5)).unwrap().risks[0].state, "open");
+    }
+
+    #[test]
+    fn unchecked_port_risk_is_kept() {
+        let k = key1();
+        let mut inv = Inventory::empty(None);
+        let mut h = host(5, 5, &[8123], PortSet::All);
+        h.risks = vec![Risk {
+            check_id: "http.login_cleartext",
+            port: Some(8123),
+            severity: Severity::Medium,
+            title: "Login over HTTP".into(),
+            evidence: "password form".into(),
+            remediation: "Use HTTPS.",
+        }];
+        scan(&mut inv, &k, "192.168.1.5/32", &[h]);
+        let a = scan(
+            &mut inv,
+            &k,
+            "192.168.1.0/24",
+            &[host(5, 5, &[], PortSet::Top100)],
+        );
+        assert!(a[0].resolved.is_empty(), "a quick scan does not check 8123");
+        assert_eq!(inv.detail(&k, &mac_s(5)).unwrap().risks[0].state, "open");
+    }
+
+    #[test]
+    fn open_risks_reraised_after_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("inventory.json");
+        let k = key1();
+        let mut inv = Inventory::load(&path);
+        let mut h = host(5, 5, &[23], PortSet::Top100);
+        h.risks = vec![telnet_risk()];
+        let mut h2 = host(6, 6, &[23], PortSet::Top100);
+        h2.risks = vec![telnet_risk()];
+        scan(&mut inv, &k, "192.168.1.0/24", &[h, h2]);
+        assert!(inv.acknowledge(&format!("device:{k}:{}:telnet.open:23", mac_s(6))));
+        inv.save().unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let inv = Inventory::load(&path);
+        let again = inv.open_risk_alerts();
+        assert_eq!(again.len(), 1, "only open risks, not acknowledged ones");
+        assert_eq!(
+            again[0].key.as_deref(),
+            Some(format!("device:{k}:{}:telnet.open:23", mac_s(5)).as_str())
+        );
+        assert_eq!(again[0].tool_id, TOOL_ID);
+        assert_eq!(inv.networks()[0].open_risks, 1);
+    }
+
+    #[test]
+    fn limits_enforced() {
+        let mut inv = Inventory::empty(None);
+        let att = attached("192.168.1.0/24");
+        for i in 0..MAX_NETWORKS {
+            let k = format!("192.168.1.0/24@en{i}");
+            inv.begin_scan(&k, &att, att.net, Profile::Quick, 1)
+                .unwrap();
+            inv.finish_scan(&k, &completed(), 2);
+        }
+        let r = inv.begin_scan("192.168.1.0/24@en9", &att, att.net, Profile::Quick, 1);
+        assert!(matches!(r, Err(InventoryError::TooManyNetworks)));
+
+        let k = "192.168.1.0/24@en0";
+        inv.begin_scan(k, &att, att.net, Profile::Quick, 1).unwrap();
+        for i in 0..MAX_DEVICES as u32 {
+            let mut h = host(1, 0, &[], PortSet::Top100);
+            let b = i.to_be_bytes();
+            h.mac = Some([0x02, 0, b[0], b[1], b[2], b[3]]);
+            inv.apply_host(k, &h, 5).unwrap();
+        }
+        let mut h = host(1, 0, &[], PortSet::Top100);
+        h.mac = Some([0x02, 0xff, 0, 0, 0, 0]);
+        let r = inv.apply_host(k, &h, 5);
+        assert!(matches!(r, Err(InventoryError::TooManyDevices)));
+        // A known device is still updated.
+        let mut h = host(2, 0, &[], PortSet::Top100);
+        h.mac = Some([0x02, 0, 0, 0, 0, 1]);
+        assert!(inv.apply_host(k, &h, 6).is_ok());
+        assert!(matches!(
+            inv.apply_host("nope", &h, 6),
+            Err(InventoryError::UnknownNetwork)
+        ));
+        // Forgetting a device makes room.
+        assert!(inv.forget(k, "02:00:00:00:00:01"));
+        assert!(!inv.forget(k, "02:00:00:00:00:01"));
+        let mut h = host(1, 0, &[], PortSet::Top100);
+        h.mac = Some([0x02, 0xff, 0, 0, 0, 0]);
+        assert!(inv.apply_host(k, &h, 7).is_ok());
+    }
+
+    #[test]
+    fn corrupt_file_moved_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("inventory.json");
+        std::fs::write(&path, "{not json").unwrap();
+        let mut inv = Inventory::load(&path);
+        assert!(inv.networks().is_empty());
+        assert!(!path.exists());
+        let names: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names.len(), 1);
+        assert!(names[0].starts_with("inventory.bad-"), "{names:?}");
+        // The next save writes a fresh file in its place.
+        scan(
+            &mut inv,
+            &key1(),
+            "192.168.1.0/24",
+            &[host(5, 5, &[], PortSet::Top100)],
+        );
+        inv.save().unwrap();
+        assert_eq!(Inventory::load(&path).networks().len(), 1);
+    }
+
+    #[test]
+    fn save_during_scan_is_consistent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("inventory.json");
+        let k = key1();
+        let mut inv = Inventory::load(&path);
+        let att = attached("192.168.1.0/24");
+        let s = inv
+            .begin_scan(&k, &att, att.net, Profile::Quick, 1_000)
+            .unwrap();
+        assert_eq!(s.status, "running");
+        assert_eq!(s.profile, "quick");
+        assert_eq!(s.target, "192.168.1.0/24");
+        assert_eq!(inv.running().unwrap().1.scan_id, s.scan_id);
+        inv.apply_host(&k, &host(5, 5, &[22], PortSet::Top100), 2_000)
+            .unwrap();
+        inv.save().unwrap();
+        // The daemon stops here. The file parses, and the scan is cancelled.
+        let inv = Inventory::load(&path);
+        assert!(inv.running().is_none());
+        let scans = inv.scans(&k);
+        assert_eq!(scans.len(), 1);
+        assert_eq!(scans[0].status, "cancelled");
+        let n = &inv.networks()[0];
+        assert_eq!(n.last_scan.as_ref().unwrap().status, "cancelled");
+        assert_eq!(n.devices, 1);
+        let d = inv.summaries(&k).unwrap();
+        assert_eq!(d[0].mac, mac_s(5));
+        assert_eq!(d[0].open_ports, vec![22]);
+        // Shutdown path: interrupt_running on a live inventory.
+        let mut inv = inv;
+        inv.begin_scan(&k, &att, att.net, Profile::Quick, 4_000)
+            .unwrap();
+        inv.interrupt_running();
+        assert!(inv.running().is_none());
+        assert_eq!(inv.scans(&k).last().unwrap().status, "cancelled");
+        // Scan ids keep growing across reloads.
+        assert!(inv.scans(&k).last().unwrap().scan_id > s.scan_id);
+    }
+
+    #[test]
+    fn scan_history_is_capped() {
+        let k = key1();
+        let mut inv = Inventory::empty(None);
+        for _ in 0..(MAX_SCANS + 5) {
+            scan(&mut inv, &k, "192.168.1.0/24", &[]);
+        }
+        assert_eq!(inv.scans(&k).len(), MAX_SCANS);
+    }
+
+    #[test]
+    fn self_and_macless_devices_keyed_by_ip() {
+        let k = key1();
+        let mut inv = Inventory::empty(None);
+        scan(&mut inv, &k, "192.168.1.0/24", &[]);
+        let mut me = host(20, 20, &[], PortSet::Top100);
+        me.is_self = true;
+        let mut nomac = host(30, 0, &[], PortSet::Top100);
+        nomac.mac = None;
+        let a = scan(&mut inv, &k, "192.168.1.0/24", &[me, nomac]);
+        assert_eq!(a[0].summary.mac, "ip:192.168.1.20");
+        assert!(a[0].summary.is_self);
+        assert!(a[0].alerts.is_empty(), "never alert about this Mac");
+        assert_eq!(a[1].summary.mac, "ip:192.168.1.30");
+        assert!(inv.detail(&k, "ip:192.168.1.20").is_some());
+    }
+
+    #[test]
+    fn port_detail_is_capped_and_names_merge() {
+        let k = key1();
+        let mut inv = Inventory::empty(None);
+        let mut h = host(5, 5, &[443], PortSet::Top100);
+        h.open[0].service = Service::Https;
+        h.open[0].banner = Some("b".repeat(5000));
+        h.open[0].http = Some(HttpInfo {
+            status: 200,
+            server: Some("nginx".into()),
+            title: Some("t".repeat(1000)),
+            auth_scheme: None,
+            location: None,
+            password_form: false,
+        });
+        h.open[0].tls = Some(TlsInfo {
+            version: "1.3".into(),
+            cipher: "x".into(),
+            subject: "CN=a".into(),
+            sans: (0..100).map(|i| format!("n{i}")).collect(),
+            issuer: "CN=a".into(),
+            not_before_ms: 0,
+            not_after_ms: 1,
+            self_signed: true,
+            key: "RSA".into(),
+            rsa_bits: Some(2048),
+            sha256: "00".into(),
+        });
+        h.names.mdns = Some("nas.local".into());
+        h.os = Some(("Linux".into(), vec!["SSH banner".into()]));
+        scan(&mut inv, &k, "192.168.1.0/24", &[h]);
+        let mut h2 = host(5, 5, &[443], PortSet::Top100);
+        h2.names.netbios = Some("NAS".into());
+        scan(&mut inv, &k, "192.168.1.0/24", &[h2]);
+        let d = inv.detail(&k, &mac_s(5)).unwrap();
+        // The second scan's plain port replaced the first one's detail.
+        assert_eq!(d.ports[0].service, "unknown");
+        assert_eq!(d.names.mdns.as_deref(), Some("nas.local"), "kept");
+        assert_eq!(d.names.netbios.as_deref(), Some("NAS"));
+        assert_eq!(d.summary.name.as_deref(), Some("nas.local"));
+        assert_eq!(d.summary.os_guess.as_deref(), Some("Linux"));
+        assert_eq!(d.os_evidence, vec!["SSH banner".to_string()]);
+
+        let mut big = port(443);
+        big.service = Service::Https;
+        big.banner = Some("b".repeat(5000));
+        big.http = Some(HttpInfo {
+            status: 200,
+            server: None,
+            title: Some("t".repeat(1000)),
+            auth_scheme: None,
+            location: None,
+            password_form: false,
+        });
+        big.tls = Some(TlsInfo {
+            version: "1.3".into(),
+            cipher: "x".into(),
+            subject: "CN=a".into(),
+            sans: (0..100).map(|i| format!("n{i}")).collect(),
+            issuer: "CN=a".into(),
+            not_before_ms: 0,
+            not_after_ms: 1,
+            self_signed: true,
+            key: "RSA".into(),
+            rsa_bits: Some(2048),
+            sha256: "00".into(),
+        });
+        let pd = port_detail(&big);
+        assert_eq!(pd.service, "https");
+        assert_eq!(pd.banner.unwrap().len(), 1024);
+        assert_eq!(pd.http.unwrap().title.unwrap().len(), 256);
+        assert_eq!(pd.tls.unwrap().sans.len(), 32);
+    }
+}

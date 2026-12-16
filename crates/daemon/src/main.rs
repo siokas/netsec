@@ -10,6 +10,9 @@ mod convert;
 mod enforce;
 mod engine;
 mod hub;
+// Used by the devices actor (wired in with the Devices IPC handlers).
+#[allow(dead_code)]
+mod inventory;
 mod ipc;
 mod logging;
 mod rules;
