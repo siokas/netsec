@@ -19,6 +19,16 @@ fn version(s: &[u8]) -> Option<String> {
     (!v.is_empty()).then_some(v)
 }
 
+/// [`identify_banner`] plus port knowledge: a `220` greeting on a mail port is SMTP, whatever
+/// the greeting text says.
+pub fn identify_banner_for_port(port: u16, b: &[u8]) -> (Service, Option<String>) {
+    let (svc, v) = identify_banner(b);
+    if svc == Service::Ftp && matches!(port, 25 | 465 | 587) {
+        return (Service::Smtp, v);
+    }
+    (svc, v)
+}
+
 /// Guess the service (and its version text) from a server-first banner.
 pub fn identify_banner(b: &[u8]) -> (Service, Option<String>) {
     // MySQL handshake: 3-byte length, sequence 0, protocol 10, NUL-terminated version.
@@ -91,6 +101,18 @@ mod tests {
     }
 
     #[test]
+    fn smtp_by_port() {
+        let g = b"220 mx.example.net ready\r\n";
+        assert_eq!(identify_banner_for_port(587, g).0, Service::Smtp);
+        assert_eq!(identify_banner_for_port(25, g).0, Service::Smtp);
+        assert_eq!(identify_banner_for_port(21, g).0, Service::Ftp);
+        assert_eq!(
+            identify_banner_for_port(25, b"SSH-2.0-x\r\n").0,
+            Service::Ssh
+        );
+    }
+
+    #[test]
     fn rfb_banner() {
         let b = include_bytes!("../../tests/fixtures/rfb_banner");
         assert_eq!(identify_banner(b), (Service::Vnc, Some("003.008".into())));
@@ -128,7 +150,7 @@ mod tests {
         assert_eq!(svc, Service::Ssh);
         assert!(v.unwrap().len() <= 256);
         let (_, v) = identify_banner(b"SSH-2.0-a\x00b\xffc\r\n");
-        assert_eq!(v.as_deref(), Some("a·b·c"));
+        assert_eq!(v.as_deref(), Some("a.b.c"));
     }
 
     #[test]

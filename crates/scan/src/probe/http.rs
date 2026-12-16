@@ -47,7 +47,15 @@ fn status_code(line: &[u8]) -> Option<u16> {
 }
 
 fn title(body: &[u8], lower: &[u8]) -> Option<String> {
-    let open = find(lower, b"<title")?;
+    let mut from = 0;
+    let open = loop {
+        let o = from + find(&lower[from..], b"<title")?;
+        match lower.get(o + 6) {
+            Some(c) if *c == b'>' || c.is_ascii_whitespace() => break o,
+            Some(_) => from = o + 6,
+            None => return None,
+        }
+    };
     let gt = open + find(&lower[open..], b">")?;
     let close = gt + 1 + find(&lower[gt + 1..], b"</title")?;
     let words: Vec<&[u8]> = body[gt + 1..close]
@@ -91,13 +99,19 @@ pub fn parse_http(resp: &[u8]) -> Option<HttpInfo> {
         }
     }
     let lower = body.to_ascii_lowercase();
+    // Whitespace removed, so `type = "password"` matches too.
+    let compact: Vec<u8> = lower
+        .iter()
+        .copied()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
     let password_form = [
         &b"type=\"password\""[..],
         b"type='password'",
         b"type=password",
     ]
     .iter()
-    .any(|p| find(&lower, p).is_some());
+    .any(|p| find(&compact, p).is_some());
     Some(HttpInfo {
         status,
         server,
@@ -152,7 +166,7 @@ mod tests {
         r.extend_from_slice(b"</title>");
         assert_eq!(parse_http(&r).unwrap().title.unwrap().len(), 256);
         let r = b"HTTP/1.1 200 OK\r\n\r\n<title>a\x00b\xffc</title>";
-        assert_eq!(parse_http(r).unwrap().title.as_deref(), Some("a·b·c"));
+        assert_eq!(parse_http(r).unwrap().title.as_deref(), Some("a.b.c"));
     }
 
     #[test]
@@ -164,6 +178,24 @@ mod tests {
         assert_eq!(h.status, 302);
         assert_eq!(h.server.as_deref(), Some("nginx"));
         assert_eq!(h.location.as_deref(), Some("https://10.0.0.1/"));
+    }
+
+    #[test]
+    fn title_tag_prefix_and_spaced_password_attr() {
+        let r = b"HTTP/1.1 200 OK\r\n\r\n<titlebar>x</titlebar><title>Real</title>";
+        assert_eq!(parse_http(r).unwrap().title.as_deref(), Some("Real"));
+        let r = b"HTTP/1.1 200 OK\r\n\r\n<titlebar>x</titlebar>";
+        assert_eq!(parse_http(r).unwrap().title, None);
+        for attr in [
+            "type = \"password\"",
+            "type ='password'",
+            "TYPE=\"Password\"",
+        ] {
+            let r = format!("HTTP/1.1 200 OK\r\n\r\n<input {attr}>");
+            assert!(parse_http(r.as_bytes()).unwrap().password_form, "{attr}");
+        }
+        let r = b"HTTP/1.1 200 OK\r\n\r\n<input type=\"text\">";
+        assert!(!parse_http(r).unwrap().password_form);
     }
 
     #[test]

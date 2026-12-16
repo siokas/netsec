@@ -18,7 +18,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::{Instant, timeout, timeout_at};
 
-pub use banner::identify_banner;
+pub use banner::{identify_banner, identify_banner_for_port};
 pub use http::{HttpInfo, http_request, parse_http};
 pub use rdp::{RdpProto, parse_rdp, rdp_request};
 pub use redis::{RedisAuth, parse_redis, redis_request};
@@ -142,10 +142,74 @@ async fn exchange(ip: IpAddr, port: u16, request: &[u8]) -> Vec<u8> {
     read_until(&mut s, MAX_READ, left(), Some(IDLE)).await
 }
 
-/// Inspect one open TCP port, read-only (spec 7.3).
+/// Which probes a port gets. Client-first protocols (SMB, RDP, Redis) get exactly their own
+/// request and nothing else: no banner wait, no HTTP `GET`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Plan {
+    pub banner: bool,
+    /// Allowed to send the HTTP `GET` (when the banner rules say so).
+    pub http: bool,
+    pub smb: bool,
+    pub rdp: bool,
+    pub redis: bool,
+    pub tls: bool,
+}
+
+pub(crate) fn plan(port: u16) -> Plan {
+    let none = Plan {
+        banner: false,
+        http: false,
+        smb: false,
+        rdp: false,
+        redis: false,
+        tls: false,
+    };
+    match port {
+        445 => Plan { smb: true, ..none },
+        3389 => Plan { rdp: true, ..none },
+        6379 => Plan {
+            redis: true,
+            ..none
+        },
+        p if TLS_PORTS.contains(&p) => Plan { tls: true, ..none },
+        _ => Plan {
+            banner: true,
+            http: true,
+            ..none
+        },
+    }
+}
+
+async fn probe_smb(ip: IpAddr, port: u16) -> Option<SmbInfo> {
+    let v2 = parse_smb2_negotiate(&exchange(ip, port, &smb2_negotiate_request()).await);
+    let v1 = smb1_accepted(&exchange(ip, port, &smb1_negotiate_request()).await);
+    if v2.is_none() && !v1 {
+        return None;
+    }
+    let mut smb = v2.unwrap_or(SmbInfo {
+        dialects: Vec::new(),
+        smb1: false,
+        signing_required: false,
+        guid: None,
+    });
+    smb.smb1 = v1;
+    Some(smb)
+}
+
+async fn probe_rdp(ip: IpAddr, port: u16) -> Option<RdpProto> {
+    // Task 6: when the selected protocol is TLS or NLA, record the certificate too.
+    parse_rdp(&exchange(ip, port, &rdp_request()).await)
+}
+
+async fn probe_redis(ip: IpAddr, port: u16) -> Option<RedisAuth> {
+    parse_redis(&exchange(ip, port, &redis_request()).await)
+}
+
+/// Inspect one open TCP port, read-only (spec 7.3), following [`plan`].
 pub async fn inspect_port(ip: IpAddr, port: u16) -> PortInfo {
+    let plan = plan(port);
     let mut info = PortInfo::new(port);
-    if TLS_PORTS.contains(&port) {
+    if plan.tls {
         // Task 6: tls::probe(ip, port) fills `info.tls`; HTTPS then gets the HTTP probe over TLS.
         // No plaintext bytes are sent to these ports here.
         if matches!(port, 443 | 8443 | 9443) {
@@ -153,21 +217,48 @@ pub async fn inspect_port(ip: IpAddr, port: u16) -> PortInfo {
         }
         return info;
     }
-
-    let Some(mut s) = connect(ip, port, PROBE_DEADLINE).await else {
+    if plan.smb {
+        if let Some(smb) = probe_smb(ip, port).await {
+            info.service = Service::Smb;
+            info.smb = Some(smb);
+        }
         return info;
-    };
-    let banner = read_until(&mut s, BANNER_MAX, BANNER_WAIT, Some(IDLE)).await;
-    drop(s);
-    let (service, version) = identify_banner(&banner);
+    }
+    if plan.rdp {
+        if let Some(p) = probe_rdp(ip, port).await {
+            info.service = Service::Rdp;
+            info.rdp = Some(p);
+        }
+        return info;
+    }
+    if plan.redis {
+        if let Some(a) = probe_redis(ip, port).await {
+            info.service = Service::Redis;
+            info.redis = Some(a);
+        }
+        return info;
+    }
+
+    // One 3 s deadline for connect plus banner read.
+    let end = Instant::now() + PROBE_DEADLINE;
+    let mut banner = Vec::new();
+    if plan.banner {
+        let Some(mut s) = connect(ip, port, PROBE_DEADLINE).await else {
+            return info;
+        };
+        let wait = BANNER_WAIT.min(end.saturating_duration_since(Instant::now()));
+        banner = read_until(&mut s, BANNER_MAX, wait, Some(IDLE)).await;
+    }
+    let (service, version) = identify_banner_for_port(port, &banner);
     info.service = service;
     info.version = version;
     if !banner.is_empty() {
         info.banner = Some(sanitize(banner.trim_ascii_end(), BANNER_MAX));
     }
 
-    let want_http =
-        banner.is_empty() || (service == Service::Unknown && HTTP_PORTS.contains(&port));
+    // GET only when nothing was said first, or (known web ports) the banner was not recognised.
+    let want_http = plan.http
+        && (banner.is_empty() || (service == Service::Unknown && HTTP_PORTS.contains(&port)));
     if want_http {
         let resp = exchange(ip, port, &http_request(ip)).await;
         if let Some(h) = parse_http(&resp) {
@@ -177,38 +268,6 @@ pub async fn inspect_port(ip: IpAddr, port: u16) -> PortInfo {
             info.http = Some(h);
         }
         // Task 6: a TLS alert here means an HTTPS port on a non-standard number; run tls::probe.
-    }
-
-    match port {
-        445 => {
-            let v2 = parse_smb2_negotiate(&exchange(ip, port, &smb2_negotiate_request()).await);
-            let v1 = smb1_accepted(&exchange(ip, port, &smb1_negotiate_request()).await);
-            if v2.is_some() || v1 {
-                let mut smb = v2.unwrap_or(SmbInfo {
-                    dialects: Vec::new(),
-                    smb1: false,
-                    signing_required: false,
-                    guid: None,
-                });
-                smb.smb1 = v1;
-                info.service = Service::Smb;
-                info.smb = Some(smb);
-            }
-        }
-        3389 => {
-            // Task 6: when the selected protocol is TLS or NLA, record the certificate too.
-            if let Some(p) = parse_rdp(&exchange(ip, port, &rdp_request()).await) {
-                info.service = Service::Rdp;
-                info.rdp = Some(p);
-            }
-        }
-        6379 => {
-            if let Some(a) = parse_redis(&exchange(ip, port, &redis_request()).await) {
-                info.service = Service::Redis;
-                info.redis = Some(a);
-            }
-        }
-        _ => {}
     }
     info
 }
@@ -370,5 +429,56 @@ mod tests {
         let info = inspect_port(LO, port).await;
         assert_eq!(info.service, Service::Unknown);
         assert!(info.banner.is_none() && info.http.is_none());
+    }
+
+    #[test]
+    fn plans_per_port() {
+        let only = |p: Plan| {
+            [p.banner, p.http, p.smb, p.rdp, p.redis, p.tls]
+                .iter()
+                .filter(|x| **x)
+                .count()
+        };
+        let r = plan(6379);
+        assert!(r.redis && only(r) == 1);
+        let s = plan(445);
+        assert!(s.smb && only(s) == 1);
+        let d = plan(3389);
+        assert!(d.rdp && only(d) == 1);
+        let w = plan(80);
+        assert!(w.banner && w.http && only(w) == 2);
+        let u = plan(12345);
+        assert!(u.banner && u.http && only(u) == 2);
+        let t = plan(443);
+        assert!(t.tls && only(t) == 1);
+    }
+
+    #[tokio::test]
+    async fn redis_probe_sends_exactly_ping() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let mut got = Vec::new();
+            let mut buf = [0u8; 256];
+            while !got.ends_with(b"\r\n") {
+                let n = s.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+            }
+            s.write_all(b"+PONG\r\n").await.unwrap();
+            // Anything else sent afterwards would show up here.
+            let mut rest = Vec::new();
+            let _ =
+                tokio::time::timeout(Duration::from_millis(700), s.read_to_end(&mut rest)).await;
+            let _ = tx.send((got, rest));
+        });
+        assert_eq!(probe_redis(LO, port).await, Some(RedisAuth::Open));
+        let (got, rest) = rx.await.unwrap();
+        assert_eq!(got, b"PING\r\n");
+        assert!(rest.is_empty());
     }
 }
