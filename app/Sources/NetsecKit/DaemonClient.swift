@@ -20,7 +20,7 @@ public enum ConnectionState: Equatable, Sendable {
 @MainActor
 @Observable
 public final class DaemonClient {
-    public private(set) var state: ConnectionState = .disconnected(reason: nil)
+    public internal(set) var state: ConnectionState = .disconnected(reason: nil)
     public let socketPath: String
     /// The daemon's capabilities from its last `welcome`.
     public private(set) var capabilities: [String] = []

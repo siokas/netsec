@@ -63,6 +63,10 @@ struct RootView: View {
         .onChange(of: router.focusFlow) { _, id in
             if id != nil { selection = .flows }
         }
+        // A rule linked from the DNS page opens on the Rules page.
+        .onChange(of: router.focusRule) { _, id in
+            if id != nil { selection = .rules }
+        }
         // A reconnected daemon may have scanning back on.
         .onChange(of: store.client.state.isConnected) { router.scanRefused = false }
         .onChange(of: devicesNetwork, initial: true) { _, key in router.devicesNetworkKey = key }

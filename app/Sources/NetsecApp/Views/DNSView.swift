@@ -215,6 +215,9 @@ struct DNSView: View {
                     router.newRule(RuleSpec(name: "Block \(row.event.query)", action: .block,
                                             match: RuleMatch(host: row.event.query)))
                 }
+                if let rule = row.event.blockedBy {
+                    Button("Show Rule") { router.showRule(rule) }
+                }
                 Button("Copy Name") { FlowActions.copy(row.event.query) }
             }
         }
@@ -258,6 +261,7 @@ struct DNSView: View {
 
 private struct DnsInspector: View {
     @Environment(NetworkStore.self) private var store
+    @Environment(AppRouter.self) private var router
     let selected: DnsEvent?
 
     var body: some View {
@@ -296,7 +300,13 @@ private struct DnsInspector: View {
             LabeledContent("Result", value: e.resultText)
             LabeledContent("Status") { Label(status.title, systemImage: status.symbol) }
             if let id = e.blockedBy {
-                LabeledContent("Rule", value: store.rules.first { $0.ruleId == id }?.name ?? "Rule \(id)")
+                LabeledContent("Rule") {
+                    HStack {
+                        Text(store.rules.first { $0.ruleId == id }?.name ?? "Rule \(id)")
+                        Button("Show Rule") { router.showRule(id) }
+                            .help("Show this rule on the Rules page")
+                    }
+                }
             }
             if let u = e.upstream { LabeledContent("Answered by", value: DnsText.server(u)) }
             if let d = e.durationMs { LabeledContent("Took", value: "\(d) ms") }

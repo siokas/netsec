@@ -98,7 +98,12 @@ public final class DnsModel {
 
     public func clearChangeError() { changeError = nil }
 
-    /// Adds events (oldest first, as the daemon sends them). An event whose `seq`
+    /// Replaces the log with a snapshot or reply (newest first, as the daemon sends those).
+    public func load(_ newestFirst: [DnsEvent]) {
+        events = Array(newestFirst.prefix(Self.maxEvents))
+    }
+
+    /// Adds live events (oldest first, as the daemon sends them). An event whose `seq`
     /// is already listed replaces it in place (the app arrives later).
     public func apply(_ batch: [DnsEvent]) {
         guard !batch.isEmpty else { return }

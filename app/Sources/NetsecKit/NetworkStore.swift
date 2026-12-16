@@ -129,12 +129,12 @@ public final class NetworkStore {
     /// error (`unavailable` carries the reason in its message).
     public func setResolver(_ enabled: Bool,
                             completion: @escaping @MainActor (Result<ResolverStatus, RequestError>) -> Void) {
-        guard client.state.isConnected else {
-            completion(.failure(RequestError(message: "Not connected to the daemon.")))
-            return
-        }
         guard dns.supported == true else {
             completion(.failure(RequestError(message: "This version of netsecd has no resolver.", code: .unavailable)))
+            return
+        }
+        guard client.state.isConnected else {
+            completion(.failure(RequestError(message: "Not connected to the daemon.")))
             return
         }
         request({ .setResolver(id: $0, enabled: enabled) }) { reply in
@@ -276,7 +276,8 @@ public final class NetworkStore {
             status = s
             if let e = s.enforcement { enforcement = e }
         case .dnsEvents(let d):
-            dns.apply(d.events)
+            // A snapshot or reply (with an id) is newest first; a live push (no id) is oldest first.
+            if d.id != nil { dns.load(d.events) } else { dns.apply(d.events) }
         case .resolverStatus(let r):
             // Also the second reply to `get_status` (same id, no waiter left): just a status.
             dns.status = r

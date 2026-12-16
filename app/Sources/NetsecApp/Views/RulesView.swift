@@ -80,6 +80,12 @@ struct RulesView: View {
             if ids.count == 1, let rule = rule(ids.first) { router.edit(rule) }
         }
         .onDeleteCommand { delete(selection) }
+        // A rule chosen on the DNS page: select it if it still exists.
+        .onChange(of: router.focusRule, initial: true) { _, id in
+            guard let id else { return }
+            if store.rules.contains(where: { $0.ruleId == id }) { selection = [id] }
+            router.focusRule = nil
+        }
         .overlay { if store.rules.isEmpty { emptyState } }
         .safeAreaInset(edge: .bottom) {
             if let e = store.enforcement {

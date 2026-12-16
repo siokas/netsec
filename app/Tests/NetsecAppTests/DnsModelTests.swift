@@ -122,3 +122,73 @@ struct DnsModelTests {
         #expect(m.blockedCount == 2)
     }
 }
+
+@MainActor
+@Suite("DNS store routing")
+struct DnsStoreTests {
+    private func store(connected: Bool = true, resolver: Bool = true) -> NetworkStore {
+        let client = DaemonClient(socketPath: "/nonexistent")
+        if connected { client.state = .connected(daemonVersion: "test") }
+        let s = NetworkStore(client: client)
+        s.dns.supported = resolver
+        return s
+    }
+
+    @Test func snapshotThenLiveStaysNewestFirst() {
+        let m = DnsModel()
+        m.load([ev("c", ts: 3), ev("b", ts: 2), ev("a", ts: 1)])
+        m.apply([ev("d", ts: 4), ev("e", ts: 5)])
+        #expect(m.events.map(\.query) == ["e", "d", "c", "b", "a"])
+    }
+
+    @Test func storeLoadsSnapshotsAndAppliesPushes() {
+        let s = store()
+        s.apply(.dnsEvents(DnsEvents(id: 5, events: [ev("b", ts: 2), ev("a", ts: 1)])))
+        s.apply(.dnsEvents(DnsEvents(id: nil, events: [ev("c", ts: 3)])))
+        #expect(s.dns.events.map(\.query) == ["c", "b", "a"])
+    }
+
+    @Test func resolverStatusPushUpdatesModel() {
+        let s = store()
+        s.apply(.resolverStatus(status(enabled: true, active: true)))
+        #expect(s.dns.status?.active == true)
+        s.apply(.resolverStatus(status(enabled: false, active: false)))
+        #expect(s.dns.status?.enabled == false)
+    }
+
+    @Test func unavailableErrorReachesModel() {
+        let s = store()
+        s.dns.status = status(enabled: false, active: false)
+        s.dns.setEnabled(true)
+        #expect(s.dns.isChanging)
+        // First request of a fresh client has id 1.
+        s.apply(.error(ErrorMsg(id: 1, code: "unavailable", message: "resolver disabled by --no-dns")))
+        #expect(!s.dns.isChanging)
+        #expect(s.dns.changeError == "resolver disabled by --no-dns")
+    }
+
+    @Test func replyStatusCompletesSetResolver() {
+        let s = store()
+        s.dns.status = status(enabled: false, active: false)
+        s.dns.setEnabled(true)
+        s.apply(.resolverStatus(ResolverStatus(id: 1, allowed: true, enabled: true, active: true,
+                                               upstream: [], message: nil, sinceMs: nil)))
+        #expect(!s.dns.isChanging)
+        #expect(s.dns.status?.enabled == true)
+        // A second reply with the same id (after get_status) is just a status.
+        s.apply(.resolverStatus(ResolverStatus(id: 1, allowed: true, enabled: true, active: false,
+                                               upstream: [], message: nil, sinceMs: nil)))
+        #expect(s.dns.status?.active == false)
+        #expect(s.dns.changeError == nil)
+    }
+
+    @Test func withoutCapabilityNothingIsSent() {
+        let s = store(resolver: false)
+        s.dns.setEnabled(true)
+        #expect(s.dns.changeError == "This version of netsecd has no resolver.")
+        #expect(!s.dns.isChanging)
+        // No request id was used.
+        #expect(s.client.makeID() == 1)
+        #expect(s.dns.pageState == .unsupported)
+    }
+}

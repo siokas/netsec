@@ -28,6 +28,12 @@ final class AppRouter {
 
     func showFlow(_ id: FlowID) { focusFlow = id }
 
+    /// A rule to show on the Rules page. RootView switches to the page; the page
+    /// selects the rule (if it still exists) and clears it.
+    var focusRule: UInt64?
+
+    func showRule(_ id: UInt64) { focusRule = id }
+
     /// Set by Network > Scan Network. The Devices page shows itself and runs
     /// the scan (with its confirmation), then clears it.
     var scanRequest: UUID?
