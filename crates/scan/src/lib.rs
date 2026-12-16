@@ -8,6 +8,7 @@ pub mod arp;
 pub mod attached;
 pub mod connect;
 pub mod error;
+pub mod job;
 pub mod names;
 pub mod ports;
 pub mod probe;
@@ -20,6 +21,10 @@ pub mod target;
 pub use attached::{attached_networks, from_devices};
 pub use connect::{Limits, PortState, scan_ports};
 pub use error::ScanError;
+pub use job::{
+    Env, HostResult, JobConfig, JobEvent, JobOutcome, JobStatus, Phase, PortSet, Profile,
+    SystemEnv, run,
+};
 pub use names::{Names, os_guess, resolve_names};
 pub use ports::TOP_100;
 pub use risk::{Risk, Severity, risks};

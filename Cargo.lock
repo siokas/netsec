@@ -1292,11 +1292,9 @@ dependencies = [
 name = "netsec-scan"
 version = "0.1.0"
 dependencies = [
- "etherparse",
  "futures",
  "hickory-proto",
  "libc",
- "netsec-core",
  "pcap",
  "rustls",
  "serde",

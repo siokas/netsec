@@ -170,6 +170,17 @@ pub fn validate_target(
     if !iface_allowed(iface) {
         return Err(TargetError::InterfaceNotAllowed);
     }
+    validate_attached(target, iface, attached, max_hosts)
+}
+
+/// The checks of [`validate_target`] after the private-address and interface-name checks:
+/// attached network and size. Only job tests call it directly (loopback targets).
+pub(crate) fn validate_attached(
+    target: Ipv4Net,
+    iface: &str,
+    attached: &[Attached],
+    max_hosts: usize,
+) -> Result<Attached, TargetError> {
     let found = attached
         .iter()
         .find(|a| a.iface == iface && iface_allowed(&a.iface) && a.net.contains_net(&target))

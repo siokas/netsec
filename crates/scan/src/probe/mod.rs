@@ -263,12 +263,24 @@ async fn probe_redis(ip: IpAddr, port: u16) -> Option<RedisAuth> {
 
 /// Inspect one open TCP port, read-only (spec 7.3), following [`plan`].
 pub async fn inspect_port(ip: IpAddr, port: u16) -> PortInfo {
-    let plan = plan(port);
+    inspect(ip, port, port).await
+}
+
+/// Test seam: inspect `port` as if it were the well-known port `role` (which probes it gets,
+/// how its banner is read). Lets job tests run a fake Redis on an ephemeral loopback port.
+#[cfg(test)]
+pub(crate) async fn inspect_port_as(ip: IpAddr, port: u16, role: u16) -> PortInfo {
+    inspect(ip, port, role).await
+}
+
+/// Connections go to `port`; the probe choice follows `role`.
+async fn inspect(ip: IpAddr, port: u16, role: u16) -> PortInfo {
+    let plan = plan(role);
     let mut info = PortInfo::new(port);
     if plan.tls {
         // No plaintext bytes are sent to these ports: handshake first, and on the HTTPS ports
         // the HTTP `GET` goes over the TLS stream.
-        let https = matches!(port, 443 | 8443 | 9443);
+        let https = matches!(role, 443 | 8443 | 9443);
         let (tls, http) = probe_tls(ip, port, https).await;
         info.tls = tls;
         info.http = http;
@@ -310,7 +322,7 @@ pub async fn inspect_port(ip: IpAddr, port: u16) -> PortInfo {
         let wait = BANNER_WAIT.min(end.saturating_duration_since(Instant::now()));
         banner = read_until(&mut s, BANNER_MAX, wait, Some(IDLE)).await;
     }
-    let (service, version) = identify_banner_for_port(port, &banner);
+    let (service, version) = identify_banner_for_port(role, &banner);
     info.service = service;
     info.version = version;
     if !banner.is_empty() {
@@ -319,7 +331,7 @@ pub async fn inspect_port(ip: IpAddr, port: u16) -> PortInfo {
 
     // GET only when nothing was said first, or (known web ports) the banner was not recognised.
     let want_http = plan.http
-        && (banner.is_empty() || (service == Service::Unknown && HTTP_PORTS.contains(&port)));
+        && (banner.is_empty() || (service == Service::Unknown && HTTP_PORTS.contains(&role)));
     if want_http {
         let resp = exchange(ip, port, &http_request(ip)).await;
         if looks_like_tls(&resp) {

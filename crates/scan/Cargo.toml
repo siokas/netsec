@@ -7,9 +7,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-netsec-core.workspace = true
 pcap.workspace = true
-etherparse.workspace = true
 hickory-proto.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
