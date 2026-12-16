@@ -28,6 +28,8 @@ public final class NetworkStore {
     public private(set) var deviceDetailError: [String: RequestError] = [:]
     /// The DNS page's log and resolver status.
     public let dns = DnsModel()
+    /// The Assessment page's engagements, CVE database, run and findings.
+    public let assess = AssessModel()
     /// Bumped on every change so views can animate or throttle.
     public private(set) var revision: UInt64 = 0
     /// When paused, updates are buffered by the daemon-side snapshot instead.
@@ -44,6 +46,14 @@ public final class NetworkStore {
         client.onConnected = { [weak self] in self?.subscribe() }
         client.onMessage = { [weak self] msg in self?.apply(msg) }
         dns.sender = { [weak self] on, done in self?.setResolver(on, completion: done) }
+        assess.send = { [weak self] make, reply in
+            guard let self else { return }
+            guard self.client.state.isConnected else {
+                reply(.error(ErrorMsg(id: nil, code: ErrorCode.unavailable.rawValue, message: "Not connected to the daemon.")))
+                return
+            }
+            self.request(make, reply: reply)
+        }
     }
 
     public func start() { client.start() }
@@ -62,7 +72,12 @@ public final class NetworkStore {
         dns.reset()
         dns.supported = client.capabilities.contains("resolver")
         failPending("The connection to the daemon was reset.")
-        client.send(.subscribe(id: client.makeID(), topics: [.flows, .apps, .dns, .status, .findings, .rules, .devices]))
+        assess.reset()
+        assess.supported = client.capabilities.contains("assess")
+        var topics: [Topic] = [.flows, .apps, .dns, .status, .findings, .rules, .devices]
+        if assess.supported == true { topics.append(.assess) }
+        client.send(.subscribe(id: client.makeID(), topics: topics))
+        if assess.supported == true { assess.refresh() }
     }
 
     private func failPending(_ message: String) {
@@ -332,6 +347,8 @@ public final class NetworkStore {
                 rows.append(u.device)
             }
             devices[u.network] = rows
+        case .engagements, .assessmentStatus, .assessFindings, .cveDbStatus, .report:
+            assess.apply(msg)
         default:
             break
         }

@@ -1,0 +1,223 @@
+// View-model logic of the Assessment page: grouping, run gating, error surfacing,
+// report handling and the NVD key. No daemon: replies are faked.
+
+import Foundation
+import Testing
+@testable import NetsecKit
+
+private func finding(_ ip: String, _ title: String, _ sev: Severity, _ conf: AssessConfidence,
+                     kev: Bool = false, cve: String? = nil, state: String = "open") -> AssessFinding {
+    AssessFinding(checkId: "cve.match", port: 80, severity: sev, title: title, deviceIp: ip, cveId: cve,
+                  kev: kev, confidence: conf, state: state)
+}
+
+private func engagement(_ id: String = "e1", state: EngagementState = .active) -> Engagement {
+    Engagement(id: id, client: "Acme Ltd", scope: ["192.168.1.0/24"], authorisedBy: "J. P.",
+               startsMs: 0, endsMs: 10, state: state)
+}
+
+private func err(_ code: ErrorCode, _ message: String) -> ServerMessage {
+    .error(ErrorMsg(id: nil, code: code.rawValue, message: message))
+}
+
+/// A model whose requests are recorded and answered by `answer`.
+@MainActor
+private final class Harness {
+    let model = AssessModel()
+    var sent: [ClientMessage] = []
+    var answer: (ClientMessage) -> ServerMessage? = { _ in nil }
+
+    init() {
+        model.supported = true
+        model.send = { [unowned self] make, reply in
+            let msg = make(1)
+            self.sent.append(msg)
+            if let r = self.answer(msg) { reply(r) }
+        }
+    }
+}
+
+@MainActor
+@Suite("Assess model")
+struct AssessModelTests {
+    @Test func groupsConfirmedAndLikelyApartFromPotential() {
+        let h = Harness()
+        h.model.apply(.assessFindings(AssessFindings(id: nil, engagementId: "e1", items: [
+            finding("10.0.0.2", "A", .medium, .potential),
+            finding("10.0.0.3", "B", .high, .likely),
+            finding("10.0.0.4", "C", .critical, .confirmed, kev: true, cve: "CVE-1"),
+            finding("10.0.0.5", "D", .high, .confirmed, kev: true),
+            finding("10.0.0.6", "gone", .high, .confirmed, state: "resolved"),
+        ])))
+        #expect(h.model.confirmedAndLikely.map(\.title) == ["C", "D", "B"])
+        #expect(h.model.potential.map(\.title) == ["A"])
+    }
+
+    @Test func engagementsReplyReplacesAndDropsStaleSelection() {
+        let h = Harness()
+        h.model.apply(.engagements(EngagementsReply(id: nil, items: [engagement("e1"), engagement("e2")])))
+        h.model.selectedEngagementID = "e2"
+        h.model.apply(.engagements(EngagementsReply(id: nil, items: [engagement("e1")])))
+        #expect(h.model.selectedEngagementID == nil)
+        #expect(h.model.engagements.count == 1)
+    }
+
+    @Test func assessmentStatusProgressAndFindingsReloadOnDone() {
+        let h = Harness()
+        h.model.apply(.engagements(EngagementsReply(id: nil, items: [engagement()])))
+        h.model.select("e1")
+        h.sent = []
+        h.model.apply(.assessmentStatus(AssessmentStatus(engagementId: "e1", state: "running", deviceDone: 3, deviceTotal: 12, findingCount: 5)))
+        #expect(h.model.isRunning && h.model.status?.deviceDone == 3)
+        #expect(h.sent.isEmpty)
+        h.model.apply(.assessmentStatus(AssessmentStatus(engagementId: "e1", state: "done", deviceDone: 12, deviceTotal: 12, findingCount: 7)))
+        #expect(!h.model.isRunning)
+        #expect(h.sent.count == 1)
+        if case .getAssessFindings(_, let id) = h.sent[0] { #expect(id == "e1") } else { Issue.record("expected get_assess_findings") }
+    }
+
+    @Test func runIsBlockedWithAClearReason() {
+        let h = Harness()
+        let m = h.model
+        #expect(m.runBlockedReason == "Choose an engagement to assess.")
+        m.apply(.engagements(EngagementsReply(id: nil, items: [engagement(), engagement("e2", state: .closed)])))
+        m.selectedEngagementID = "e1"
+        #expect(m.runBlockedReason == "Waiting for the CVE database status.")
+        m.apply(.cveDbStatus(CveDbStatus(cves: 0, kev: 0)))
+        #expect(m.runBlockedReason == AssessText.emptyDb)
+        m.startAssessment()
+        #expect(m.runError == AssessText.emptyDb)
+        #expect(h.sent.isEmpty)
+        m.apply(.cveDbStatus(CveDbStatus(cves: 100, kev: 5, updating: true, progress: "NVD 1/2")))
+        #expect(m.runBlockedReason == "The CVE database is updating.")
+        m.apply(.cveDbStatus(CveDbStatus(cves: 100, kev: 5)))
+        #expect(m.runBlockedReason == nil)
+        m.selectedEngagementID = "e2"
+        #expect(m.runBlockedReason == "This engagement is closed.")
+        m.supported = false
+        #expect(m.runBlockedReason == AssessText.unsupported)
+    }
+
+    @Test func daemonRefusalsAreSurfaced() {
+        let h = Harness()
+        let m = h.model
+        m.apply(.engagements(EngagementsReply(id: nil, items: [engagement()])))
+        m.apply(.cveDbStatus(CveDbStatus(cves: 100, kev: 5)))
+        m.selectedEngagementID = "e1"
+
+        h.answer = { _ in err(.noInventory, "no device inventory for this network") }
+        m.startAssessment()
+        #expect(m.runError?.contains("no device inventory for this network") == true)
+        #expect(m.runError?.contains("Devices page") == true)
+        #expect(!m.isStarting)
+
+        h.answer = { _ in err(.unavailable, "assessment is off: running in replay mode") }
+        m.startAssessment()
+        #expect(m.runError == "assessment is off: running in replay mode")
+
+        h.answer = { _ in err(.notAuthorised, "the engagement window has ended") }
+        m.startAssessment()
+        #expect(m.runError == "the engagement window has ended")
+        #expect(m.status == nil)
+    }
+
+    @Test func startSendsAllDevicesAndAppliesStatus() {
+        let h = Harness()
+        let m = h.model
+        m.apply(.engagements(EngagementsReply(id: nil, items: [engagement()])))
+        m.apply(.cveDbStatus(CveDbStatus(cves: 100, kev: 5)))
+        m.selectedEngagementID = "e1"
+        h.answer = { _ in .assessmentStatus(AssessmentStatus(engagementId: "e1", state: "running", deviceDone: 0, deviceTotal: 4, findingCount: 0)) }
+        m.startAssessment()
+        guard case .startAssessment(_, let id, let devices) = h.sent[0] else { Issue.record("not start"); return }
+        #expect(id == "e1" && devices.isEmpty)
+        #expect(m.isRunning && m.runError == nil)
+        #expect(m.runBlockedReason == "An assessment is already running.")
+    }
+
+    @Test func acknowledgeSendsTheKeyAndMarksLocally() {
+        let h = Harness()
+        let m = h.model
+        m.apply(.engagements(EngagementsReply(id: nil, items: [engagement()])))
+        m.selectedEngagementID = "e1"
+        let f = finding("10.0.0.3", "B", .high, .likely, cve: "CVE-2021-1")
+        m.apply(.assessFindings(AssessFindings(id: nil, engagementId: "e1", items: [f])))
+        h.answer = { msg in
+            if case .acknowledgeFinding = msg { return .ok(Pong(id: nil)) }
+            return nil
+        }
+        m.acknowledge(f)
+        guard case .acknowledgeFinding(_, let eid, let key) = h.sent[0] else { Issue.record("not ack"); return }
+        #expect(eid == "e1" && key == "10.0.0.3|80|cve|CVE-2021-1")
+        #expect(m.findings[0].isAcknowledged)
+    }
+
+    @Test func reportReplyIsStoredNotAnError() {
+        let h = Harness()
+        h.answer = { _ in .report(ReportReply(id: nil, html: "<html>ok</html>")) }
+        var got: Result<String, RequestError>?
+        h.model.fetchReport("e1") { got = $0 }
+        #expect(try! got?.get() == "<html>ok</html>")
+        #expect(h.model.reportHTML == "<html>ok</html>")
+        #expect(h.model.actionError == nil)
+
+        h.answer = { _ in err(.notFound, "nothing to report yet") }
+        h.model.fetchReport("e1") { got = $0 }
+        if case .failure(let e) = got { #expect(e.message == "nothing to report yet") } else { Issue.record("expected failure") }
+    }
+
+    @Test func nvdKeyIsSentOnceAndNeverKept() throws {
+        let h = Harness()
+        h.model.updateCveDb(nvdApiKey: "  KEY-ABC  ")
+        h.model.updateCveDb(nvdApiKey: "   ")
+        h.model.updateCveDb(nvdApiKey: nil)
+        func key(_ m: ClientMessage) throws -> String? {
+            let o = try #require(JSONSerialization.jsonObject(with: m.encoded()) as? [String: Any])
+            return o["nvd_api_key"] as? String
+        }
+        #expect(try key(h.sent[0]) == "KEY-ABC")
+        #expect(try key(h.sent[1]) == nil)
+        #expect(try key(h.sent[2]) == nil)
+        // Nothing in the model's state holds it.
+        #expect(!String(reflecting: h.model.cveDb as Any).contains("KEY-ABC"))
+        #expect(h.model.actionError == nil)
+    }
+
+    @Test func notConnectedIsAnError() {
+        let m = AssessModel()
+        m.supported = true
+        m.closeEngagement("x")
+        #expect(m.actionError == "Not connected to the daemon.")
+    }
+
+    @Test func createSelectsTheNewEngagement() {
+        let h = Harness()
+        h.model.apply(.engagements(EngagementsReply(id: nil, items: [engagement("old")])))
+        h.answer = { msg in
+            if case .createEngagement = msg {
+                return .engagements(EngagementsReply(id: nil, items: [engagement("old"), engagement("new")]))
+            }
+            return nil
+        }
+        var ok = false
+        h.model.createEngagement(EngagementDraft(client: "Acme", scope: ["10.0.0.0/24"], authorisedBy: "x",
+                                                 startsMs: 0, endsMs: 1)) { if case .success = $0 { ok = true } }
+        #expect(ok)
+        #expect(h.model.selectedEngagementID == "new")
+    }
+
+    @Test func reportFilenameFromClientAndDate() {
+        let d = Date(timeIntervalSince1970: 1_765_900_000)
+        let name = AssessText.reportFilename(client: "Acme Ltd / Athens", date: d, ext: "pdf")
+        #expect(name.hasPrefix("BACKLOG-Assessment-Acme-Ltd-Athens-2025-12-"))
+        #expect(name.hasSuffix(".pdf"))
+        #expect(AssessText.reportFilename(client: "../../etc", date: d, ext: "html").contains("/") == false)
+        #expect(AssessText.reportFilename(client: "  ", date: d, ext: "pdf").contains("-report-"))
+    }
+
+    @Test func parsesScopeFromFreeText() {
+        #expect(AssessText.parseScope("192.168.1.0/24, 10.0.0.0/8\n192.168.1.0/24  172.16.0.0/12;") ==
+                ["192.168.1.0/24", "10.0.0.0/8", "172.16.0.0/12"])
+        #expect(AssessText.parseScope("  \n").isEmpty)
+    }
+}

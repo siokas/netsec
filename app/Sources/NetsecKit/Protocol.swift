@@ -15,7 +15,7 @@ public enum FlowState: String, Codable, Sendable { case active, closed }
 public enum NameSource: String, Codable, Sendable { case sni, dns, none }
 public enum SigningStatus: String, Codable, Sendable { case valid, adhoc, unsigned, invalid, unknown }
 public enum CaptureMode: String, Codable, Sendable { case pktap, bpf, replay }
-public enum Topic: String, Codable, Sendable { case flows, apps, dns, status, findings, rules, devices }
+public enum Topic: String, Codable, Sendable { case flows, apps, dns, status, findings, rules, devices, assess }
 public enum Severity: String, Codable, Sendable, CaseIterable, Comparable, Hashable {
     case info, low, medium, high, critical
     /// A severity this app does not know (a newer daemon). Shown as a risk, never as clean.
@@ -245,6 +245,16 @@ public enum ErrorCode: String, Sendable, Hashable {
     case busy
     /// The feature is off or cannot run in this mode.
     case unavailable
+    /// A target outside the engagement's scope.
+    case outOfScope = "out_of_scope"
+    /// The engagement is closed, outside its window or does not allow this.
+    case notAuthorised = "not_authorised"
+    /// No device inventory: scan the network on the Devices page first.
+    case noInventory = "no_inventory"
+    /// The CVE database must be updated first.
+    case needsUpdate = "needs_update"
+    /// The Mac is no longer on the network the run started on.
+    case networkChanged = "network_changed"
     /// A code this app does not know.
     case other
 }
@@ -667,6 +677,11 @@ public enum ServerMessage: Sendable {
     case devicesSnapshot(DevicesSnapshot)
     case device(DeviceReply)
     case deviceUpdated(DeviceUpdated)
+    case engagements(EngagementsReply)
+    case assessmentStatus(AssessmentStatus)
+    case assessFindings(AssessFindings)
+    case cveDbStatus(CveDbStatus)
+    case report(ReportReply)
     case ok(Pong)
     case pong(Pong)
     case error(ErrorMsg)
@@ -683,6 +698,11 @@ public enum ServerMessage: Sendable {
         case .devicesSnapshot(let m): m.id
         case .device(let m): m.id
         case .resolverStatus(let m): m.id
+        case .engagements(let m): m.id
+        case .assessmentStatus(let m): m.id
+        case .assessFindings(let m): m.id
+        case .cveDbStatus(let m): m.id
+        case .report(let m): m.id
         case .ok(let m), .pong(let m): m.id
         case .error(let m): m.id
         default: nil
@@ -716,6 +736,11 @@ extension ServerMessage: Decodable {
         case "devices_snapshot": self = .devicesSnapshot(try DevicesSnapshot(from: decoder))
         case "device": self = .device(try DeviceReply(from: decoder))
         case "device_updated": self = .deviceUpdated(try DeviceUpdated(from: decoder))
+        case "engagements": self = .engagements(try EngagementsReply(from: decoder))
+        case "assessment_status": self = .assessmentStatus(try AssessmentStatus(from: decoder))
+        case "findings": self = .assessFindings(try AssessFindings(from: decoder))
+        case "cve_db_status": self = .cveDbStatus(try CveDbStatus(from: decoder))
+        case "report": self = .report(try ReportReply(from: decoder))
         case "ok": self = .ok(try Pong(from: decoder))
         case "pong": self = .pong(try Pong(from: decoder))
         case "error": self = .error(try ErrorMsg(from: decoder))
@@ -754,6 +779,19 @@ public enum ClientMessage: Sendable {
     case renameNetwork(id: UInt64, network: String, name: String)
     case setResolver(id: UInt64, enabled: Bool)
     case getResolver(id: UInt64)
+    case listEngagements(id: UInt64)
+    case createEngagement(id: UInt64, draft: EngagementDraft)
+    case closeEngagement(id: UInt64, engagementId: String)
+    case setIntrusive(id: UInt64, engagementId: String, checks: [String])
+    case startAssessment(id: UInt64, engagementId: String, devices: [String])
+    case cancelAssessment(id: UInt64)
+    case getAssessFindings(id: UInt64, engagementId: String)
+    case acknowledgeFinding(id: UInt64, engagementId: String, key: String)
+    /// `nvdApiKey` is optional and is sent in this one request only. Never log it.
+    case updateCveDb(id: UInt64, nvdApiKey: String?)
+    case cancelCveUpdate(id: UInt64)
+    case getCveDbStatus(id: UInt64)
+    case getReport(id: UInt64, engagementId: String)
 
     public static let protocolVersion: UInt32 = 1
 
@@ -800,7 +838,219 @@ public enum ClientMessage: Sendable {
             ["type": "set_resolver", "id": id, "enabled": enabled]
         case .getResolver(let id):
             ["type": "get_resolver", "id": id]
+        case .listEngagements(let id):
+            ["type": "list_engagements", "id": id]
+        case .createEngagement(let id, let d):
+            d.jsonObject.merging(["type": "create_engagement", "id": id]) { a, _ in a }
+        case .closeEngagement(let id, let eid):
+            ["type": "close_engagement", "id": id, "engagement_id": eid]
+        case .setIntrusive(let id, let eid, let checks):
+            ["type": "set_intrusive", "id": id, "engagement_id": eid, "checks": checks]
+        case .startAssessment(let id, let eid, let devices):
+            ["type": "start_assessment", "id": id, "engagement_id": eid, "devices": devices]
+        case .cancelAssessment(let id):
+            ["type": "cancel_assessment", "id": id]
+        case .getAssessFindings(let id, let eid):
+            ["type": "get_assess_findings", "id": id, "engagement_id": eid]
+        case .acknowledgeFinding(let id, let eid, let key):
+            ["type": "acknowledge_finding", "id": id, "engagement_id": eid, "key": key]
+        case .updateCveDb(let id, let key):
+            ["type": "update_cve_db", "id": id].merging(key.map { ["nvd_api_key": $0] } ?? [:]) { a, _ in a }
+        case .cancelCveUpdate(let id):
+            ["type": "cancel_cve_update", "id": id]
+        case .getCveDbStatus(let id):
+            ["type": "get_cve_db_status", "id": id]
+        case .getReport(let id, let eid):
+            ["type": "get_report", "id": id, "engagement_id": eid]
         }
         return try JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys])
     }
 }
+
+/// Prints only the message type, so a request can never leak its contents (the NVD API key)
+/// into a log or a debugger line.
+extension ClientMessage: CustomStringConvertible, CustomDebugStringConvertible {
+    public var description: String {
+        guard let data = try? encoded(),
+              let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let t = o["type"] as? String else { return "ClientMessage" }
+        return "ClientMessage(\(t))"
+    }
+    public var debugDescription: String { description }
+}
+
+// MARK: Assessment
+
+public enum EngagementState: String, Codable, Sendable, Hashable { case active, closed }
+
+public enum AssessConfidence: String, Codable, Sendable, Hashable, CaseIterable {
+    case potential, likely, confirmed
+
+    /// An unknown value from a newer daemon counts as needing confirmation.
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = AssessConfidence(rawValue: raw) ?? .potential
+    }
+}
+
+public struct Engagement: Codable, Sendable, Hashable, Identifiable {
+    public var id: String
+    public var client: String
+    public var scope: [String]
+    public var authorisedBy: String
+    public var authorisationNote: String?
+    public var startsMs: Int64
+    public var endsMs: Int64
+    public var intrusive: [String]
+    public var createdMs: Int64
+    public var state: EngagementState
+
+    public init(id: String, client: String, scope: [String], authorisedBy: String, authorisationNote: String? = nil,
+                startsMs: Int64, endsMs: Int64, intrusive: [String] = [], createdMs: Int64 = 0,
+                state: EngagementState = .active) {
+        self.id = id; self.client = client; self.scope = scope; self.authorisedBy = authorisedBy
+        self.authorisationNote = authorisationNote; self.startsMs = startsMs; self.endsMs = endsMs
+        self.intrusive = intrusive; self.createdMs = createdMs; self.state = state
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        client = try c.decode(String.self, forKey: .client)
+        scope = try c.decode([String].self, forKey: .scope)
+        authorisedBy = try c.decode(String.self, forKey: .authorisedBy)
+        authorisationNote = try c.decodeIfPresent(String.self, forKey: .authorisationNote)
+        startsMs = try c.decode(Int64.self, forKey: .startsMs)
+        endsMs = try c.decode(Int64.self, forKey: .endsMs)
+        intrusive = try c.decodeIfPresent([String].self, forKey: .intrusive) ?? []
+        createdMs = try c.decodeIfPresent(Int64.self, forKey: .createdMs) ?? 0
+        state = try c.decodeIfPresent(EngagementState.self, forKey: .state) ?? .active
+    }
+}
+
+/// What the create form sends (`create_engagement`).
+public struct EngagementDraft: Sendable, Hashable {
+    public var client: String
+    public var scope: [String]
+    public var authorisedBy: String
+    public var note: String?
+    public var startsMs: Int64
+    public var endsMs: Int64
+    public var intrusive: [String]
+
+    public init(client: String, scope: [String], authorisedBy: String, note: String? = nil,
+                startsMs: Int64, endsMs: Int64, intrusive: [String] = []) {
+        self.client = client; self.scope = scope; self.authorisedBy = authorisedBy; self.note = note
+        self.startsMs = startsMs; self.endsMs = endsMs; self.intrusive = intrusive
+    }
+
+    var jsonObject: [String: Any] {
+        var o: [String: Any] = [
+            "client": client, "scope": scope, "authorised_by": authorisedBy,
+            "starts_ms": startsMs, "ends_ms": endsMs, "intrusive": intrusive,
+        ]
+        if let note, !note.isEmpty { o["note"] = note }
+        return o
+    }
+}
+
+public struct AssessFinding: Codable, Sendable, Hashable, Identifiable {
+    public var checkId: String
+    public var port: UInt16?
+    public var severity: Severity
+    public var title: String
+    public var evidence: String
+    public var remediation: String
+    public var deviceIp: String
+    public var deviceMac: String
+    public var cveId: String?
+    public var cvss: Float?
+    public var kev: Bool
+    public var confidence: AssessConfidence
+    /// "open", "acknowledged" or "resolved".
+    public var state: String
+    public var firstSeenMs: Int64
+    public var lastSeenMs: Int64
+    public var sources: [String]
+
+    public init(checkId: String, port: UInt16? = nil, severity: Severity, title: String, evidence: String = "",
+                remediation: String = "", deviceIp: String, deviceMac: String = "", cveId: String? = nil,
+                cvss: Float? = nil, kev: Bool = false, confidence: AssessConfidence, state: String = "open",
+                firstSeenMs: Int64 = 0, lastSeenMs: Int64 = 0, sources: [String] = []) {
+        self.checkId = checkId; self.port = port; self.severity = severity; self.title = title
+        self.evidence = evidence; self.remediation = remediation; self.deviceIp = deviceIp
+        self.deviceMac = deviceMac; self.cveId = cveId; self.cvss = cvss; self.kev = kev
+        self.confidence = confidence; self.state = state; self.firstSeenMs = firstSeenMs
+        self.lastSeenMs = lastSeenMs; self.sources = sources
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        checkId = try c.decode(String.self, forKey: .checkId)
+        port = try c.decodeIfPresent(UInt16.self, forKey: .port)
+        severity = try c.decode(Severity.self, forKey: .severity)
+        title = try c.decode(String.self, forKey: .title)
+        evidence = try c.decodeIfPresent(String.self, forKey: .evidence) ?? ""
+        remediation = try c.decodeIfPresent(String.self, forKey: .remediation) ?? ""
+        deviceIp = try c.decode(String.self, forKey: .deviceIp)
+        deviceMac = try c.decodeIfPresent(String.self, forKey: .deviceMac) ?? ""
+        cveId = try c.decodeIfPresent(String.self, forKey: .cveId)
+        cvss = try c.decodeIfPresent(Float.self, forKey: .cvss)
+        kev = try c.decodeIfPresent(Bool.self, forKey: .kev) ?? false
+        confidence = try c.decodeIfPresent(AssessConfidence.self, forKey: .confidence) ?? .potential
+        state = try c.decodeIfPresent(String.self, forKey: .state) ?? "open"
+        firstSeenMs = try c.decodeIfPresent(Int64.self, forKey: .firstSeenMs) ?? 0
+        lastSeenMs = try c.decodeIfPresent(Int64.self, forKey: .lastSeenMs) ?? 0
+        sources = try c.decodeIfPresent([String].self, forKey: .sources) ?? []
+    }
+
+    /// The key `acknowledge_finding` expects (mirrors `ProtoFinding::key()` in the daemon).
+    public var key: String {
+        let p = port.map(String.init) ?? "0"
+        if let cveId { return "\(deviceIp)|\(p)|cve|\(cveId)" }
+        return "\(deviceIp)|\(p)|check|\(checkId)"
+    }
+
+    public var id: String { key }
+    public var isAcknowledged: Bool { state == "acknowledged" }
+}
+
+public struct EngagementsReply: Codable, Sendable { public var id: UInt64?; public var items: [Engagement] }
+public struct AssessFindings: Codable, Sendable {
+    public var id: UInt64?
+    public var engagementId: String
+    public var items: [AssessFinding]
+}
+public struct AssessmentStatus: Codable, Sendable, Hashable {
+    public var id: UInt64?
+    public var engagementId: String
+    /// "running", "done" or "cancelled".
+    public var state: String
+    public var deviceDone: UInt32
+    public var deviceTotal: UInt32
+    public var findingCount: UInt32
+
+    public init(id: UInt64? = nil, engagementId: String, state: String, deviceDone: UInt32,
+                deviceTotal: UInt32, findingCount: UInt32) {
+        self.id = id; self.engagementId = engagementId; self.state = state
+        self.deviceDone = deviceDone; self.deviceTotal = deviceTotal; self.findingCount = findingCount
+    }
+
+    public var isRunning: Bool { state == "running" }
+}
+public struct CveDbStatus: Codable, Sendable, Hashable {
+    public var id: UInt64?
+    public var cves: UInt64
+    public var kev: UInt64
+    public var nvdLastMs: Int64?
+    public var kevLastMs: Int64?
+    public var updating: Bool
+    public var progress: String?
+
+    public init(id: UInt64? = nil, cves: UInt64, kev: UInt64, nvdLastMs: Int64? = nil, kevLastMs: Int64? = nil,
+                updating: Bool = false, progress: String? = nil) {
+        self.id = id; self.cves = cves; self.kev = kev; self.nvdLastMs = nvdLastMs
+        self.kevLastMs = kevLastMs; self.updating = updating; self.progress = progress
+    }
+}
+public struct ReportReply: Codable, Sendable { public var id: UInt64?; public var html: String }

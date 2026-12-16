@@ -105,6 +105,62 @@ struct ProtocolTests {
         }
     }
 
+    @Test("Assessment messages decode and encode like the Rust fixtures")
+    func assessmentMessages() throws {
+        func object(_ d: Data) throws -> NSDictionary {
+            try #require(JSONSerialization.jsonObject(with: d) as? NSDictionary)
+        }
+        guard case .engagements(let e) = try ServerMessage.decode(try fixture("server_engagements.json")) else {
+            Issue.record("engagements"); return
+        }
+        #expect(e.id == 40 && e.items.count == 1)
+        #expect(e.items[0].client == "Acme Ltd" && e.items[0].authorisationNote == "SOW-2026-014")
+        #expect(e.items[0].state == .active && e.items[0].scope == ["192.168.1.0/24"])
+        guard case .assessFindings(let f) = try ServerMessage.decode(try fixture("server_findings.json")) else {
+            Issue.record("findings"); return
+        }
+        #expect(f.items[0].cveId == "CVE-2021-41773" && f.items[0].kev && f.items[0].confidence == .likely)
+        #expect(f.items[0].key == "192.168.1.40|80|cve|CVE-2021-41773")
+        guard case .cveDbStatus(let c) = try ServerMessage.decode(try fixture("server_cve_db_status.json")) else {
+            Issue.record("cve"); return
+        }
+        #expect(c.cves == 241000 && c.updating && c.progress == "NVD 2000/9000")
+        guard case .report(let r) = try ServerMessage.decode(try fixture("server_report.json")) else {
+            Issue.record("report"); return
+        }
+        #expect(r.html.hasPrefix("<!doctype html>"))
+        // An older daemon's reply without the optional fields still decodes.
+        let min = Data(#"{"type":"findings","engagement_id":"e","items":[{"check_id":"x","severity":"low","title":"t","device_ip":"10.0.0.2"}]}"#.utf8)
+        guard case .assessFindings(let m) = try ServerMessage.decode(min) else { Issue.record("min"); return }
+        #expect(m.items[0].confidence == .potential && m.items[0].key == "10.0.0.2|0|check|x")
+
+        let eid = "0b9f3a52-6c1e-4f0e-9a39-2f4f5d6a7c11"
+        let draft = EngagementDraft(client: "Acme Ltd", scope: ["192.168.1.0/24"],
+                                    authorisedBy: "J. Papadopoulos, IT Manager", note: "SOW-2026-014",
+                                    startsMs: 1765800000000, endsMs: 1766400000000, intrusive: ["verify.http_unauth"])
+        let pairs: [(ClientMessage, String)] = [
+            (.createEngagement(id: 40, draft: draft), "client_create_engagement.json"),
+            (.startAssessment(id: 41, engagementId: eid, devices: ["192.168.1.40"]), "client_start_assessment.json"),
+            (.acknowledgeFinding(id: 42, engagementId: eid, key: "192.168.1.40|80|cve|CVE-2021-41773"),
+             "client_acknowledge_finding.json"),
+        ]
+        for (msg, file) in pairs {
+            #expect(try object(msg.encoded()) == (try object(fixture(file))), "\(file)")
+        }
+    }
+
+    @Test("The NVD key is in the update request only, and never in a printed message")
+    func nvdKeyNeverPrinted() throws {
+        let with = ClientMessage.updateCveDb(id: 1, nvdApiKey: "SECRET-KEY-123")
+        let json = String(decoding: try with.encoded(), as: UTF8.self)
+        #expect(json.contains("\"nvd_api_key\":\"SECRET-KEY-123\""))
+        for text in ["\(with)", String(reflecting: with), String(describing: with)] {
+            #expect(!text.contains("SECRET"))
+        }
+        let without = String(decoding: try ClientMessage.updateCveDb(id: 2, nvdApiKey: nil).encoded(), as: UTF8.self)
+        #expect(!without.contains("nvd_api_key"))
+    }
+
     @Test("Devices client messages match the Rust fixtures field for field")
     func deviceClientMessagesMatchRust() throws {
         func object(_ d: Data) throws -> NSDictionary {

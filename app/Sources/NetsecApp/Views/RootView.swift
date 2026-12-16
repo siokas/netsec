@@ -2,7 +2,7 @@ import NetsecKit
 import SwiftUI
 
 enum SidebarItem: String, Hashable, CaseIterable, Identifiable {
-    case flows, apps, dns, devices, alerts, rules, settings
+    case flows, apps, dns, devices, assess, alerts, rules, settings
     var id: Self { self }
 
     var title: String {
@@ -11,6 +11,7 @@ enum SidebarItem: String, Hashable, CaseIterable, Identifiable {
         case .apps: "Apps"
         case .dns: "DNS"
         case .devices: "Devices"
+        case .assess: "Assessment"
         case .alerts: "Alerts"
         case .rules: "Rules"
         case .settings: "Settings"
@@ -23,6 +24,7 @@ enum SidebarItem: String, Hashable, CaseIterable, Identifiable {
         case .apps: "square.grid.2x2"
         case .dns: "globe"
         case .devices: "desktopcomputer"
+        case .assess: "checklist"
         case .alerts: "exclamationmark.triangle"
         case .rules: "list.bullet.rectangle"
         case .settings: "gearshape"
@@ -47,6 +49,7 @@ struct RootView: View {
             case .apps: AppsView()
             case .dns: DNSView()
             case .devices: DevicesView(savedNetwork: $devicesNetwork)
+            case .assess: AssessView()
             case .alerts: AlertsView()
             case .rules: RulesView()
             case .settings: SettingsView()
@@ -94,6 +97,8 @@ struct SidebarView: View {
             Section("Protect") {
                 Label(SidebarItem.devices.title, systemImage: SidebarItem.devices.symbol)
                     .tag(SidebarItem.devices)
+                Label(SidebarItem.assess.title, systemImage: SidebarItem.assess.symbol)
+                    .tag(SidebarItem.assess)
                 Label(SidebarItem.alerts.title, systemImage: SidebarItem.alerts.symbol)
                     .badge(store.unacknowledgedCount)
                     .tag(SidebarItem.alerts)
