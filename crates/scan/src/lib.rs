@@ -6,6 +6,7 @@
 
 pub mod arp;
 pub mod attached;
+pub mod connect;
 pub mod error;
 pub mod ports;
 // The only module with `unsafe` (sysctl / if_nametoindex / getifaddrs FFI); each block has a SAFETY comment.
@@ -14,6 +15,7 @@ pub mod route;
 pub mod target;
 
 pub use attached::{attached_networks, from_devices};
+pub use connect::{Limits, PortState, scan_ports};
 pub use error::ScanError;
 pub use ports::TOP_100;
 pub use route::{default_gateway, iface_mac, parse_route_dump};
