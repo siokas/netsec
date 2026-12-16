@@ -3,4 +3,3 @@
 /app/.build
 *.xcuserstate
 .DS_Store
-spikes/*/target

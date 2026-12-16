@@ -190,6 +190,31 @@ Replaces the placeholder.
 - Whether the dynamic-store calls use a thin FFI module (preferred, no new crate) or the `system-configuration` crate (needs the user's OK).
 - Where the saved on/off choice is persisted (a small file under `/usr/local/etc/netsec`, removed by uninstall).
 
-## 11. Spike results
+## 11. Spike results (2026-12-16, macOS 26, Wi‑Fi on en0)
 
-To be filled in after the spike (section 7.1).
+Run with a throwaway probe (plan `docs/superpowers/plans/2026-12-16-dns-override-spike.md`, removed after this section was written). Network: router 192.168.1.1, DHCP option 6 = 192.168.1.1, and an IPv6 DNS server announced by the router, `fe80::1%en0`.
+
+**Layout tried: `supplemental`.** Key `State:/Network/Service/netsec-spike/DNS`, added with `SCDynamicStoreAddTemporaryValue`, value `{ServerAddresses: ["127.0.0.1"], SupplementalMatchDomains: [""], SupplementalMatchOrders: [0], SearchOrder: 1}`.
+
+| Check | Result | What was seen |
+|---|---|---|
+| 1. Becomes the default resolver | Pass | `scutil --dns` resolver #1 = `127.0.0.1` (flags `Supplemental`). `State:/Network/Global/DNS` became `{ServerAddresses: [127.0.0.1], __CONFIGURATION_ID__: "Supplemental: netsec-spike 0", __ORDER__: 0}`. The relay logged `example.com` and all normal browsing (A, AAAA, HTTPS, PTR and SVCB queries). |
+| 3. `kill -9` returns to the network's DNS | Pass | Within 2 s resolver #1 was `fe80::1%en0` again, `dig` and `dscacheutil` resolved, and the netsec key was gone. No recovery needed. |
+| Clean stop (SIGINT) | Pass | Key removed, resolver #1 back to `fe80::1%en0`, `dig` resolves. |
+| 4. Split DNS still works | Pass | With `/etc/resolver/spike.test` in place (after configd picked it up, about 5 s), `scutil --dns` listed it as its own resolver and `router.spike.test` never reached the relay. A more specific domain wins over our empty-domain entry. |
+| 5. Network's DNS readable during the override | Pass | `State:/Network/Service/<service>/DNS` keys of the network's own services keep their values (`DHCP-en0` → 192.168.1.1; the IPv6 service key holds `fe80::1%en0`), and DHCP `Option_6` stays readable. Only `State:/Network/Global/DNS` and `/etc/resolv.conf` show `127.0.0.1`. |
+
+**Layout `replace-primary`: not run.** `supplemental` passed every check under the pass rule (7.1). `replace-primary` could at best repeat that, and at worst leave the IPv4 service without DNS until a DHCP renew.
+
+**Approach IPv4 ordering / `OverridePrimary`: not tried** by design, because it changes routing.
+
+**Verdict: approach B holds, with the `supplemental` layout.** The full build uses an own-service key `State:/Network/Service/<netsec id>/DNS` with the value above.
+
+**What this changes in the design:**
+
+- **Upstream servers (7.2, 7.4).** Read them from the network's own `State:/Network/Service/<id>/DNS` keys (never our key, never `State:/Network/Global/DNS` or `/etc/resolv.conf`), in the order macOS uses them without netsec. On this network the default is the **IPv6 link-local** server `fe80::1%en0`, so the forwarder must support IPv6 upstreams, including link-local addresses with their interface scope. DHCP `Option_6` is a fallback source.
+- **Reply matching (7.2).** The router sent many duplicate or late replies. The forwarder must match each reply to its query by ID and question, and drop the rest.
+- **Concurrency (7.2).** The single-threaded probe made mDNSResponder repeat queries while it waited. The real forwarder handles queries concurrently (within `max_in_flight`).
+- **Shutdown (7.4).** Removing the key on SIGINT/SIGTERM works and takes effect at once. The daemon must not wait for a query in progress before removing it.
+- **Device scanner (7.6).** It takes its servers from the same per-service source, since `/etc/resolv.conf` shows `127.0.0.1` while the override is on.
+- **configd pick-up delay.** configd takes a few seconds to notice changes such as new `/etc/resolver` files. The network-change watch should expect such delays and not treat one stale read as final.
