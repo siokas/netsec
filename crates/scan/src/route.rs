@@ -72,6 +72,74 @@ pub fn default_gateway(iface: &str) -> Option<Ipv4Addr> {
     None
 }
 
+// Field offsets inside `sockaddr_dl` (see <net/if_dl.h>).
+const OFF_DL_NLEN: usize = std::mem::offset_of!(libc::sockaddr_dl, sdl_nlen);
+const OFF_DL_ALEN: usize = std::mem::offset_of!(libc::sockaddr_dl, sdl_alen);
+const OFF_DL_DATA: usize = std::mem::offset_of!(libc::sockaddr_dl, sdl_data);
+
+/// Hardware (MAC) address of interface `iface`, from its `AF_LINK` entry in `getifaddrs`.
+pub fn iface_mac(iface: &str) -> Option<[u8; 6]> {
+    let mut list: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: `list` is a valid out-pointer; on success the kernel-built list is owned by us
+    // and freed below with `freeifaddrs`.
+    if unsafe { libc::getifaddrs(&mut list) } != 0 {
+        return None;
+    }
+    let mut result = None;
+    let mut cur = list;
+    while !cur.is_null() {
+        // SAFETY: `cur` is a non-null node of the list returned by `getifaddrs`, which stays
+        // valid until `freeifaddrs`.
+        let ifa = unsafe { &*cur };
+        cur = ifa.ifa_next;
+        if ifa.ifa_name.is_null() || ifa.ifa_addr.is_null() {
+            continue;
+        }
+        // SAFETY: `ifa_name` is a non-null NUL-terminated string owned by the list.
+        let name = unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) };
+        if name.to_bytes() != iface.as_bytes() {
+            continue;
+        }
+        // SAFETY: `ifa_addr` is non-null and points to a sockaddr whose first byte is its
+        // length and second its family; both are within the smallest possible sockaddr.
+        let (sa_len, family) = unsafe {
+            let p = ifa.ifa_addr.cast::<u8>();
+            (usize::from(*p), i32::from(*p.add(1)))
+        };
+        if family != libc::AF_LINK {
+            continue;
+        }
+        // SAFETY: the kernel allocates `sa_len` bytes for this sockaddr, all readable while
+        // the list is alive; the slice is copied out by the parser before `freeifaddrs`.
+        let bytes = unsafe { std::slice::from_raw_parts(ifa.ifa_addr.cast::<u8>(), sa_len) };
+        if let Some(mac) = parse_sockaddr_dl(bytes) {
+            result = Some(mac);
+            break;
+        }
+    }
+    // SAFETY: `list` came from a successful `getifaddrs` and is freed exactly once; no
+    // references into it are used afterwards (`result` is a copied array).
+    unsafe { libc::freeifaddrs(list) };
+    result
+}
+
+/// MAC address (`LLADDR`, i.e. `sdl_data + sdl_nlen`) from raw `sockaddr_dl` bytes.
+/// Requires family `AF_LINK`, `sdl_alen == 6` and everything within both `sdl_len` and the
+/// buffer; anything else is `None`.
+pub fn parse_sockaddr_dl(b: &[u8]) -> Option<[u8; 6]> {
+    let len = usize::from(*b.first()?);
+    if i32::from(*b.get(1)?) != libc::AF_LINK {
+        return None;
+    }
+    let b = b.get(..len)?;
+    let nlen = usize::from(*b.get(OFF_DL_NLEN)?);
+    if *b.get(OFF_DL_ALEN)? != 6 {
+        return None;
+    }
+    let start = OFF_DL_DATA.checked_add(nlen)?;
+    b.get(start..start.checked_add(6)?)?.try_into().ok()
+}
+
 fn u16_at(b: &[u8], o: usize) -> Option<u16> {
     Some(u16::from_ne_bytes(b.get(o..o + 2)?.try_into().ok()?))
 }
@@ -273,6 +341,44 @@ mod tests {
             vec![5, 0, 0, 0, 255, 0, 0, 0],
         );
         assert_eq!(parse_route_dump(&r, 4), None);
+    }
+
+    #[test]
+    fn parse_sockaddr_dl_reads_lladdr() {
+        let mac = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee];
+        let sdl = sockaddr_dl_bytes(b"en0", &mac);
+        assert_eq!(parse_sockaddr_dl(&sdl), Some(mac));
+        // Wrong address length (e.g. a 8-byte link address) is rejected.
+        assert_eq!(
+            parse_sockaddr_dl(&sockaddr_dl_bytes(b"en0", &mac[..4])),
+            None
+        );
+        // Not AF_LINK.
+        let mut bad = sdl.clone();
+        bad[1] = libc::AF_INET as u8;
+        assert_eq!(parse_sockaddr_dl(&bad), None);
+        // Truncated at every length never panics and yields None.
+        for n in 0..sdl.len() {
+            assert_eq!(parse_sockaddr_dl(&sdl[..n]), None, "len {n}");
+        }
+        // sdl_len larger than the buffer, or nlen pointing past the end.
+        let mut lie = sdl.clone();
+        lie[0] = 200;
+        assert_eq!(parse_sockaddr_dl(&lie), None);
+        let mut lie = sdl.clone();
+        lie[OFF_DL_NLEN] = 250;
+        assert_eq!(parse_sockaddr_dl(&lie), None);
+    }
+
+    fn sockaddr_dl_bytes(name: &[u8], addr: &[u8]) -> Vec<u8> {
+        let mut v = vec![0u8; OFF_DL_DATA];
+        v.extend_from_slice(name);
+        v.extend_from_slice(addr);
+        v[0] = v.len() as u8;
+        v[1] = libc::AF_LINK as u8;
+        v[OFF_DL_NLEN] = name.len() as u8;
+        v[OFF_DL_ALEN] = addr.len() as u8;
+        v
     }
 
     #[test]
