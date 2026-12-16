@@ -19,6 +19,8 @@ pub mod limits {
     pub const MAX_RULE_NAME: usize = 64;
     pub const MAX_APP: usize = 256;
     pub const MAX_HOST: usize = 253;
+    pub const MAX_NETWORK_KEY: usize = 64;
+    pub const MAX_NETWORK_NAME: usize = 32;
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -93,7 +95,39 @@ impl ClientMessage {
                 }
             }
             Self::SaveRule(r) => r.rule.validate()?,
+            Self::StartScan(s) => {
+                let Some((std::net::IpAddr::V4(_), prefix)) =
+                    s.target.split_once('/').and(parse_net(&s.target))
+                else {
+                    return Err(err("target", "not an IPv4 network (a.b.c.d/n)"));
+                };
+                if !valid_iface(&s.interface) {
+                    return Err(err("interface", "not an interface name"));
+                }
+                match s.profile.as_str() {
+                    "quick" => {}
+                    "full" if prefix == 32 => {}
+                    "full" => return Err(err("target", "a full scan needs one host (/32)")),
+                    _ => return Err(err("profile", "must be quick or full")),
+                }
+            }
+            Self::GetDevices(g) => valid_network_key(&g.network)?,
+            Self::GetDevice(d) | Self::ForgetDevice(d) => {
+                valid_network_key(&d.network)?;
+                if !valid_device_id(&d.mac) {
+                    return Err(err("mac", "not a MAC address (aa:bb:cc:dd:ee:ff)"));
+                }
+            }
+            Self::RenameNetwork(r) => {
+                valid_network_key(&r.network)?;
+                let n = r.name.trim();
+                if n.is_empty() || n.chars().count() > MAX_NETWORK_NAME || !printable(n) {
+                    return Err(err("name", "must be 1..=32 printable characters"));
+                }
+            }
             Self::DeleteRule(_)
+            | Self::GetNetworks(_)
+            | Self::CancelScan(_)
             | Self::GetRules(_)
             | Self::GetStatus(_)
             | Self::GetTools(_)
@@ -117,6 +151,41 @@ pub fn parse_net(s: &str) -> Option<(std::net::IpAddr, u8)> {
         None => max,
     };
     (prefix <= max).then_some((addr, prefix))
+}
+
+/// `^[a-z]{1,8}[0-9]{0,3}$`
+fn valid_iface(s: &str) -> bool {
+    let letters = s.bytes().take_while(u8::is_ascii_lowercase).count();
+    let digits = &s.as_bytes()[letters..];
+    (1..=8).contains(&letters) && digits.len() <= 3 && digits.iter().all(u8::is_ascii_digit)
+}
+
+/// `^([0-9a-f]{2}:){5}[0-9a-f]{2}$`
+fn valid_mac(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 17
+        && b.iter().enumerate().all(|(i, c)| {
+            if i % 3 == 2 {
+                *c == b':'
+            } else {
+                c.is_ascii_digit() || (b'a'..=b'f').contains(c)
+            }
+        })
+}
+
+/// A MAC address, or `ip:<IPv4 address>` for a device without one (this Mac).
+fn valid_device_id(s: &str) -> bool {
+    match s.strip_prefix("ip:") {
+        Some(ip) => ip.parse::<std::net::Ipv4Addr>().is_ok(),
+        None => valid_mac(s),
+    }
+}
+
+fn valid_network_key(k: &str) -> Result<(), ValidationError> {
+    if k.is_empty() || k.len() > limits::MAX_NETWORK_KEY || !printable(k) {
+        return Err(err("network", "must be 1..=64 printable characters"));
+    }
+    Ok(())
 }
 
 /// Accepts `example.com` or `*.example.com`: DNS name characters only.

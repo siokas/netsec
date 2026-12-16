@@ -1,0 +1,21 @@
+{
+  "type": "device_updated",
+  "network": "192.168.1.0/24@a4:91:b1:0c:22:01",
+  "device": {
+    "mac": "00:11:32:aa:bb:cc",
+    "ip": "192.168.1.30",
+    "name": "nas.local",
+    "os_guess": "Linux (Synology DSM)",
+    "open_ports": [
+      22,
+      23,
+      443,
+      445
+    ],
+    "top_risk": "high",
+    "online": true,
+    "first_seen_ms": 1765000000000,
+    "last_seen_ms": 1765823150000,
+    "is_self": false
+  }
+}

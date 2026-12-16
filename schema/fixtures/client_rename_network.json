@@ -1,0 +1,6 @@
+{
+  "type": "rename_network",
+  "id": 26,
+  "network": "192.168.1.0/24@a4:91:b1:0c:22:01",
+  "name": "Office"
+}

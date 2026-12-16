@@ -298,6 +298,8 @@ async fn snapshot(
             let reply = ask(hub, |reply| HubReq::Call { msg, reply }).await?;
             send_msg(conn, &reply).await
         }
+        // Served by the devices actor once it is wired in; nothing to send yet.
+        Topic::Devices => Ok(()),
     }
 }
 
@@ -452,6 +454,16 @@ async fn handle(
         | ClientMessage::DeleteRule(_)) => {
             let reply = ask(hub, |reply| HubReq::Call { msg: m, reply }).await?;
             send_msg(conn, &reply).await
+        }
+        // Until the devices actor is wired in, scanning is off.
+        ClientMessage::GetNetworks(_)
+        | ClientMessage::StartScan(_)
+        | ClientMessage::CancelScan(_)
+        | ClientMessage::GetDevices(_)
+        | ClientMessage::GetDevice(_)
+        | ClientMessage::ForgetDevice(_)
+        | ClientMessage::RenameNetwork(_) => {
+            send_msg(conn, &error(id, ErrorCode::Unavailable, "scanning is off")).await
         }
     }
 }

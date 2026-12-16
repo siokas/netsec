@@ -1,0 +1,15 @@
+{
+  "type": "scan_finished",
+  "scan": {
+    "scan_id": 7,
+    "target": "192.168.1.0/24",
+    "profile": "quick",
+    "started_ms": 1765823100000,
+    "finished_ms": 1765823160000,
+    "status": "failed",
+    "message": "network changed",
+    "hosts_up": 14,
+    "open_ports": 31
+  },
+  "network": "192.168.1.0/24@a4:91:b1:0c:22:01"
+}

@@ -1,0 +1,9 @@
+{
+  "type": "scan_progress",
+  "scan_id": 7,
+  "phase": "ports",
+  "done": 600,
+  "total": 1400,
+  "hosts_up": 14,
+  "open_ports": 12
+}

@@ -37,6 +37,13 @@ pub enum ClientMessage {
     GetRules(Simple),
     SaveRule(SaveRule),
     DeleteRule(DeleteRule),
+    GetNetworks(Simple),
+    StartScan(StartScan),
+    CancelScan(CancelScan),
+    GetDevices(GetDevices),
+    GetDevice(DeviceRef),
+    ForgetDevice(DeviceRef),
+    RenameNetwork(RenameNetwork),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -74,6 +81,9 @@ pub enum Topic {
     Findings,
     /// `rules` pushes whenever rules or enforcement change.
     Rules,
+    /// Device scans: `networks_snapshot` on subscribe, then `scan_progress`,
+    /// `device_updated` and `scan_finished`.
+    Devices,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -155,6 +165,59 @@ pub struct DeleteRule {
     pub rule_id: u64,
 }
 
+/// Scans a network the Mac is on (or a part of it).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StartScan {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    /// IPv4 CIDR, for example `"192.168.1.0/24"`.
+    pub target: String,
+    pub interface: String,
+    /// `"quick"` (top 100 ports of every host) or `"full"` (all ports of one
+    /// host; the target must be a `/32`).
+    pub profile: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct CancelScan {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub scan_id: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GetDevices {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    /// Network key.
+    pub network: String,
+}
+
+/// Names one device of a network.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DeviceRef {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    /// Network key.
+    pub network: String,
+    /// Device id: MAC address (lowercase colon hex) or `ip:<address>`.
+    pub mac: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RenameNetwork {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    /// Network key.
+    pub network: String,
+    pub name: String,
+}
+
 // ---------------------------------------------------------------- daemon → client
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -173,6 +236,13 @@ pub enum ServerMessage {
     Rules(Rules),
     RuleSaved(RuleSaved),
     Tools(Tools),
+    NetworksSnapshot(NetworksSnapshot),
+    ScanStarted(ScanStarted),
+    ScanProgress(ScanProgress),
+    ScanFinished(ScanFinished),
+    DevicesSnapshot(DevicesSnapshot),
+    Device(DeviceReply),
+    DeviceUpdated(DeviceUpdated),
     Pong(Simple),
     /// Success reply to requests that return nothing else.
     Ok(Simple),
@@ -277,6 +347,67 @@ pub struct Tools {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct NetworksSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub networks: Vec<ScanNetwork>,
+    /// The scan in progress, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_scan: Option<ScanSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ScanStarted {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub scan: ScanSummary,
+}
+
+/// Pushed at most 4 times a second during a scan.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ScanProgress {
+    pub scan_id: u64,
+    /// `"discovery"`, `"ports"` or `"inspection"`.
+    pub phase: String,
+    pub done: u64,
+    pub total: u64,
+    pub hosts_up: u64,
+    pub open_ports: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ScanFinished {
+    pub scan: ScanSummary,
+    /// Network key.
+    pub network: String,
+}
+
+/// Summary rows of one network's devices.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DevicesSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub network: String,
+    pub devices: Vec<DeviceSummary>,
+}
+
+/// Reply to `get_device`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DeviceReply {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub network: String,
+    pub device: DeviceDetail,
+}
+
+/// Pushed as each host's inspection finishes.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DeviceUpdated {
+    pub network: String,
+    pub device: DeviceSummary,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ErrorMsg {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<u64>,
@@ -297,6 +428,10 @@ pub enum ErrorCode {
     /// A limit such as the maximum number of rules was reached.
     LimitReached,
     Internal,
+    /// Another operation (a scan) is already running.
+    Busy,
+    /// The feature is switched off or cannot run in this mode.
+    Unavailable,
 }
 
 /// Root type used only for JSON Schema export.
@@ -329,6 +464,12 @@ impl ClientMessage {
             Self::AckFindings(m) | Self::DeleteFindings(m) => m.id,
             Self::SaveRule(m) => m.id,
             Self::DeleteRule(m) => m.id,
+            Self::GetNetworks(m) => m.id,
+            Self::StartScan(m) => m.id,
+            Self::CancelScan(m) => m.id,
+            Self::GetDevices(m) => m.id,
+            Self::GetDevice(m) | Self::ForgetDevice(m) => m.id,
+            Self::RenameNetwork(m) => m.id,
         }
     }
 }

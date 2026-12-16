@@ -111,6 +111,164 @@ fn rule_finding() -> Finding {
     }
 }
 
+const NET_KEY: &str = "192.168.1.0/24@a4:91:b1:0c:22:01";
+
+fn scan_summary() -> ScanSummary {
+    ScanSummary {
+        scan_id: 7,
+        target: "192.168.1.0/24".into(),
+        profile: "quick".into(),
+        started_ms: 1_765_823_100_000,
+        finished_ms: Some(1_765_823_160_000),
+        status: "completed".into(),
+        message: None,
+        hosts_up: 14,
+        open_ports: 31,
+    }
+}
+
+fn scan_network() -> ScanNetwork {
+    ScanNetwork {
+        key: NET_KEY.into(),
+        name: "Office".into(),
+        iface: "en0".into(),
+        kind: "wifi".into(),
+        cidr: "192.168.1.0/24".into(),
+        address: "192.168.1.20".into(),
+        hosts: 254,
+        attached: true,
+        devices: 14,
+        open_risks: 2,
+        last_scan: Some(scan_summary()),
+    }
+}
+
+fn nas_summary() -> DeviceSummary {
+    DeviceSummary {
+        mac: "00:11:32:aa:bb:cc".into(),
+        ip: "192.168.1.30".into(),
+        name: Some("nas.local".into()),
+        os_guess: Some("Linux (Synology DSM)".into()),
+        open_ports: vec![22, 23, 443, 445],
+        top_risk: Some(Severity::High),
+        online: true,
+        first_seen_ms: 1_765_000_000_000,
+        last_seen_ms: 1_765_823_150_000,
+        is_self: false,
+    }
+}
+
+fn nas_detail() -> DeviceDetail {
+    DeviceDetail {
+        summary: nas_summary(),
+        names: DeviceNames {
+            mdns: Some("nas.local".into()),
+            netbios: Some("NAS".into()),
+            workgroup: Some("WORKGROUP".into()),
+            rdns: None,
+            services: vec!["_smb._tcp".into(), "_http._tcp".into()],
+            model: Some("DS920+".into()),
+        },
+        os_evidence: vec!["mDNS model DS920+".into(), "SSH banner".into()],
+        ports: vec![
+            PortDetail {
+                port: 22,
+                service: "ssh".into(),
+                version: Some("OpenSSH_8.2p1".into()),
+                banner: Some("SSH-2.0-OpenSSH_8.2p1".into()),
+                http: None,
+                tls: None,
+                smb: None,
+                rdp: None,
+                redis: None,
+            },
+            PortDetail {
+                port: 23,
+                service: "telnet".into(),
+                version: None,
+                banner: None,
+                http: None,
+                tls: None,
+                smb: None,
+                rdp: None,
+                redis: None,
+            },
+            PortDetail {
+                port: 443,
+                service: "https".into(),
+                version: None,
+                banner: None,
+                http: Some(PortHttp {
+                    status: 200,
+                    server: Some("nginx".into()),
+                    title: Some("Synology DiskStation".into()),
+                    auth_scheme: None,
+                    location: None,
+                    password_form: true,
+                }),
+                tls: Some(PortTls {
+                    version: "1.3".into(),
+                    cipher: "TLS13_AES_128_GCM_SHA256".into(),
+                    subject: "CN=synology".into(),
+                    sans: vec!["synology".into(), "nas.local".into()],
+                    issuer: "CN=synology".into(),
+                    not_before_ms: 1_700_000_000_000,
+                    not_after_ms: 1_800_000_000_000,
+                    self_signed: true,
+                    key: "RSA".into(),
+                    rsa_bits: Some(2048),
+                    sha256: "3f2a9c0d5e7b81a4c6d9e0f1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5"
+                        .into(),
+                }),
+                smb: None,
+                rdp: None,
+                redis: None,
+            },
+            PortDetail {
+                port: 445,
+                service: "smb".into(),
+                version: None,
+                banner: None,
+                http: None,
+                tls: None,
+                smb: Some(PortSmb {
+                    dialects: vec![0x0202, 0x0210, 0x0300, 0x0302, 0x0311],
+                    smb1: false,
+                    signing_required: false,
+                    guid: Some("6f1c2d3e-4a5b-6c7d-8e9f-0a1b2c3d4e5f".into()),
+                }),
+                rdp: None,
+                redis: None,
+            },
+        ],
+        risks: vec![
+            DeviceRisk {
+                check_id: "telnet.open".into(),
+                port: Some(23),
+                severity: Severity::High,
+                title: "Telnet is open".into(),
+                evidence: "port 23 accepts connections".into(),
+                remediation: "Turn off Telnet and use SSH.".into(),
+                state: "open".into(),
+                first_seen_ms: 1_765_000_000_000,
+                last_seen_ms: 1_765_823_150_000,
+            },
+            DeviceRisk {
+                check_id: "tls.self_signed".into(),
+                port: Some(443),
+                severity: Severity::Low,
+                title: "Self-signed certificate".into(),
+                evidence: "issuer equals subject CN=synology".into(),
+                remediation: "Install a certificate from a trusted CA.".into(),
+                state: "acknowledged".into(),
+                first_seen_ms: 1_765_000_000_000,
+                last_seen_ms: 1_765_823_150_000,
+            },
+        ],
+        answers_all_ports: false,
+    }
+}
+
 /// `(file stem, message)` pairs for client → daemon messages.
 pub fn client_messages() -> Vec<(&'static str, ClientMessage)> {
     vec![
@@ -189,6 +347,57 @@ pub fn client_messages() -> Vec<(&'static str, ClientMessage)> {
             ClientMessage::DeleteRule(DeleteRule {
                 id: Some(18),
                 rule_id: 3,
+            }),
+        ),
+        (
+            "client_get_networks",
+            ClientMessage::GetNetworks(Simple { id: Some(20) }),
+        ),
+        (
+            "client_start_scan",
+            ClientMessage::StartScan(StartScan {
+                id: Some(21),
+                target: "192.168.1.0/24".into(),
+                interface: "en0".into(),
+                profile: "quick".into(),
+            }),
+        ),
+        (
+            "client_cancel_scan",
+            ClientMessage::CancelScan(CancelScan {
+                id: Some(22),
+                scan_id: 7,
+            }),
+        ),
+        (
+            "client_get_devices",
+            ClientMessage::GetDevices(GetDevices {
+                id: Some(23),
+                network: NET_KEY.into(),
+            }),
+        ),
+        (
+            "client_get_device",
+            ClientMessage::GetDevice(DeviceRef {
+                id: Some(24),
+                network: NET_KEY.into(),
+                mac: "00:11:32:aa:bb:cc".into(),
+            }),
+        ),
+        (
+            "client_forget_device",
+            ClientMessage::ForgetDevice(DeviceRef {
+                id: Some(25),
+                network: NET_KEY.into(),
+                mac: "00:11:32:aa:bb:cc".into(),
+            }),
+        ),
+        (
+            "client_rename_network",
+            ClientMessage::RenameNetwork(RenameNetwork {
+                id: Some(26),
+                network: NET_KEY.into(),
+                name: "Office".into(),
             }),
         ),
     ]
@@ -374,6 +583,93 @@ pub fn server_messages() -> Vec<(&'static str, ServerMessage)> {
             }),
         ),
         ("server_pong", ServerMessage::Pong(Simple { id: Some(4) })),
+        (
+            "server_networks_snapshot",
+            ServerMessage::NetworksSnapshot(NetworksSnapshot {
+                id: Some(20),
+                networks: vec![scan_network()],
+                active_scan: Some(ScanSummary {
+                    scan_id: 8,
+                    finished_ms: None,
+                    status: "running".into(),
+                    hosts_up: 3,
+                    open_ports: 5,
+                    ..scan_summary()
+                }),
+            }),
+        ),
+        (
+            "server_scan_started",
+            ServerMessage::ScanStarted(ScanStarted {
+                id: Some(21),
+                scan: ScanSummary {
+                    finished_ms: None,
+                    status: "running".into(),
+                    hosts_up: 0,
+                    open_ports: 0,
+                    ..scan_summary()
+                },
+            }),
+        ),
+        (
+            "server_scan_progress",
+            ServerMessage::ScanProgress(ScanProgress {
+                scan_id: 7,
+                phase: "ports".into(),
+                done: 600,
+                total: 1400,
+                hosts_up: 14,
+                open_ports: 12,
+            }),
+        ),
+        (
+            "server_scan_finished",
+            ServerMessage::ScanFinished(ScanFinished {
+                scan: ScanSummary {
+                    status: "failed".into(),
+                    message: Some("network changed".into()),
+                    ..scan_summary()
+                },
+                network: NET_KEY.into(),
+            }),
+        ),
+        (
+            "server_devices_snapshot",
+            ServerMessage::DevicesSnapshot(DevicesSnapshot {
+                id: Some(23),
+                network: NET_KEY.into(),
+                devices: vec![
+                    nas_summary(),
+                    DeviceSummary {
+                        mac: "ip:192.168.1.20".into(),
+                        ip: "192.168.1.20".into(),
+                        name: None,
+                        os_guess: None,
+                        open_ports: Vec::new(),
+                        top_risk: None,
+                        online: true,
+                        first_seen_ms: 1_765_000_000_000,
+                        last_seen_ms: 1_765_823_150_000,
+                        is_self: true,
+                    },
+                ],
+            }),
+        ),
+        (
+            "server_device",
+            ServerMessage::Device(DeviceReply {
+                id: Some(24),
+                network: NET_KEY.into(),
+                device: nas_detail(),
+            }),
+        ),
+        (
+            "server_device_updated",
+            ServerMessage::DeviceUpdated(DeviceUpdated {
+                network: NET_KEY.into(),
+                device: nas_summary(),
+            }),
+        ),
     ]
 }
 

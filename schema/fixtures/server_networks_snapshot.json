@@ -1,0 +1,37 @@
+{
+  "type": "networks_snapshot",
+  "id": 20,
+  "networks": [
+    {
+      "key": "192.168.1.0/24@a4:91:b1:0c:22:01",
+      "name": "Office",
+      "iface": "en0",
+      "kind": "wifi",
+      "cidr": "192.168.1.0/24",
+      "address": "192.168.1.20",
+      "hosts": 254,
+      "attached": true,
+      "devices": 14,
+      "open_risks": 2,
+      "last_scan": {
+        "scan_id": 7,
+        "target": "192.168.1.0/24",
+        "profile": "quick",
+        "started_ms": 1765823100000,
+        "finished_ms": 1765823160000,
+        "status": "completed",
+        "hosts_up": 14,
+        "open_ports": 31
+      }
+    }
+  ],
+  "active_scan": {
+    "scan_id": 8,
+    "target": "192.168.1.0/24",
+    "profile": "quick",
+    "started_ms": 1765823100000,
+    "status": "running",
+    "hosts_up": 3,
+    "open_ports": 5
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "type": "scan_started",
+  "id": 21,
+  "scan": {
+    "scan_id": 7,
+    "target": "192.168.1.0/24",
+    "profile": "quick",
+    "started_ms": 1765823100000,
+    "status": "running",
+    "hosts_up": 0,
+    "open_ports": 0
+  }
+}

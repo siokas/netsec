@@ -335,3 +335,195 @@ pub struct Enforcement {
     /// Addresses currently blocked.
     pub blocked: u64,
 }
+
+// ---------------------------------------------------------------- devices
+
+/// A network the Devices tool knows: attached now, or remembered in the inventory.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ScanNetwork {
+    /// `<cidr>@<gateway mac>`, or `<cidr>@<interface>` when there is no gateway.
+    pub key: String,
+    /// Display name: set by the user, else "Wi-Fi — 192.168.1.0/24".
+    pub name: String,
+    pub iface: String,
+    /// `"wifi"` or `"ethernet"`.
+    pub kind: String,
+    pub cidr: String,
+    /// This Mac's address on the network.
+    pub address: String,
+    /// Scannable addresses in `cidr`.
+    pub hosts: u32,
+    /// The Mac is on this network now.
+    pub attached: bool,
+    /// Devices remembered.
+    pub devices: u32,
+    /// Risks in state `open`.
+    pub open_risks: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_scan: Option<ScanSummary>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ScanSummary {
+    pub scan_id: u64,
+    /// IPv4 CIDR that was scanned.
+    pub target: String,
+    /// `"quick"` or `"full"`.
+    pub profile: String,
+    pub started_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_ms: Option<i64>,
+    /// `"running"`, `"completed"`, `"cancelled"` or `"failed"`.
+    pub status: String,
+    /// Why a scan failed (`"network changed"`, ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    pub hosts_up: u32,
+    pub open_ports: u32,
+}
+
+/// One row of the device table.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DeviceSummary {
+    /// Device id within the network: the MAC address (lowercase, colon hex), or
+    /// `ip:<address>` for a device without one (this Mac).
+    pub mac: String,
+    pub ip: String,
+    /// Best name: mDNS, else NetBIOS, else reverse DNS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os_guess: Option<String>,
+    pub open_ports: Vec<u16>,
+    /// Highest severity among risks not resolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_risk: Option<Severity>,
+    /// Answered in the latest scan that covered its address.
+    pub online: bool,
+    pub first_seen_ms: i64,
+    pub last_seen_ms: i64,
+    #[serde(default)]
+    pub is_self: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DeviceNames {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mdns: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub netbios: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workgroup: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rdns: Option<String>,
+    /// mDNS service types.
+    #[serde(default)]
+    pub services: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+/// Full detail of one device, fetched when the inspector opens.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DeviceDetail {
+    pub summary: DeviceSummary,
+    pub names: DeviceNames,
+    /// Facts the OS guess is based on.
+    #[serde(default)]
+    pub os_evidence: Vec<String>,
+    pub ports: Vec<PortDetail>,
+    pub risks: Vec<DeviceRisk>,
+    /// More than 256 ports answered; only the lowest 256 were inspected.
+    #[serde(default)]
+    pub answers_all_ports: bool,
+}
+
+/// An open port and what read-only inspection found on it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PortDetail {
+    pub port: u16,
+    /// `"ssh"`, `"http"`, `"https"`, ... or `"unknown"`.
+    pub service: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// At most 1 KB of printable ASCII.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub banner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http: Option<PortHttp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls: Option<PortTls>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub smb: Option<PortSmb>,
+    /// RDP security the server selected: `"standard"`, `"tls"` or `"nla"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rdp: Option<String>,
+    /// Redis `PING` result: `"open"` (no auth) or `"required"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redis: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PortHttp {
+    pub status: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
+    /// At most 256 bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// `WWW-Authenticate` scheme.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_scheme: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    #[serde(default)]
+    pub password_form: bool,
+}
+
+/// The server's TLS parameters and leaf certificate.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PortTls {
+    pub version: String,
+    pub cipher: String,
+    pub subject: String,
+    /// At most 32 names.
+    pub sans: Vec<String>,
+    pub issuer: String,
+    pub not_before_ms: i64,
+    pub not_after_ms: i64,
+    pub self_signed: bool,
+    /// Key type, for example `"RSA"` or `"EC P-256"`.
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rsa_bits: Option<u32>,
+    /// SHA-256 fingerprint of the leaf certificate, hex.
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PortSmb {
+    /// SMB2 dialect codes the server offered (`0x0311` = 3.1.1).
+    pub dialects: Vec<u16>,
+    /// SMB1 negotiate accepted.
+    pub smb1: bool,
+    pub signing_required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guid: Option<String>,
+}
+
+/// A risk found on a device, with its persistent state.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DeviceRisk {
+    /// `"telnet.open"`, `"smb.v1"`, ...
+    pub check_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    pub severity: Severity,
+    pub title: String,
+    pub evidence: String,
+    pub remediation: String,
+    /// `"open"`, `"acknowledged"` or `"resolved"`.
+    pub state: String,
+    pub first_seen_ms: i64,
+    pub last_seen_ms: i64,
+}

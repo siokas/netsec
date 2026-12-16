@@ -577,6 +577,211 @@
             "type",
             "rule_id"
           ]
+        },
+        {
+          "description": "A request with no parameters besides the optional correlation id.",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "get_networks"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Scans a network the Mac is on (or a part of it).",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "interface": {
+              "type": "string"
+            },
+            "profile": {
+              "description": "`\"quick\"` (top 100 ports of every host) or `\"full\"` (all ports of one\nhost; the target must be a `/32`).",
+              "type": "string"
+            },
+            "target": {
+              "description": "IPv4 CIDR, for example `\"192.168.1.0/24\"`.",
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "start_scan"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "target",
+            "interface",
+            "profile"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "scan_id": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "cancel_scan"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "scan_id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "network": {
+              "description": "Network key.",
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "get_devices"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "network"
+          ]
+        },
+        {
+          "description": "Names one device of a network.",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "mac": {
+              "description": "Device id: MAC address (lowercase colon hex) or `ip:<address>`.",
+              "type": "string"
+            },
+            "network": {
+              "description": "Network key.",
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "get_device"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "network",
+            "mac"
+          ]
+        },
+        {
+          "description": "Names one device of a network.",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "mac": {
+              "description": "Device id: MAC address (lowercase colon hex) or `ip:<address>`.",
+              "type": "string"
+            },
+            "network": {
+              "description": "Network key.",
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "forget_device"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "network",
+            "mac"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "name": {
+              "type": "string"
+            },
+            "network": {
+              "description": "Network key.",
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "rename_network"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "network",
+            "name"
+          ]
         }
       ]
     },
@@ -624,6 +829,282 @@
         "dropped_kernel",
         "parse_errors",
         "flows_evicted"
+      ]
+    },
+    "DeviceDetail": {
+      "description": "Full detail of one device, fetched when the inspector opens.",
+      "type": "object",
+      "properties": {
+        "answers_all_ports": {
+          "description": "More than 256 ports answered; only the lowest 256 were inspected.",
+          "type": "boolean",
+          "default": false
+        },
+        "names": {
+          "$ref": "#/$defs/DeviceNames"
+        },
+        "os_evidence": {
+          "description": "Facts the OS guess is based on.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "ports": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PortDetail"
+          }
+        },
+        "risks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/DeviceRisk"
+          }
+        },
+        "summary": {
+          "$ref": "#/$defs/DeviceSummary"
+        }
+      },
+      "required": [
+        "summary",
+        "names",
+        "ports",
+        "risks"
+      ]
+    },
+    "DeviceNames": {
+      "type": "object",
+      "properties": {
+        "mdns": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "model": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "netbios": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rdns": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "services": {
+          "description": "mDNS service types.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "workgroup": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "DeviceReply": {
+      "description": "Reply to `get_device`.",
+      "type": "object",
+      "properties": {
+        "device": {
+          "$ref": "#/$defs/DeviceDetail"
+        },
+        "id": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "network": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "network",
+        "device"
+      ]
+    },
+    "DeviceRisk": {
+      "description": "A risk found on a device, with its persistent state.",
+      "type": "object",
+      "properties": {
+        "check_id": {
+          "description": "`\"telnet.open\"`, `\"smb.v1\"`, ...",
+          "type": "string"
+        },
+        "evidence": {
+          "type": "string"
+        },
+        "first_seen_ms": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "last_seen_ms": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "port": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "remediation": {
+          "type": "string"
+        },
+        "severity": {
+          "$ref": "#/$defs/Severity"
+        },
+        "state": {
+          "description": "`\"open\"`, `\"acknowledged\"` or `\"resolved\"`.",
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "check_id",
+        "severity",
+        "title",
+        "evidence",
+        "remediation",
+        "state",
+        "first_seen_ms",
+        "last_seen_ms"
+      ]
+    },
+    "DeviceSummary": {
+      "description": "One row of the device table.",
+      "type": "object",
+      "properties": {
+        "first_seen_ms": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "ip": {
+          "type": "string"
+        },
+        "is_self": {
+          "type": "boolean",
+          "default": false
+        },
+        "last_seen_ms": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "mac": {
+          "description": "Device id within the network: the MAC address (lowercase, colon hex), or\n`ip:<address>` for a device without one (this Mac).",
+          "type": "string"
+        },
+        "name": {
+          "description": "Best name: mDNS, else NetBIOS, else reverse DNS.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "online": {
+          "description": "Answered in the latest scan that covered its address.",
+          "type": "boolean"
+        },
+        "open_ports": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0
+          }
+        },
+        "os_guess": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "top_risk": {
+          "description": "Highest severity among risks not resolved.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Severity"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "mac",
+        "ip",
+        "open_ports",
+        "online",
+        "first_seen_ms",
+        "last_seen_ms"
+      ]
+    },
+    "DeviceUpdated": {
+      "description": "Pushed as each host's inspection finishes.",
+      "type": "object",
+      "properties": {
+        "device": {
+          "$ref": "#/$defs/DeviceSummary"
+        },
+        "network": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "network",
+        "device"
+      ]
+    },
+    "DevicesSnapshot": {
+      "description": "Summary rows of one network's devices.",
+      "type": "object",
+      "properties": {
+        "devices": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/DeviceSummary"
+          }
+        },
+        "id": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "network": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "network",
+        "devices"
       ]
     },
     "Direction": {
@@ -801,6 +1282,16 @@
           "description": "A limit such as the maximum number of rules was reached.",
           "type": "string",
           "const": "limit_reached"
+        },
+        {
+          "description": "Another operation (a scan) is already running.",
+          "type": "string",
+          "const": "busy"
+        },
+        {
+          "description": "The feature is switched off or cannot run in this mode.",
+          "type": "string",
+          "const": "unavailable"
         }
       ]
     },
@@ -1169,6 +1660,257 @@
         "none"
       ]
     },
+    "NetworksSnapshot": {
+      "type": "object",
+      "properties": {
+        "active_scan": {
+          "description": "The scan in progress, if any.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ScanSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "id": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "networks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ScanNetwork"
+          }
+        }
+      },
+      "required": [
+        "networks"
+      ]
+    },
+    "PortDetail": {
+      "description": "An open port and what read-only inspection found on it.",
+      "type": "object",
+      "properties": {
+        "banner": {
+          "description": "At most 1 KB of printable ASCII.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "http": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PortHttp"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "port": {
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "rdp": {
+          "description": "RDP security the server selected: `\"standard\"`, `\"tls\"` or `\"nla\"`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "redis": {
+          "description": "Redis `PING` result: `\"open\"` (no auth) or `\"required\"`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "service": {
+          "description": "`\"ssh\"`, `\"http\"`, `\"https\"`, ... or `\"unknown\"`.",
+          "type": "string"
+        },
+        "smb": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PortSmb"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tls": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PortTls"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "port",
+        "service"
+      ]
+    },
+    "PortHttp": {
+      "type": "object",
+      "properties": {
+        "auth_scheme": {
+          "description": "`WWW-Authenticate` scheme.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "location": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "password_form": {
+          "type": "boolean",
+          "default": false
+        },
+        "server": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "title": {
+          "description": "At most 256 bytes.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "status"
+      ]
+    },
+    "PortSmb": {
+      "type": "object",
+      "properties": {
+        "dialects": {
+          "description": "SMB2 dialect codes the server offered (`0x0311` = 3.1.1).",
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "uint16",
+            "maximum": 65535,
+            "minimum": 0
+          }
+        },
+        "guid": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "signing_required": {
+          "type": "boolean"
+        },
+        "smb1": {
+          "description": "SMB1 negotiate accepted.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "dialects",
+        "smb1",
+        "signing_required"
+      ]
+    },
+    "PortTls": {
+      "description": "The server's TLS parameters and leaf certificate.",
+      "type": "object",
+      "properties": {
+        "cipher": {
+          "type": "string"
+        },
+        "issuer": {
+          "type": "string"
+        },
+        "key": {
+          "description": "Key type, for example `\"RSA\"` or `\"EC P-256\"`.",
+          "type": "string"
+        },
+        "not_after_ms": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "not_before_ms": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "rsa_bits": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "sans": {
+          "description": "At most 32 names.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "self_signed": {
+          "type": "boolean"
+        },
+        "sha256": {
+          "description": "SHA-256 fingerprint of the leaf certificate, hex.",
+          "type": "string"
+        },
+        "subject": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "version",
+        "cipher",
+        "subject",
+        "sans",
+        "issuer",
+        "not_before_ms",
+        "not_after_ms",
+        "self_signed",
+        "key",
+        "sha256"
+      ]
+    },
     "RemoteName": {
       "type": "object",
       "properties": {
@@ -1412,6 +2154,215 @@
         "enforcement"
       ]
     },
+    "ScanFinished": {
+      "type": "object",
+      "properties": {
+        "network": {
+          "description": "Network key.",
+          "type": "string"
+        },
+        "scan": {
+          "$ref": "#/$defs/ScanSummary"
+        }
+      },
+      "required": [
+        "scan",
+        "network"
+      ]
+    },
+    "ScanNetwork": {
+      "description": "A network the Devices tool knows: attached now, or remembered in the inventory.",
+      "type": "object",
+      "properties": {
+        "address": {
+          "description": "This Mac's address on the network.",
+          "type": "string"
+        },
+        "attached": {
+          "description": "The Mac is on this network now.",
+          "type": "boolean"
+        },
+        "cidr": {
+          "type": "string"
+        },
+        "devices": {
+          "description": "Devices remembered.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "hosts": {
+          "description": "Scannable addresses in `cidr`.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "iface": {
+          "type": "string"
+        },
+        "key": {
+          "description": "`<cidr>@<gateway mac>`, or `<cidr>@<interface>` when there is no gateway.",
+          "type": "string"
+        },
+        "kind": {
+          "description": "`\"wifi\"` or `\"ethernet\"`.",
+          "type": "string"
+        },
+        "last_scan": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ScanSummary"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "name": {
+          "description": "Display name: set by the user, else \"Wi-Fi — 192.168.1.0/24\".",
+          "type": "string"
+        },
+        "open_risks": {
+          "description": "Risks in state `open`.",
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "key",
+        "name",
+        "iface",
+        "kind",
+        "cidr",
+        "address",
+        "hosts",
+        "attached",
+        "devices",
+        "open_risks"
+      ]
+    },
+    "ScanProgress": {
+      "description": "Pushed at most 4 times a second during a scan.",
+      "type": "object",
+      "properties": {
+        "done": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "hosts_up": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "open_ports": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "phase": {
+          "description": "`\"discovery\"`, `\"ports\"` or `\"inspection\"`.",
+          "type": "string"
+        },
+        "scan_id": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "total": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "scan_id",
+        "phase",
+        "done",
+        "total",
+        "hosts_up",
+        "open_ports"
+      ]
+    },
+    "ScanStarted": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "scan": {
+          "$ref": "#/$defs/ScanSummary"
+        }
+      },
+      "required": [
+        "scan"
+      ]
+    },
+    "ScanSummary": {
+      "type": "object",
+      "properties": {
+        "finished_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "hosts_up": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "message": {
+          "description": "Why a scan failed (`\"network changed\"`, ...).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "open_ports": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "profile": {
+          "description": "`\"quick\"` or `\"full\"`.",
+          "type": "string"
+        },
+        "scan_id": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "started_ms": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "status": {
+          "description": "`\"running\"`, `\"completed\"`, `\"cancelled\"` or `\"failed\"`.",
+          "type": "string"
+        },
+        "target": {
+          "description": "IPv4 CIDR that was scanned.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "scan_id",
+        "target",
+        "profile",
+        "started_ms",
+        "status",
+        "hosts_up",
+        "open_ports"
+      ]
+    },
     "SeriesPoint": {
       "type": "object",
       "properties": {
@@ -1603,6 +2554,97 @@
             }
           },
           "$ref": "#/$defs/Tools",
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "networks_snapshot"
+            }
+          },
+          "$ref": "#/$defs/NetworksSnapshot",
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "scan_started"
+            }
+          },
+          "$ref": "#/$defs/ScanStarted",
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "scan_progress"
+            }
+          },
+          "$ref": "#/$defs/ScanProgress",
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "scan_finished"
+            }
+          },
+          "$ref": "#/$defs/ScanFinished",
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "devices_snapshot"
+            }
+          },
+          "$ref": "#/$defs/DevicesSnapshot",
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "device"
+            }
+          },
+          "$ref": "#/$defs/DeviceReply",
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "device_updated"
+            }
+          },
+          "$ref": "#/$defs/DeviceUpdated",
           "required": [
             "type"
           ]
@@ -1865,6 +2907,11 @@
           "description": "`rules` pushes whenever rules or enforcement change.",
           "type": "string",
           "const": "rules"
+        },
+        {
+          "description": "Device scans: `networks_snapshot` on subscribe, then `scan_progress`,\n`device_updated` and `scan_finished`.",
+          "type": "string",
+          "const": "devices"
         }
       ]
     },

@@ -87,3 +87,64 @@ fn rule_validation() {
     // Unknown field inside a rule is a parse error.
     assert!(parse(r#"{"type":"save_rule","rule":{"name":"x","enabled":true,"action":"block","severity":"low","match":{"port":22,"cmd":"x"}}}"#).is_err());
 }
+
+#[test]
+fn device_messages_validate() {
+    let key = "192.168.1.0/24@aa:bb:cc:dd:ee:01";
+    let ok = [
+        r#"{"type":"get_networks","id":1}"#.to_string(),
+        r#"{"type":"start_scan","id":2,"target":"192.168.1.0/24","interface":"en0","profile":"quick"}"#.to_string(),
+        r#"{"type":"start_scan","id":2,"target":"192.168.1.64/26","interface":"en12","profile":"quick"}"#.to_string(),
+        r#"{"type":"start_scan","target":"192.168.1.7/32","interface":"en0","profile":"full"}"#.to_string(),
+        r#"{"type":"cancel_scan","id":3,"scan_id":4}"#.to_string(),
+        format!(r#"{{"type":"get_devices","id":5,"network":"{key}"}}"#),
+        format!(r#"{{"type":"get_device","id":6,"network":"{key}","mac":"aa:bb:cc:dd:ee:02"}}"#),
+        format!(r#"{{"type":"get_device","id":6,"network":"{key}","mac":"ip:192.168.1.20"}}"#),
+        format!(r#"{{"type":"forget_device","id":7,"network":"{key}","mac":"0a:1b:2c:3d:4e:5f"}}"#),
+        format!(r#"{{"type":"rename_network","id":8,"network":"{key}","name":"Office"}}"#),
+        r#"{"type":"subscribe","topics":["devices"]}"#.to_string(),
+    ];
+    for s in &ok {
+        let m = parse(s).unwrap_or_else(|e| panic!("{s}: {e}"));
+        m.validate().unwrap_or_else(|e| panic!("{s}: {e}"));
+    }
+    assert_eq!(parse(&ok[1]).unwrap().id(), Some(2));
+    assert_eq!(parse(&ok[9]).unwrap().id(), Some(8));
+
+    let long_key = "k".repeat(65);
+    let bad = [
+        // CIDR
+        r#"{"type":"start_scan","target":"192.168.1.0","interface":"en0","profile":"quick"}"#.to_string(),
+        r#"{"type":"start_scan","target":"192.168.1.0/33","interface":"en0","profile":"quick"}"#.to_string(),
+        r#"{"type":"start_scan","target":"fd00::/64","interface":"en0","profile":"quick"}"#.to_string(),
+        r#"{"type":"start_scan","target":"not a net","interface":"en0","profile":"quick"}"#.to_string(),
+        // full needs one host
+        r#"{"type":"start_scan","target":"192.168.1.0/24","interface":"en0","profile":"full"}"#.to_string(),
+        r#"{"type":"start_scan","target":"192.168.1.0/24","interface":"en0","profile":"deep"}"#.to_string(),
+        // interface
+        r#"{"type":"start_scan","target":"192.168.1.0/24","interface":"EN0","profile":"quick"}"#.to_string(),
+        r#"{"type":"start_scan","target":"192.168.1.0/24","interface":"en0;rm","profile":"quick"}"#.to_string(),
+        r#"{"type":"start_scan","target":"192.168.1.0/24","interface":"en1234","profile":"quick"}"#.to_string(),
+        r#"{"type":"start_scan","target":"192.168.1.0/24","interface":"abcdefghi0","profile":"quick"}"#.to_string(),
+        r#"{"type":"start_scan","target":"192.168.1.0/24","interface":"","profile":"quick"}"#.to_string(),
+        // mac
+        format!(r#"{{"type":"get_device","network":"{key}","mac":"AA:BB:CC:DD:EE:02"}}"#),
+        format!(r#"{{"type":"get_device","network":"{key}","mac":"aa:bb:cc:dd:ee"}}"#),
+        format!(r#"{{"type":"forget_device","network":"{key}","mac":"aa-bb-cc-dd-ee-02"}}"#),
+        format!(r#"{{"type":"forget_device","network":"{key}","mac":"ip:not-an-ip"}}"#),
+        // name
+        format!(r#"{{"type":"rename_network","network":"{key}","name":""}}"#),
+        format!(r#"{{"type":"rename_network","network":"{key}","name":"   "}}"#),
+        format!(r#"{{"type":"rename_network","network":"{key}","name":"{}"}}"#, "n".repeat(33)),
+        format!(r#"{{"type":"rename_network","network":"{key}","name":"a\u0007b"}}"#),
+        // network key
+        format!(r#"{{"type":"get_devices","network":"{long_key}"}}"#),
+        r#"{"type":"get_devices","network":""}"#.to_string(),
+    ];
+    for b in &bad {
+        let m = parse(b).unwrap_or_else(|e| panic!("{b}: {e}"));
+        assert!(m.validate().is_err(), "{b} should be rejected");
+    }
+    // Unknown fields are parse errors, as everywhere else.
+    assert!(parse(r#"{"type":"cancel_scan","scan_id":1,"x":1}"#).is_err());
+}
