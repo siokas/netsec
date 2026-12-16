@@ -185,4 +185,85 @@ mod tests {
             GateDecision::Deny(DenyReason::NotActive)
         );
     }
+
+    #[test]
+    fn window_boundaries_inclusive() {
+        let n = net();
+        let e = eng();
+        let g = |now| gate(&e, IP, now, false, true, false, Some(&n), KEY);
+        assert_eq!(g(e.starts_ms), GateDecision::Allow);
+        assert_eq!(g(e.ends_ms), GateDecision::Allow);
+        assert_eq!(
+            g(e.starts_ms - 1),
+            GateDecision::Deny(DenyReason::OutOfWindow)
+        );
+        assert_eq!(
+            g(e.ends_ms + 1),
+            GateDecision::Deny(DenyReason::OutOfWindow)
+        );
+    }
+
+    #[test]
+    fn scope_edges() {
+        let e = eng();
+        let g = |ip| gate(&e, ip, NOW, false, false, false, None, KEY);
+        assert_eq!(g(Ipv4Addr::new(192, 168, 1, 0)), GateDecision::Allow);
+        assert_eq!(g(Ipv4Addr::new(192, 168, 1, 255)), GateDecision::Allow);
+        assert_eq!(
+            g(Ipv4Addr::new(192, 168, 2, 0)),
+            GateDecision::Deny(DenyReason::OutOfScope)
+        );
+        assert_eq!(
+            g(Ipv4Addr::new(192, 168, 0, 255)),
+            GateDecision::Deny(DenyReason::OutOfScope)
+        );
+    }
+
+    #[test]
+    fn cidr_half_of_key_checked() {
+        let mut n = net();
+        n.cidr = "192.168.2.0/24".parse().unwrap();
+        assert_eq!(
+            gate(&eng(), IP, NOW, false, true, false, Some(&n), KEY),
+            GateDecision::Deny(DenyReason::NetworkMismatch)
+        );
+    }
+
+    #[test]
+    fn rule_precedence() {
+        let far = Ipv4Addr::new(10, 0, 0, 1);
+        let mut e = eng();
+        e.state = EngagementState::Closed;
+        assert_eq!(
+            gate(&e, far, NOW, false, false, false, None, KEY),
+            GateDecision::Deny(DenyReason::NotActive)
+        );
+        assert_eq!(
+            gate(&eng(), far, NOW, true, false, false, None, KEY),
+            GateDecision::Deny(DenyReason::OutOfScope)
+        );
+    }
+
+    #[test]
+    fn opt_in_independent_of_traffic() {
+        let e = eng();
+        assert_eq!(
+            gate(&e, IP, NOW, true, false, false, None, KEY),
+            GateDecision::Deny(DenyReason::NotOptedIn)
+        );
+        assert_eq!(
+            gate(&e, IP, NOW, true, false, true, None, KEY),
+            GateDecision::Allow
+        );
+    }
+
+    #[test]
+    fn empty_scope_denied() {
+        let mut e = eng();
+        e.scope.clear();
+        assert_eq!(
+            gate(&e, IP, NOW, false, false, false, None, KEY),
+            GateDecision::Deny(DenyReason::OutOfScope)
+        );
+    }
 }

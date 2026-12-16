@@ -83,7 +83,8 @@ impl Engagements {
         Ok(())
     }
 
-    /// Adds an engagement (state `Active`) and returns it.
+    /// Adds an engagement (state `Active`) and returns it, or `None` if the
+    /// id is already taken (ids must be unique so close/update hit one record).
     #[allow(clippy::too_many_arguments)]
     pub fn create(
         &mut self,
@@ -95,7 +96,10 @@ impl Engagements {
         starts_ms: i64,
         ends_ms: i64,
         created_ms: i64,
-    ) -> &Engagement {
+    ) -> Option<&Engagement> {
+        if self.get(&id).is_some() {
+            return None;
+        }
         self.engagements.push(Engagement {
             id,
             client,
@@ -108,7 +112,7 @@ impl Engagements {
             created_ms,
             state: EngagementState::Active,
         });
-        &self.engagements[self.engagements.len() - 1]
+        self.engagements.last()
     }
 
     pub fn get(&self, id: &str) -> Option<&Engagement> {
@@ -156,7 +160,8 @@ mod tests {
             100,
             200,
             50,
-        );
+        )
+        .unwrap();
         s
     }
 
@@ -171,6 +176,24 @@ mod tests {
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn duplicate_id_rejected() {
+        let mut s = sample();
+        let dup = s.create(
+            "e1".into(),
+            "Other".into(),
+            vec![],
+            "x".into(),
+            None,
+            1,
+            2,
+            3,
+        );
+        assert!(dup.is_none());
+        assert_eq!(s.list().len(), 1);
+        assert_eq!(s.get("e1").unwrap().client, "Acme Ltd");
     }
 
     #[test]
