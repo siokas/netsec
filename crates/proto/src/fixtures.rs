@@ -15,6 +15,14 @@ fn safari() -> AppRef {
             signing_id: Some("com.apple.Safari".into()),
             platform_binary: true,
         },
+        details: Some(ProcessDetails {
+            ppid: 1,
+            parent_name: Some("launchd".into()),
+            uid: 501,
+            user: Some("alex".into()),
+            start_ms: 1_765_800_000_000,
+            args: Some(vec!["/Applications/Safari.app/Contents/MacOS/Safari".into()]),
+        }),
     }
 }
 
@@ -447,6 +455,7 @@ pub fn server_messages() -> Vec<(&'static str, ServerMessage)> {
                 interfaces: vec![InterfaceInfo {
                     name: "en0".into(),
                     up: true,
+                    gateway: Some("192.168.1.1".into()),
                 }],
                 counters: Counters {
                     pkts: 120_000,

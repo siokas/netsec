@@ -26,6 +26,17 @@
             "null"
           ]
         },
+        "details": {
+          "description": "Parent, user, start time and redacted command line; absent when the\nprocess had already exited or could not be read.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ProcessDetails"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "exe_path": {
           "type": [
             "string",
@@ -1642,6 +1653,13 @@
     "InterfaceInfo": {
       "type": "object",
       "properties": {
+        "gateway": {
+          "description": "IPv4 default gateway of this interface, when it has one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "name": {
           "type": "string"
         },
@@ -1920,6 +1938,52 @@
         "self_signed",
         "key",
         "sha256"
+      ]
+    },
+    "ProcessDetails": {
+      "type": "object",
+      "properties": {
+        "args": {
+          "description": "Command line with secret values redacted, when readable.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
+        },
+        "parent_name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ppid": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "start_ms": {
+          "description": "Process start time, Unix epoch milliseconds.",
+          "type": "integer",
+          "format": "int64"
+        },
+        "uid": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "user": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "ppid",
+        "uid",
+        "start_ms"
       ]
     },
     "RemoteName": {

@@ -88,6 +88,14 @@ pub fn app(a: &AppInfo) -> p::AppRef {
             signing_id: a.signing.signing_id.clone(),
             platform_binary: a.signing.platform_binary,
         },
+        details: a.details.as_ref().map(|d| p::ProcessDetails {
+            ppid: d.ppid,
+            parent_name: d.parent_name.clone(),
+            uid: d.uid,
+            user: d.user.clone(),
+            start_ms: d.start_secs.saturating_mul(1000),
+            args: d.args.clone(),
+        }),
     }
 }
 
@@ -104,6 +112,7 @@ pub fn unknown_app() -> p::AppRef {
             signing_id: None,
             platform_binary: false,
         },
+        details: None,
     }
 }
 

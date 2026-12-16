@@ -77,6 +77,16 @@ public struct AppRef: Codable, Sendable, Hashable {
     public var exePath: String?
     public var bundlePath: String?
     public var signing: Signing
+    public var details: ProcessDetails?
+}
+
+public struct ProcessDetails: Codable, Sendable, Hashable {
+    public var ppid: Int32
+    public var parentName: String?
+    public var uid: UInt32
+    public var user: String?
+    public var startMs: Int64
+    public var args: [String]?
 }
 
 public struct Flow: Codable, Sendable, Hashable, Identifiable {
@@ -134,6 +144,7 @@ public struct DnsEvent: Codable, Sendable, Hashable {
 public struct InterfaceInfo: Codable, Sendable, Hashable {
     public var name: String
     public var up: Bool
+    public var gateway: String?
 }
 
 public struct Counters: Codable, Sendable, Hashable {

@@ -244,6 +244,12 @@ fn supervise(
                             .map(|i| proto::InterfaceInfo {
                                 name: i.name.clone(),
                                 up: i.up,
+                                gateway: if i.up {
+                                    netsec_scan::route::default_gateway(&i.name)
+                                        .map(|g| g.to_string())
+                                } else {
+                                    None
+                                },
                             })
                             .collect();
                     }

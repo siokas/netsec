@@ -13,6 +13,16 @@
           "status": "valid",
           "signing_id": "com.apple.Safari",
           "platform_binary": true
+        },
+        "details": {
+          "ppid": 1,
+          "parent_name": "launchd",
+          "uid": 501,
+          "user": "alex",
+          "start_ms": 1765800000000,
+          "args": [
+            "/Applications/Safari.app/Contents/MacOS/Safari"
+          ]
         }
       },
       "bytes_in": 48211,
