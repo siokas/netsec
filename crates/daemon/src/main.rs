@@ -112,21 +112,24 @@ fn main() -> anyhow::Result<()> {
 
 /// launchd's default soft open-file limit (256) is below what the resolver
 /// needs: raise it, and if it stays low, lower `max_in_flight` to fit.
+/// If the limit cannot be read, `max_in_flight` is fitted to launchd's default (256).
 fn fit_open_files(dns: &mut config::DnsConfig) {
-    match netsec_dns::sysdns::raise_open_files(dns::WANT_NOFILE) {
-        Ok(nofile) => {
-            let fit = dns::fit_in_flight(dns.max_in_flight, nofile);
-            if fit < dns.max_in_flight {
-                tracing::warn!(
-                    nofile,
-                    configured = dns.max_in_flight,
-                    max_in_flight = fit,
-                    "open-file limit too low; resolver max_in_flight lowered"
-                );
-                dns.max_in_flight = fit;
-            }
+    let nofile = match netsec_dns::sysdns::raise_open_files(dns::WANT_NOFILE) {
+        Ok(nofile) => nofile,
+        Err(e) => {
+            tracing::warn!(error = %e, assumed = dns::FALLBACK_NOFILE, "cannot read the open-file limit");
+            dns::FALLBACK_NOFILE
         }
-        Err(e) => tracing::warn!(error = %e, "cannot read the open-file limit"),
+    };
+    let fit = dns::fit_in_flight(dns.max_in_flight, nofile);
+    if fit < dns.max_in_flight {
+        tracing::warn!(
+            nofile,
+            configured = dns.max_in_flight,
+            max_in_flight = fit,
+            "open-file limit too low; resolver max_in_flight lowered"
+        );
+        dns.max_in_flight = fit;
     }
 }
 

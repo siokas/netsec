@@ -8,6 +8,10 @@
 //! configd session dying). If the process dies, configd drops the temporary
 //! key with the session; the marker file then raises the gap alert at the
 //! next start.
+//!
+//! With no DNS servers on the network the override is taken off too (the
+//! forwarder stays bound) and put back when servers return (spec §12). A
+//! start that failed is retried while the resolver is on.
 
 use crate::alerts::NewAlert;
 use crate::config::DnsConfig;
@@ -38,9 +42,32 @@ const RECORD_QUEUE: usize = 4096;
 const FD_RESERVE: u64 = 64;
 /// Soft open-file limit asked for at start.
 pub const WANT_NOFILE: u64 = 4096;
+/// The open-file limit assumed when it cannot be read: launchd's default.
+pub const FALLBACK_NOFILE: u64 = 256;
 pub const GAP_ALERT_KEY: &str = "dns:gap";
 const TOOL_ID: &str = "dns.resolver";
-const NO_SERVERS: &str = "no DNS servers on this network";
+/// The status while the override is off because the network has no DNS servers.
+pub const FAIL_OPEN: &str = "no DNS servers found; DNS goes straight to the network";
+
+/// When to try again after the resolver failed to start or stopped.
+#[derive(Debug, Clone, Copy)]
+struct Retry {
+    first: Duration,
+    every: Duration,
+}
+
+/// 5 s after the first failure, then every 30 s.
+const RETRY: Retry = Retry {
+    first: Duration::from_secs(5),
+    every: Duration::from_secs(30),
+};
+
+impl Retry {
+    /// The wait before retry number `attempt` (0 = the first).
+    fn delay(&self, attempt: u32) -> Duration {
+        if attempt == 0 { self.first } else { self.every }
+    }
+}
 
 /// The configd side, as the actor uses it. `SysDns` in production, a fake in tests.
 pub trait SystemDns: Send {
@@ -159,6 +186,18 @@ pub fn start(
     policy: watch::Receiver<Arc<dyn Policy>>,
     listen: SocketAddr,
 ) -> (DnsHandle, JoinHandle<()>) {
+    start_with(cfg, allowed, sys, hub, policy, listen, RETRY)
+}
+
+fn start_with(
+    cfg: &DnsConfig,
+    allowed: Result<(), String>,
+    sys: SysFactory,
+    hub: HubHandle,
+    policy: watch::Receiver<Arc<dyn Policy>>,
+    listen: SocketAddr,
+    retry: Retry,
+) -> (DnsHandle, JoinHandle<()>) {
     if let Err(why) = &allowed {
         tracing::info!(reason = %why, "DNS resolver is off");
     }
@@ -179,6 +218,9 @@ pub fn start(
         active: None,
         message: None,
         since_ms: None,
+        retry,
+        retry_at: None,
+        attempts: 0,
     };
     (DnsHandle { tx, servers }, tokio::spawn(actor.run(rx)))
 }
@@ -294,6 +336,8 @@ struct Active {
     sys: Option<Box<dyn SystemDns>>,
     forwarder: JoinHandle<std::io::Error>,
     upstreams: watch::Receiver<Vec<SocketAddr>>,
+    /// The override is in place. Off while the network has no DNS servers.
+    override_on: bool,
     #[cfg(test)]
     fail: Option<oneshot::Sender<()>>,
 }
@@ -319,6 +363,11 @@ struct Actor {
     /// Why the resolver is off, when it should be on.
     message: Option<String>,
     since_ms: Option<i64>,
+    retry: Retry,
+    /// The next start attempt while enabled but not running.
+    retry_at: Option<tokio::time::Instant>,
+    /// Failed attempts since the last success.
+    attempts: u32,
 }
 
 enum ActiveEvent {
@@ -348,6 +397,14 @@ async fn active_event(active: &mut Option<Active>) -> ActiveEvent {
     }
 }
 
+/// Resolves at `at`; never when there is none.
+async fn retry_due(at: Option<tokio::time::Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
 impl Actor {
     async fn run(mut self, mut reqs: mpsc::Receiver<DnsReq>) {
         // Replay and --no-dns touch no resolver file: a marker stays for the
@@ -360,6 +417,7 @@ impl Actor {
             if let Err(m) = self.activate().await {
                 tracing::warn!(reason = %m, "DNS resolver could not start");
                 self.message = Some(m);
+                self.schedule_retry();
             }
         }
         self.changed().await;
@@ -369,6 +427,25 @@ impl Actor {
         loop {
             tokio::select! {
                 biased;
+                // Forwarder or session death first: the override must come
+                // off before anything else is served.
+                ev = active_event(&mut self.active) => match ev {
+                    ActiveEvent::Upstreams => self.on_upstreams().await,
+                    ActiveEvent::Stopped(why) => {
+                        tracing::error!(error = %why, "DNS resolver stopped; removing the override");
+                        self.deactivate().await;
+                        self.message = Some(format!("resolver stopped: {why}"));
+                        self.schedule_retry();
+                        self.changed().await;
+                    }
+                    ActiveEvent::SessionEnded => {
+                        tracing::error!("configd session ended; removing the override");
+                        self.deactivate().await;
+                        self.message = Some("the system DNS session ended".into());
+                        self.schedule_retry();
+                        self.changed().await;
+                    }
+                },
                 r = reqs.recv() => match r {
                     Some(DnsReq::Call { msg, reply }) => {
                         let m = self.call(msg).await;
@@ -391,23 +468,9 @@ impl Actor {
                         break;
                     }
                 },
-                ev = active_event(&mut self.active) => match ev {
-                    ActiveEvent::Upstreams => self.changed().await,
-                    ActiveEvent::Stopped(why) => {
-                        tracing::error!(error = %why, "DNS resolver stopped; removing the override");
-                        self.deactivate().await;
-                        self.message = Some(format!("resolver stopped: {why}"));
-                        self.changed().await;
-                    }
-                    ActiveEvent::SessionEnded => {
-                        tracing::error!("configd session ended; removing the override");
-                        self.deactivate().await;
-                        self.message = Some("the system DNS session ended".into());
-                        self.changed().await;
-                    }
-                },
+                () = retry_due(self.retry_at) => self.retry_start().await,
                 _ = heartbeat.tick() => {
-                    if self.active.is_some() {
+                    if self.serving() {
                         self.write_marker();
                     }
                 }
@@ -429,6 +492,7 @@ impl Actor {
                 if self.active.is_some() {
                     return ServerMessage::ResolverStatus(self.status(id));
                 }
+                self.clear_retry();
                 match self.activate().await {
                     Ok(()) => {
                         self.message = None;
@@ -438,6 +502,7 @@ impl Actor {
                     Err(m) => {
                         tracing::warn!(reason = %m, "DNS resolver could not start");
                         self.message = Some(m.clone());
+                        self.schedule_retry();
                         self.changed().await;
                         error(id, ErrorCode::Unavailable, m)
                     }
@@ -446,6 +511,7 @@ impl Actor {
             ClientMessage::SetResolver(_) => {
                 self.enabled = false;
                 self.save_choice();
+                self.clear_retry();
                 self.deactivate().await;
                 self.message = None;
                 self.changed().await;
@@ -457,6 +523,8 @@ impl Actor {
 
     /// Bind → configd session → first upstream list → serve → override →
     /// marker. Any failure undoes what was done; no override is left behind.
+    /// An empty first list leaves the override off (fail-open) until servers
+    /// appear.
     async fn activate(&mut self) -> Result<(), String> {
         let fwd = Forwarder::bind(ForwardConfig {
             listen: self.listen,
@@ -491,6 +559,20 @@ impl Actor {
         };
         let forwarder = tokio::spawn(run);
 
+        if up_rx.borrow().is_empty() {
+            tracing::warn!("no DNS servers on this network; the DNS override stays off");
+            self.active = Some(Active {
+                sys: Some(sys),
+                forwarder,
+                upstreams: up_rx,
+                override_on: false,
+                #[cfg(test)]
+                fail: Some(fail_tx),
+            });
+            self.since_ms = Some(now_ms());
+            return Ok(());
+        }
+
         let (sys, res) = on_session(sys, |s| s.set_override(true)).await;
         match (sys, res) {
             (Some(sys), Some(Ok(()))) => {
@@ -498,6 +580,7 @@ impl Actor {
                     sys: Some(sys),
                     forwarder,
                     upstreams: up_rx,
+                    override_on: true,
                     #[cfg(test)]
                     fail: Some(fail_tx),
                 });
@@ -543,13 +626,109 @@ impl Actor {
             }
         }
         drop(a);
+        self.remove_marker();
+        self.since_ms = Some(now_ms());
+        tracing::info!("DNS resolver off");
+    }
+
+    /// The upstream list changed: keep the override in step with it. No
+    /// servers → override off (the forwarder stays bound); servers again →
+    /// override back. A failed switch stops the resolver and retries.
+    async fn on_upstreams(&mut self) {
+        let Some(a) = self.active.as_mut() else {
+            return;
+        };
+        let want = !a.upstreams.borrow().is_empty();
+        if want == a.override_on {
+            self.changed().await;
+            return;
+        }
+        let res = match a.sys.take() {
+            Some(sys) => {
+                let (sys, res) = on_session(sys, move |s| s.set_override(want)).await;
+                a.sys = sys;
+                res
+            }
+            None => None,
+        };
+        match res {
+            Some(Ok(())) if a.sys.is_some() => {
+                a.override_on = want;
+                self.since_ms = Some(now_ms());
+                if want {
+                    tracing::info!("DNS servers found; DNS override back on");
+                    self.write_marker();
+                } else {
+                    tracing::warn!("no DNS servers on this network; DNS override taken off");
+                    self.remove_marker();
+                }
+            }
+            res => {
+                let why = match res {
+                    Some(Err(e)) => e,
+                    _ => "the system DNS session failed".into(),
+                };
+                let what = if want { "add" } else { "remove" };
+                tracing::error!(error = %why, "cannot {what} the DNS override; stopping the resolver");
+                self.deactivate().await;
+                self.message = Some(format!("cannot {what} the DNS override: {why}"));
+                self.schedule_retry();
+            }
+        }
+        self.changed().await;
+    }
+
+    /// The resolver is on and the override is in place.
+    fn serving(&self) -> bool {
+        self.active.as_ref().is_some_and(|a| a.override_on)
+    }
+
+    /// Plans the next start attempt while the resolver should run but does not.
+    fn schedule_retry(&mut self) {
+        if !self.enabled || self.allowed.is_err() || self.active.is_some() {
+            return;
+        }
+        let wait = self.retry.delay(self.attempts);
+        self.attempts = self.attempts.saturating_add(1);
+        self.retry_at = Some(tokio::time::Instant::now() + wait);
+        tracing::info!(
+            in_secs = wait.as_secs_f64(),
+            "DNS resolver start will be retried"
+        );
+    }
+
+    fn clear_retry(&mut self) {
+        self.retry_at = None;
+        self.attempts = 0;
+    }
+
+    async fn retry_start(&mut self) {
+        self.retry_at = None;
+        if !self.enabled || self.allowed.is_err() || self.active.is_some() {
+            self.clear_retry();
+            return;
+        }
+        match self.activate().await {
+            Ok(()) => {
+                tracing::info!("DNS resolver started on retry");
+                self.clear_retry();
+                self.message = None;
+            }
+            Err(m) => {
+                tracing::warn!(reason = %m, "DNS resolver retry failed");
+                self.message = Some(m);
+                self.schedule_retry();
+            }
+        }
+        self.changed().await;
+    }
+
+    fn remove_marker(&self) {
         if let Err(e) = std::fs::remove_file(&self.cfg.marker_path)
             && e.kind() != std::io::ErrorKind::NotFound
         {
             tracing::warn!(error = %e, "removing the resolver marker failed");
         }
-        self.since_ms = Some(now_ms());
-        tracing::info!("DNS resolver off");
     }
 
     fn upstreams(&self) -> Vec<SocketAddr> {
@@ -563,7 +742,7 @@ impl Actor {
         let upstream = self.upstreams();
         let message = match (&self.allowed, &self.active) {
             (Err(why), _) => Some(why.clone()),
-            (Ok(()), Some(_)) if upstream.is_empty() => Some(NO_SERVERS.into()),
+            (Ok(()), Some(a)) if !a.override_on => Some(FAIL_OPEN.into()),
             (Ok(()), Some(_)) => None,
             (Ok(()), None) => self.message.clone(),
         };
@@ -571,7 +750,7 @@ impl Actor {
             id,
             allowed: self.allowed.is_ok(),
             enabled: self.enabled,
-            active: self.active.is_some(),
+            active: self.serving(),
             upstream: upstream
                 .iter()
                 .map(|a| endpoint((a.ip(), a.port())))
@@ -583,8 +762,8 @@ impl Actor {
 
     /// Tells the hub and every status subscriber, and updates the scanner's servers.
     async fn changed(&mut self) {
-        let active = self.active.is_some();
-        let upstreams = self.upstreams();
+        let active = self.serving();
+        let upstreams = if active { self.upstreams() } else { Vec::new() };
         self.servers
             .send_replace(active.then(|| upstreams.iter().map(SocketAddr::ip).collect()));
         if self
@@ -741,6 +920,7 @@ mod tests {
         events: broadcast::Receiver<Event>,
         fake: Shared,
         cfg: DnsConfig,
+        listen: SocketAddr,
         _dir: tempfile::TempDir,
     }
 
@@ -798,6 +978,7 @@ mod tests {
         listen: Option<SocketAddr>,
         state: Option<&'static str>,
         marker: Option<String>,
+        retry: Retry,
     }
 
     impl Default for Setup {
@@ -808,9 +989,16 @@ mod tests {
                 listen: None,
                 state: None,
                 marker: None,
+                retry: RETRY,
             }
         }
     }
+
+    /// Retries fast enough for a test.
+    const FAST_RETRY: Retry = Retry {
+        first: Duration::from_millis(50),
+        every: Duration::from_millis(100),
+    };
 
     fn rig(s: Setup) -> Rig {
         let dir = tempfile::tempdir().unwrap();
@@ -840,13 +1028,14 @@ mod tests {
             scan_enabled: false,
         };
         let (_policy_tx, policy) = watch::channel::<Arc<dyn Policy>>(Arc::new(AllowAll));
-        let (dns, task) = start(
+        let (dns, task) = start_with(
             &cfg,
             s.allowed,
             factory(Arc::clone(&fake), listen),
             hub,
             policy,
             listen,
+            s.retry,
         );
         Rig {
             dns,
@@ -855,6 +1044,7 @@ mod tests {
             events,
             fake,
             cfg,
+            listen,
             _dir: dir,
         }
     }
@@ -1126,44 +1316,143 @@ mod tests {
         assert!(off.calls().is_empty());
     }
 
+    fn last_active(r: &mut Rig) -> Option<(bool, Vec<SocketAddr>)> {
+        r.drain_hub()
+            .into_iter()
+            .filter_map(|h| match h {
+                HubReq::ResolverActive { active, upstreams } => Some((active, upstreams)),
+                _ => None,
+            })
+            .next_back()
+    }
+
     #[tokio::test]
-    async fn no_upstream_reported() {
+    async fn empty_upstream_list_fails_open() {
         let mut r = rig(Setup {
             initial: Vec::new(),
             ..Setup::default()
         });
+        // On a network without DNS servers: bound, but no override.
         let ServerMessage::ResolverStatus(s) = r.dns.call(set(true)).await else {
             panic!("expected resolver_status");
         };
-        assert!(s.active);
-        assert_eq!(s.message.as_deref(), Some("no DNS servers on this network"));
+        assert!(s.enabled && !s.active);
+        assert_eq!(s.message.as_deref(), Some(FAIL_OPEN));
         assert!(s.upstream.is_empty());
-        let _ = status_event(&mut r.events, |s| s.active).await;
+        assert_eq!(r.calls(), vec!["new"]);
+        assert!(
+            std::net::UdpSocket::bind(r.listen).is_err(),
+            "the forwarder stays bound"
+        );
+        assert!(!r.cfg.marker_path.exists());
+        assert_eq!(last_active(&mut r), Some((false, vec![])));
+        assert_eq!((r.dns.servers())(), netsec_scan::names::dns_servers());
 
+        // Servers appear: the override comes back and the message clears.
         r.publish(vec![up([10, 0, 0, 1])]);
-        let ev = status_event(&mut r.events, |s| !s.upstream.is_empty()).await;
-        assert!(ev.active);
+        let ev = status_event(&mut r.events, |s| s.active).await;
         assert_eq!(ev.message, None);
         assert_eq!(ev.upstream.len(), 1);
+        assert_eq!(r.calls(), vec!["new", "override:true:bound"]);
+        assert!(r.cfg.marker_path.exists());
+        assert_eq!(last_active(&mut r), Some((true, vec![up([10, 0, 0, 1])])));
+
+        // They go away again: override off first, forwarder kept.
         r.publish(Vec::new());
-        let ev = status_event(&mut r.events, |s| s.upstream.is_empty()).await;
-        assert!(ev.active);
+        let ev = status_event(&mut r.events, |s| !s.active).await;
+        assert!(ev.enabled);
+        assert_eq!(ev.message.as_deref(), Some(FAIL_OPEN));
         assert_eq!(
-            ev.message.as_deref(),
-            Some("no DNS servers on this network")
+            r.calls(),
+            vec!["new", "override:true:bound", "override:false"]
         );
-        let active: Vec<Vec<SocketAddr>> = r
-            .drain_hub()
-            .into_iter()
-            .filter_map(|h| match h {
-                HubReq::ResolverActive { upstreams, .. } => Some(upstreams),
-                _ => None,
-            })
-            .collect();
+        assert!(std::net::UdpSocket::bind(r.listen).is_err());
+        assert!(!r.cfg.marker_path.exists());
+        assert_eq!(last_active(&mut r), Some((false, vec![])));
+
+        // And back once more.
+        r.publish(vec![up([10, 0, 0, 2])]);
+        let ev = status_event(&mut r.events, |s| s.active).await;
+        assert_eq!(ev.message, None);
         assert_eq!(
-            active[active.len() - 2..],
-            [vec![up([10, 0, 0, 1])], vec![]]
+            r.calls(),
+            vec![
+                "new",
+                "override:true:bound",
+                "override:false",
+                "override:true:bound"
+            ]
         );
+        // Turning off from the fail-open state stops everything.
+        let ServerMessage::ResolverStatus(s) = r.dns.call(set(false)).await else {
+            panic!("expected resolver_status");
+        };
+        assert!(!s.active && !s.enabled);
+        assert_eq!(r.calls().last().map(String::as_str), Some("stop"));
+    }
+
+    #[tokio::test]
+    async fn failed_start_is_retried() {
+        let busy = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut r = rig(Setup {
+            listen: Some(busy.local_addr().unwrap()),
+            retry: FAST_RETRY,
+            ..Setup::default()
+        });
+        assert!(matches!(
+            r.dns.call(set(true)).await,
+            ServerMessage::Error(_)
+        ));
+        // Still busy at the first retry: nothing is added.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(r.calls().is_empty(), "{:?}", r.calls());
+        drop(busy);
+        assert!(
+            wait_for(&r, "override:true:bound", Duration::from_secs(2)).await,
+            "{:?}",
+            r.calls()
+        );
+        let ev = status_event(&mut r.events, |s| s.active).await;
+        assert_eq!(ev.message, None);
+        assert!(r.status().await.active);
+    }
+
+    #[tokio::test]
+    async fn failed_saved_start_is_retried() {
+        let busy = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let r = rig(Setup {
+            listen: Some(busy.local_addr().unwrap()),
+            state: Some(r#"{"enabled":true}"#),
+            retry: FAST_RETRY,
+            ..Setup::default()
+        });
+        assert!(!r.status().await.active);
+        drop(busy);
+        assert!(wait_for(&r, "override:true:bound", Duration::from_secs(2)).await);
+    }
+
+    #[tokio::test]
+    async fn turning_off_stops_retries() {
+        let busy = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let r = rig(Setup {
+            listen: Some(busy.local_addr().unwrap()),
+            retry: FAST_RETRY,
+            ..Setup::default()
+        });
+        r.dns.call(set(true)).await;
+        r.dns.call(set(false)).await;
+        drop(busy);
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        assert!(r.calls().is_empty(), "{:?}", r.calls());
+        let s = r.status().await;
+        assert!(!s.active && !s.enabled);
+    }
+
+    #[test]
+    fn retry_backoff_is_5s_then_30s() {
+        assert_eq!(RETRY.delay(0), Duration::from_secs(5));
+        assert_eq!(RETRY.delay(1), Duration::from_secs(30));
+        assert_eq!(RETRY.delay(7), Duration::from_secs(30));
     }
 
     #[tokio::test]
@@ -1226,6 +1515,9 @@ mod tests {
         assert_eq!(fit_in_flight(512, 1087), 511);
         // Never zero, even with almost no descriptors.
         assert_eq!(fit_in_flight(512, 10), 1);
+        // An unreadable limit is taken as launchd's default.
+        assert_eq!(FALLBACK_NOFILE, 256);
+        assert_eq!(fit_in_flight(512, FALLBACK_NOFILE), 96);
     }
 
     #[test]
