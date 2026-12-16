@@ -16,6 +16,6 @@ pub use engagement::{Engagement, EngagementState, Engagements};
 pub use error::AssessError;
 pub use gate::{DenyReason, GateDecision, NetworkContext, gate};
 pub use run::{
-    Assessment, Assessments, RunProgress, RunSummary, StoredFinding, finding_key, merge,
-    run_assessment,
+    Assessment, Assessments, RanSet, RunProgress, RunSummary, StoredFinding, finding_key, merge,
+    run_assessment, run_assessment_detailed,
 };

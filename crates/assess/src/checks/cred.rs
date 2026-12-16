@@ -128,8 +128,13 @@ mod tests {
     async fn run_one(p: PortDetail) -> (Vec<AssessFinding>, Vec<crate::audit::AuditEntry>, bool) {
         let store = CveStore::open_in_memory().unwrap();
         let d = dev(vec![p.clone()]);
-        let path =
-            std::env::temp_dir().join(format!("netsec-cred-{}-{}.log", std::process::id(), p.port));
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "netsec-cred-{}-{}-{n}.log",
+            std::process::id(),
+            p.port
+        ));
         let _ = std::fs::remove_file(&path);
         let audit = AuditLog::new(path.clone());
         // Any connector call panics; the check must never reach it.

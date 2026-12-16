@@ -1,7 +1,7 @@
 //! The assessment run: walks devices x ports x checks, asks the gate before every check, runs
 //! the allowed ones and merges the findings into a stored, de-duplicated assessment.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::net::Ipv4Addr;
 use std::os::unix::fs::OpenOptionsExt;
@@ -108,6 +108,8 @@ pub enum RunProgress {
 pub struct RunSummary {
     pub ran: BTreeMap<String, usize>,
     pub skipped: BTreeMap<String, usize>,
+    /// Which (device ip, port, check id) ran, for check-scoped resolution.
+    pub ran_on: RanSet,
 }
 
 /// Identity of a finding across checks and runs.
@@ -120,8 +122,12 @@ pub fn finding_key(f: &AssessFinding) -> String {
 }
 
 /// Folds `inc` into `base` (same key): highest confidence/severity/cvss/kev, evidence appended,
-/// sources unioned.
+/// sources unioned; title and remediation come from the higher-confidence finding.
 fn fold(base: &mut AssessFinding, inc: AssessFinding) {
+    if inc.confidence > base.confidence {
+        base.title = inc.title.clone();
+        base.remediation = inc.remediation.clone();
+    }
     base.confidence = base.confidence.max(inc.confidence);
     if inc.severity > base.severity {
         base.severity = inc.severity;
@@ -147,26 +153,6 @@ fn fold(base: &mut AssessFinding, inc: AssessFinding) {
     }
 }
 
-/// Collapses findings sharing a key into one row each, first-seen order.
-fn dedupe(fresh: Vec<AssessFinding>) -> Vec<(String, AssessFinding)> {
-    let mut order: Vec<(String, AssessFinding)> = Vec::new();
-    let mut idx: HashMap<String, usize> = HashMap::new();
-    for mut f in fresh {
-        if !f.sources.contains(&f.check_id) {
-            f.sources.push(f.check_id.clone());
-        }
-        let k = finding_key(&f);
-        match idx.get(&k) {
-            Some(&i) => fold(&mut order[i].1, f),
-            None => {
-                idx.insert(k.clone(), order.len());
-                order.push((k, f));
-            }
-        }
-    }
-    order
-}
-
 fn sort_findings(v: &mut [StoredFinding]) {
     v.sort_by(|a, b| {
         b.finding
@@ -176,65 +162,90 @@ fn sort_findings(v: &mut [StoredFinding]) {
     });
 }
 
-fn merge_inner(
-    existing: Option<&Assessment>,
-    fresh: Vec<AssessFinding>,
-    started_ms: i64,
-    now_ms: i64,
-    complete: bool,
-) -> Assessment {
-    let engagement_id = existing
-        .map(|a| a.engagement_id.clone())
-        .unwrap_or_default();
-    let mut prior: HashMap<String, &StoredFinding> = existing
-        .map(|a| {
-            a.findings
-                .iter()
-                .map(|s| (finding_key(&s.finding), s))
-                .collect()
-        })
-        .unwrap_or_default();
-    let mut out = Vec::new();
-    for (k, f) in dedupe(fresh) {
-        let (state, first) = match prior.remove(&k) {
-            // An acknowledgement sticks; a resolved finding that recurs reopens.
-            Some(p) if p.state == "acknowledged" => ("acknowledged", p.first_seen_ms),
-            Some(p) => ("open", p.first_seen_ms),
-            None => ("open", now_ms),
-        };
-        out.push(StoredFinding {
-            finding: f,
-            state: state.into(),
-            first_seen_ms: first,
-            last_seen_ms: now_ms,
-        });
-    }
-    // Not seen this time: resolved (kept as-is when the run was cut short).
-    for (_, p) in prior {
-        let mut p = p.clone();
-        if complete {
-            p.state = "resolved".into();
-        }
-        out.push(p);
-    }
-    sort_findings(&mut out);
-    Assessment {
-        engagement_id,
-        started_ms,
-        finished_ms: Some(now_ms),
-        state: "done".into(),
-        findings: out,
+/// `(device_ip, port, check_id)` triples of checks that actually ran.
+pub type RanSet = BTreeSet<(String, u16, String)>;
+
+/// The check that produces a finding: CVE rows come from `cve.match` (`verify.*` only escalates).
+fn base_check(f: &AssessFinding) -> &str {
+    if f.cve_id.is_some() {
+        "cve.match"
+    } else {
+        &f.check_id
     }
 }
 
-/// Pure merge of a fresh run into the previous assessment (or none).
+/// Pure merge of a fresh run into the previous assessment (or none). Prior findings seed the
+/// map and fresh ones fold in. A prior finding becomes `resolved` only when its base check ran
+/// for the same device and port (`ran`) without reproducing it; otherwise it is carried forward
+/// unchanged. Pass an empty `ran` for a cancelled run: it resolves nothing.
 pub fn merge(
+    engagement_id: &str,
     existing: Option<&Assessment>,
     fresh: Vec<AssessFinding>,
+    ran: &RanSet,
     started_ms: i64,
     now_ms: i64,
 ) -> Assessment {
-    merge_inner(existing, fresh, started_ms, now_ms, true)
+    let mut map: BTreeMap<String, StoredFinding> = existing
+        .map(|a| {
+            a.findings
+                .iter()
+                .map(|s| (finding_key(&s.finding), s.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for f in fresh {
+        let k = finding_key(&f);
+        seen.insert(k.clone());
+        match map.get_mut(&k) {
+            Some(s) => {
+                fold(&mut s.finding, f);
+                s.last_seen_ms = now_ms;
+                if s.state == "resolved" {
+                    s.state = "open".into();
+                }
+            }
+            None => {
+                let mut f = f;
+                if !f.sources.contains(&f.check_id) {
+                    f.sources.push(f.check_id.clone());
+                }
+                map.insert(
+                    k,
+                    StoredFinding {
+                        finding: f,
+                        state: "open".into(),
+                        first_seen_ms: now_ms,
+                        last_seen_ms: now_ms,
+                    },
+                );
+            }
+        }
+    }
+    for (k, s) in map.iter_mut() {
+        if seen.contains(k) {
+            continue;
+        }
+        let f = &s.finding;
+        let key = (
+            f.device_ip.clone(),
+            f.port.unwrap_or_default(),
+            base_check(f).to_string(),
+        );
+        if ran.contains(&key) {
+            s.state = "resolved".into();
+        }
+    }
+    let mut findings: Vec<StoredFinding> = map.into_values().collect();
+    sort_findings(&mut findings);
+    Assessment {
+        engagement_id: engagement_id.into(),
+        started_ms,
+        finished_ms: Some(now_ms),
+        state: "done".into(),
+        findings,
+    }
 }
 
 /// Passive = does not intrusively probe and sends no traffic.
@@ -271,6 +282,10 @@ pub async fn run_assessment_detailed(
     let mut summary = RunSummary::default();
     let mut cancelled = false;
     'devices: for (i, dev) in devices.iter().enumerate() {
+        if cancel.is_cancelled() {
+            cancelled = true;
+            break;
+        }
         let target = dev.summary.ip.parse::<Ipv4Addr>().ok();
         for port in &dev.ports {
             for c in checks {
@@ -312,6 +327,9 @@ pub async fn run_assessment_detailed(
                 };
                 let fs = c.run(&ctx).await;
                 *summary.ran.entry(c.id().into()).or_default() += 1;
+                summary
+                    .ran_on
+                    .insert((dev.summary.ip.clone(), port.port, c.id().into()));
                 for f in &fs {
                     progress(RunProgress::Finding(format!(
                         "{} {}: {}",
@@ -324,8 +342,9 @@ pub async fn run_assessment_detailed(
         progress(RunProgress::Device { done: i + 1, total });
     }
     let end = now();
-    let mut a = merge_inner(existing, found, started, end, !cancelled);
-    a.engagement_id = eng.id.clone();
+    let none = RanSet::new();
+    let ran = if cancelled { &none } else { &summary.ran_on };
+    let mut a = merge(&eng.id, existing, found, ran, started, end);
     if cancelled {
         a.state = "cancelled".into();
     }
@@ -431,7 +450,7 @@ mod tests {
         hi.cvss = Some(7.5);
         hi.kev = true;
         let fresh = vec![f("cve.match", 80, Some("CVE-1"), Confidence::Potential), hi];
-        let a = merge(Some(&old), fresh, 100, 200);
+        let a = merge("e1", Some(&old), fresh, &RanSet::new(), 100, 200);
         assert_eq!(a.findings.len(), 1);
         let s = &a.findings[0];
         assert_eq!(s.finding.confidence, Confidence::Confirmed);
@@ -452,11 +471,13 @@ mod tests {
     #[test]
     fn config_finding_keyed_by_check() {
         let a = merge(
+            "e1",
             None,
             vec![
                 f("cred.exposure", 80, None, Confidence::Potential),
                 f("other.check", 80, None, Confidence::Potential),
             ],
+            &RanSet::new(),
             1,
             2,
         );
@@ -479,9 +500,16 @@ mod tests {
                 20,
             ),
         ]);
+        let ran: RanSet = [
+            ("10.0.0.5".to_string(), 80, "cve.match".to_string()),
+            ("10.0.0.5".to_string(), 22, "cve.match".to_string()),
+        ]
+        .into();
         let a = merge(
+            "e1",
             Some(&old),
             vec![f("cve.match", 22, Some("CVE-2"), Confidence::Potential)],
+            &ran,
             100,
             200,
         );
@@ -509,12 +537,88 @@ mod tests {
             20,
         )]);
         let a = merge(
+            "e1",
             Some(&old),
             vec![f("cve.match", 80, Some("CVE-1"), Confidence::Potential)],
+            &RanSet::new(),
             100,
             200,
         );
         assert_eq!(a.findings[0].state, "acknowledged");
+    }
+
+    fn confirmed_prior() -> Assessment {
+        let mut c = f(
+            "verify.http.unauth",
+            80,
+            Some("CVE-1"),
+            Confidence::Confirmed,
+        );
+        c.title = "confirmed title".into();
+        c.sources = vec!["cve.match".into(), "verify.http.unauth".into()];
+        c.evidence = "ev-verify".into();
+        prior(vec![stored(c, "open", 10, 20)])
+    }
+
+    #[test]
+    fn fresh_potential_does_not_downgrade_prior_confirmed() {
+        let old = confirmed_prior();
+        let ran: RanSet = [("10.0.0.5".to_string(), 80, "cve.match".to_string())].into();
+        let a = merge(
+            "e1",
+            Some(&old),
+            vec![f("cve.match", 80, Some("CVE-1"), Confidence::Potential)],
+            &ran,
+            100,
+            200,
+        );
+        assert_eq!(a.findings.len(), 1);
+        let s = &a.findings[0];
+        assert_eq!(s.finding.confidence, Confidence::Confirmed);
+        assert_eq!(s.state, "open");
+        assert!(s.finding.evidence.contains("ev-verify"));
+        assert!(s.finding.evidence.contains("ev-cve.match"));
+        assert_eq!(s.finding.title, "confirmed title");
+    }
+
+    #[test]
+    fn verify_not_running_never_resolves_cve_row() {
+        let old = confirmed_prior();
+        // verify ran nowhere; cve.match did not reproduce but also did not run.
+        let a = merge("e1", Some(&old), vec![], &RanSet::new(), 100, 200);
+        assert_eq!(a.findings[0].state, "open");
+        assert_eq!(a.findings[0].last_seen_ms, 20);
+        // verify "ran" without reproducing does not resolve a CVE row either.
+        let ran: RanSet = [("10.0.0.5".to_string(), 80, "verify.http.unauth".to_string())].into();
+        let a = merge("e1", Some(&old), vec![], &ran, 100, 200);
+        assert_eq!(a.findings[0].state, "open");
+    }
+
+    #[test]
+    fn carried_forward_when_check_did_not_run() {
+        let old = prior(vec![stored(
+            f("cve.match", 80, Some("CVE-1"), Confidence::Potential),
+            "open",
+            10,
+            20,
+        )]);
+        let a = merge("e1", Some(&old), vec![], &RanSet::new(), 100, 200);
+        assert_eq!(a.findings, old.findings);
+    }
+
+    #[test]
+    fn fold_takes_wording_from_higher_confidence() {
+        let mut lo = f("cve.match", 80, Some("CVE-1"), Confidence::Potential);
+        lo.title = "may be affected".into();
+        let mut hi = f(
+            "verify.http.unauth",
+            80,
+            Some("CVE-1"),
+            Confidence::Confirmed,
+        );
+        hi.title = "is affected".into();
+        let a = merge("e1", None, vec![lo, hi], &RanSet::new(), 1, 2);
+        assert_eq!(a.findings[0].finding.title, "is affected");
     }
 
     #[test]
@@ -522,12 +626,14 @@ mod tests {
         let mut hi = f("c", 3, None, Confidence::Potential);
         hi.severity = Severity::Critical;
         let a = merge(
+            "e1",
             None,
             vec![
                 f("b", 2, None, Confidence::Potential),
                 f("a", 1, None, Confidence::Potential),
                 hi,
             ],
+            &RanSet::new(),
             1,
             2,
         );
@@ -543,8 +649,10 @@ mod tests {
         let mut s = Assessments::load(&p).unwrap();
         assert!(s.get("e1").is_none());
         let a = merge(
+            "e1",
             None,
             vec![f("cve.match", 80, Some("CVE-1"), Confidence::Potential)],
+            &RanSet::new(),
             1,
             2,
         );
@@ -756,6 +864,186 @@ mod tests {
                 .sources
                 .contains(&"verify.http.unauth".to_string())
         );
+    }
+
+    async fn go_with(
+        eng: &Engagement,
+        devices: Vec<DeviceDetail>,
+        existing: Option<&Assessment>,
+        attached: Option<&NetworkContext>,
+        conn: &FakeConnector,
+        env: &Env,
+    ) -> (Assessment, RunSummary) {
+        run_assessment_detailed(
+            devices,
+            &builtin_checks(),
+            eng,
+            attached,
+            KEY,
+            &store(),
+            conn,
+            &env.audit,
+            &|| 1_000,
+            &|_| {},
+            &CancellationToken::new(),
+            existing,
+        )
+        .await
+    }
+
+    fn cve_prior(cve: &str, conf: Confidence, check: &str) -> Assessment {
+        let mut p = f(check, 80, Some(cve), conf);
+        p.evidence = format!("ev-{check}");
+        prior(vec![stored(p, "open", 10, 20)])
+    }
+
+    #[tokio::test]
+    async fn skipped_verify_keeps_prior_confirmed() {
+        let env = Env::new("keepconf");
+        let conn = FakeConnector {
+            forbid: true,
+            ..Default::default()
+        };
+        let old = cve_prior(
+            "CVE-2021-41773",
+            Confidence::Confirmed,
+            "verify.http.unauth",
+        );
+        let n = net();
+        let (a, s) = go_with(
+            &eng("10.0.0.0/24", vec![]),
+            vec![apache_dev()],
+            Some(&old),
+            Some(&n),
+            &conn,
+            &env,
+        )
+        .await;
+        assert!(!s.ran.contains_key("verify.http.unauth"));
+        assert_eq!(a.findings.len(), 1);
+        let x = &a.findings[0];
+        assert_eq!(x.finding.confidence, Confidence::Confirmed);
+        assert_eq!(x.state, "open");
+        assert!(x.finding.evidence.contains("ev-verify.http.unauth"));
+    }
+
+    #[tokio::test]
+    async fn out_of_scope_device_carries_prior_forward() {
+        let env = Env::new("carry");
+        let conn = FakeConnector {
+            forbid: true,
+            ..Default::default()
+        };
+        let old = cve_prior("CVE-2021-41773", Confidence::Potential, "cve.match");
+        let (a, _) = go_with(
+            &eng("192.168.9.0/24", vec![]),
+            vec![apache_dev()],
+            Some(&old),
+            None,
+            &conn,
+            &env,
+        )
+        .await;
+        assert_eq!(a.findings, old.findings);
+    }
+
+    #[tokio::test]
+    async fn ran_and_gone_is_resolved() {
+        let env = Env::new("resolve");
+        let conn = FakeConnector {
+            forbid: true,
+            ..Default::default()
+        };
+        let old = cve_prior("CVE-1999-0001", Confidence::Potential, "cve.match");
+        let (a, s) = go_with(
+            &eng("10.0.0.0/24", vec![]),
+            vec![apache_dev()],
+            Some(&old),
+            None,
+            &conn,
+            &env,
+        )
+        .await;
+        assert!(s.ran.contains_key("cve.match"));
+        let gone = a
+            .findings
+            .iter()
+            .find(|x| x.finding.cve_id.as_deref() == Some("CVE-1999-0001"))
+            .unwrap();
+        assert_eq!(gone.state, "resolved");
+        assert!(a.findings.iter().any(|x| x.finding.cve_id.as_deref() == Some("CVE-2021-41773") && x.state == "open"));
+    }
+
+    #[tokio::test]
+    async fn family_opt_in_allows_verify_and_audits_engagement() {
+        let env = Env::new("family");
+        let conn = FakeConnector {
+            get_reply: b"HTTP/1.1 200 OK\r\nServer: Apache/2.4.49\r\n\r\n".to_vec(),
+            ..Default::default()
+        };
+        let n = net();
+        let (_, s) = go_with(
+            &eng("10.0.0.0/24", vec!["verify"]),
+            vec![apache_dev()],
+            None,
+            Some(&n),
+            &conn,
+            &env,
+        )
+        .await;
+        assert!(s.ran.contains_key("verify.http.unauth"));
+        assert!(
+            conn.calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c.starts_with("get 80"))
+        );
+        let lines = crate::audit::read_all(&env.audit.path).unwrap();
+        assert!(!lines.is_empty());
+        assert!(lines.iter().all(|l| l.engagement_id == "e1"));
+    }
+
+    #[tokio::test]
+    async fn mid_run_cancel_leaves_prior_unchanged() {
+        let env = Env::new("midcancel");
+        let conn = FakeConnector {
+            forbid: true,
+            ..Default::default()
+        };
+        let old = cve_prior("CVE-1999-0001", Confidence::Potential, "cve.match");
+        let mut d2 = apache_dev();
+        d2.summary.ip = "10.0.0.6".into();
+        let cancel = CancellationToken::new();
+        let c2 = cancel.clone();
+        let a = run_assessment_detailed(
+            vec![apache_dev(), d2],
+            &builtin_checks(),
+            &eng("10.0.0.0/24", vec![]),
+            None,
+            KEY,
+            &store(),
+            &conn,
+            &env.audit,
+            &|| 1_000,
+            &move |p| {
+                if matches!(p, RunProgress::Device { done: 1, .. }) {
+                    c2.cancel();
+                }
+            },
+            &cancel,
+            Some(&old),
+        )
+        .await
+        .0;
+        assert_eq!(a.state, "cancelled");
+        let kept = a
+            .findings
+            .iter()
+            .find(|x| x.finding.cve_id.as_deref() == Some("CVE-1999-0001"))
+            .unwrap();
+        assert_eq!(kept.state, "open");
+        assert_eq!(kept.last_seen_ms, 20);
     }
 
     #[tokio::test]
