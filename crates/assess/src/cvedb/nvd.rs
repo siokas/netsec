@@ -416,6 +416,26 @@ pub async fn update(
     update_with(store, &fetch, since_ms, delay, progress, cancel).await
 }
 
+/// [`update`] with a default HTTP client (rustls, 60 s per request), and `since_ms` taken from
+/// the store's own `nvd_ts_ms` mark (a full pull when it has none). Used by the daemon so it
+/// needs no HTTP dependency of its own. The key is only ever sent as the `apiKey` header.
+pub async fn update_default(
+    store: &mut CveStore,
+    nvd_key: Option<&str>,
+    progress: &(dyn Fn(UpdateProgress) + Sync),
+    cancel: &CancellationToken,
+) -> Result<UpdateSummary, AssessError> {
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .user_agent("netsec")
+        .build()
+        .map_err(http_err)?;
+    let since = store
+        .meta_get(META_NVD_TS)?
+        .and_then(|v| v.parse::<i64>().ok());
+    update(store, &http, since, nvd_key, progress, cancel).await
+}
+
 pub(crate) async fn update_with<F: Fetch>(
     store: &mut CveStore,
     fetch: &F,

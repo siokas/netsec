@@ -202,6 +202,53 @@ pub fn finding(f: analyzer::Finding) -> NewAlert {
     }
 }
 
+/// An engagement as the protocol shows it.
+pub fn engagement(e: &netsec_assess::Engagement) -> p::ProtoEngagement {
+    p::ProtoEngagement {
+        id: e.id.clone(),
+        client: e.client.clone(),
+        scope: e.scope.iter().map(ToString::to_string).collect(),
+        authorised_by: e.authorised_by.clone(),
+        authorisation_note: e.authorisation_note.clone(),
+        starts_ms: e.starts_ms,
+        ends_ms: e.ends_ms,
+        intrusive: e.intrusive.clone(),
+        created_ms: e.created_ms,
+        state: match e.state {
+            netsec_assess::EngagementState::Active => p::EngagementState::Active,
+            netsec_assess::EngagementState::Closed => p::EngagementState::Closed,
+        },
+    }
+}
+
+/// A stored assessment finding as the protocol shows it.
+pub fn assess_finding(s: &netsec_assess::StoredFinding) -> p::ProtoFinding {
+    use netsec_assess::cvedb::r#match::Confidence as C;
+    let f = &s.finding;
+    p::ProtoFinding {
+        check_id: f.check_id.clone(),
+        port: f.port,
+        severity: f.severity,
+        title: f.title.clone(),
+        evidence: f.evidence.clone(),
+        remediation: f.remediation.clone(),
+        device_ip: f.device_ip.clone(),
+        device_mac: f.device_mac.clone(),
+        cve_id: f.cve_id.clone(),
+        cvss: f.cvss,
+        kev: f.kev,
+        confidence: match f.confidence {
+            C::Potential => p::Confidence::Potential,
+            C::Likely => p::Confidence::Likely,
+            C::Confirmed => p::Confidence::Confirmed,
+        },
+        state: s.state.clone(),
+        first_seen_ms: s.first_seen_ms,
+        last_seen_ms: s.last_seen_ms,
+        sources: f.sources.clone(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

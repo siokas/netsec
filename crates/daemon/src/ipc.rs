@@ -6,6 +6,7 @@
 //! complete within 2 s, requests are rate limited, and every request is
 //! validated before it reaches the hub.
 
+use crate::assess::AssessHandle;
 use crate::devices::DevicesHandle;
 use crate::dns::DnsHandle;
 use crate::frames::fit_flows_snapshot;
@@ -74,6 +75,7 @@ pub async fn serve(
     hub: HubHandle,
     devices: DevicesHandle,
     dns: DnsHandle,
+    assess: AssessHandle,
 ) {
     let slots = Arc::new(Semaphore::new(cfg.max_clients));
     loop {
@@ -105,9 +107,10 @@ pub async fn serve(
         let hub = hub.clone();
         let devices = devices.clone();
         let dns = dns.clone();
+        let assess = assess.clone();
         tokio::spawn(async move {
             let started = Instant::now();
-            match session(stream, hub, devices, dns).await {
+            match session(stream, hub, devices, dns, assess).await {
                 Ok(()) => tracing::info!(
                     uid,
                     secs = started.elapsed().as_secs(),
@@ -258,6 +261,7 @@ async fn snapshot(
     hub: &HubHandle,
     devices: &DevicesHandle,
     dns: &DnsHandle,
+    assess: &AssessHandle,
     topic: Topic,
     id: Option<u64>,
 ) -> anyhow::Result<()> {
@@ -323,8 +327,13 @@ async fn snapshot(
                 .await;
             send_msg(conn, &reply).await
         }
-        // Pushed by the assess actor (Task 9); nothing to send yet.
-        Topic::Assess => Ok(()),
+        // The CVE database status and any run in progress; updates are pushed by the assess actor.
+        Topic::Assess => {
+            for m in assess.snapshot(id).await {
+                send_msg(conn, &m).await?;
+            }
+            Ok(())
+        }
     }
 }
 
@@ -333,6 +342,7 @@ async fn session(
     hub: HubHandle,
     devices: DevicesHandle,
     dns: DnsHandle,
+    assess: AssessHandle,
 ) -> anyhow::Result<()> {
     let mut conn = Framed::new(stream, codec());
     handshake(&mut conn).await?;
@@ -365,14 +375,14 @@ async fn session(
                         continue;
                     }
                 };
-                handle(&mut conn, &hub, &devices, &dns, &mut topics, msg).await?;
+                handle(&mut conn, &hub, &devices, &dns, &assess, &mut topics, msg).await?;
             }
             ev = events.recv() => match ev {
                 Ok(ev) => if topics.contains(&ev.topic) { send(&mut conn, ev.payload).await? },
                 Err(broadcast::error::RecvError::Lagged(n)) => {
                     tracing::debug!(missed = n, "client lagging; resending snapshots");
                     for t in topics.clone() {
-                        snapshot(&mut conn, &hub, &devices, &dns, t, None).await?;
+                        snapshot(&mut conn, &hub, &devices, &dns, &assess, t, None).await?;
                     }
                 }
                 Err(broadcast::error::RecvError::Closed) => return Ok(()),
@@ -386,6 +396,7 @@ async fn handle(
     hub: &HubHandle,
     devices: &DevicesHandle,
     dns: &DnsHandle,
+    assess: &AssessHandle,
     topics: &mut HashSet<Topic>,
     msg: ClientMessage,
 ) -> anyhow::Result<()> {
@@ -401,7 +412,7 @@ async fn handle(
         ClientMessage::Subscribe(s) => {
             for t in s.topics {
                 if topics.insert(t) {
-                    snapshot(conn, hub, devices, dns, t, id).await?;
+                    snapshot(conn, hub, devices, dns, assess, t, id).await?;
                 }
             }
             Ok(())
@@ -446,7 +457,9 @@ async fn handle(
             .await?;
             send_msg(conn, &ServerMessage::DnsEvents(p::DnsEvents { id, events })).await
         }
-        ClientMessage::GetStatus(_) => snapshot(conn, hub, devices, dns, Topic::Status, id).await,
+        ClientMessage::GetStatus(_) => {
+            snapshot(conn, hub, devices, dns, assess, Topic::Status, id).await
+        }
         ClientMessage::GetTools(_) => {
             let tools = vec![
                 p::ToolInfo {
@@ -479,6 +492,11 @@ async fn handle(
                     name: "Devices (network scan)".into(),
                     enabled: devices.enabled,
                 },
+                p::ToolInfo {
+                    id: "assess".into(),
+                    name: "Vulnerability assessment".into(),
+                    enabled: assess.enabled,
+                },
             ];
             send_msg(conn, &ServerMessage::Tools(p::Tools { id, tools })).await
         }
@@ -502,17 +520,19 @@ async fn handle(
         m @ (ClientMessage::SetResolver(_) | ClientMessage::GetResolver(_)) => {
             send_msg(conn, &dns.call(m).await).await
         }
-        // Phase 6 handlers arrive with the assess actor (Task 9).
-        m => {
-            send_msg(
-                conn,
-                &error(
-                    m.id(),
-                    ErrorCode::Unavailable,
-                    "assessment is not available yet",
-                ),
-            )
-            .await
-        }
+        // Every assessment request is named here, so a new one cannot be silently swallowed.
+        m @ (ClientMessage::ListEngagements(_)
+        | ClientMessage::CreateEngagement(_)
+        | ClientMessage::UpdateEngagement(_)
+        | ClientMessage::CloseEngagement(_)
+        | ClientMessage::SetIntrusive(_)
+        | ClientMessage::StartAssessment(_)
+        | ClientMessage::CancelAssessment(_)
+        | ClientMessage::GetAssessFindings(_)
+        | ClientMessage::AcknowledgeFinding(_)
+        | ClientMessage::UpdateCveDb(_)
+        | ClientMessage::CancelCveUpdate(_)
+        | ClientMessage::GetCveDbStatus(_)
+        | ClientMessage::GetReport(_)) => send_msg(conn, &assess.call(m).await).await,
     }
 }

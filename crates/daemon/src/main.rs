@@ -4,6 +4,7 @@
 //! over a Unix socket. It never executes external commands.
 
 mod alerts;
+mod assess;
 mod attrib;
 mod config;
 mod convert;
@@ -66,6 +67,12 @@ struct Args {
     /// Never run the local DNS resolver (never bind port 53, never touch configd).
     #[arg(long)]
     no_dns: bool,
+    /// Refuse vulnerability assessment runs and CVE updates (engagements stay readable).
+    #[arg(long)]
+    no_assess: bool,
+    /// Override assess.engagements_path (development).
+    #[arg(long)]
+    engagements: Option<PathBuf>,
 }
 
 fn load_config(args: &Args) -> anyhow::Result<Config> {
@@ -84,6 +91,9 @@ fn load_config(args: &Args) -> anyhow::Result<Config> {
     }
     if let Some(i) = &args.inventory {
         cfg.devices.path = std::path::absolute(i)?;
+    }
+    if let Some(e) = &args.engagements {
+        cfg.assess.engagements_path = std::path::absolute(e)?;
     }
     cfg.validate()?;
     Ok(cfg)
@@ -232,6 +242,24 @@ async fn run(cfg: Config, args: Args) -> anyhow::Result<()> {
         dns.servers(),
     );
 
+    // Assessment sends probes: never from a replay, and only when allowed.
+    let assess_allowed = if replaying {
+        Err("replay mode".to_string())
+    } else if args.no_assess {
+        Err("started with --no-assess".to_string())
+    } else if !cfg.assess.enabled {
+        Err("assess.enabled = false".to_string())
+    } else {
+        Ok(())
+    };
+    let (assess, assess_task) = assess::start(
+        &cfg.assess,
+        assess_allowed,
+        devices.clone(),
+        handle.clone(),
+        std::sync::Arc::new(netsec_scan::SystemEnv),
+    );
+
     let socket_path = server_cfg.path.clone();
     let server = tokio::spawn(ipc::serve(
         listener,
@@ -239,6 +267,7 @@ async fn run(cfg: Config, args: Args) -> anyhow::Result<()> {
         handle,
         devices.clone(),
         dns.clone(),
+        assess.clone(),
     ));
 
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -258,6 +287,14 @@ async fn run(cfg: Config, args: Args) -> anyhow::Result<()> {
     }
     server.abort();
     ipc::remove_socket(&socket_path);
+    // A running assessment stops first (it reads the device inventory) and saves its partial result.
+    if tokio::time::timeout(std::time::Duration::from_secs(4), assess.shutdown())
+        .await
+        .is_err()
+    {
+        tracing::warn!("assess actor did not stop in time");
+    }
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), assess_task).await;
     // Stop any scan and save the inventory with the scan marked interrupted.
     if tokio::time::timeout(std::time::Duration::from_secs(3), devices.shutdown())
         .await

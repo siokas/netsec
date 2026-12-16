@@ -104,7 +104,7 @@ For resolver events `server` is `{ip: "127.0.0.1", port: 53}`.
 
 ### Assessment (Phase 6, still protocol 1)
 
-Vulnerability assessment is additive: nothing in v1 changed. The capability string is `assess` and the topic is `assess`; clients check `welcome.capabilities`. Until the daemon implements the handlers, every request below replies `error` `unavailable`.
+Vulnerability assessment is additive: nothing in v1 changed. The capability string is `assess` and the topic is `assess`; clients check `welcome.capabilities`. The daemon enforces the engagement gate itself: scope, window, opt-in and the live network are checked per target, never taken from the client. With `--no-assess`, in replay mode or with `assess.enabled = false`, `start_assessment`, `update_cve_db` and the engagement edits reply `unavailable`. `get_report` returns the HTML in the reply (one frame; an oversized audit appendix is trimmed, and an `internal` error is returned if it still does not fit). A run stopped because the Mac left the network pushes an `error` `network_changed` on the `assess` topic, then `assessment_status` `cancelled`.
 
 | Client → daemon | Notes |
 |---|---|

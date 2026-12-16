@@ -14,6 +14,7 @@ netsec-enforce-pf.workspace = true
 netsec-procmap.workspace = true
 netsec-scan.workspace = true
 netsec-dns.workspace = true
+netsec-assess.workspace = true
 pcap.workspace = true
 serde.workspace = true
 serde_json.workspace = true

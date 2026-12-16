@@ -16,6 +16,7 @@ pub struct Config {
     pub scan: ScanSection,
     pub devices: DevicesConfig,
     pub dns: DnsConfig,
+    pub assess: AssessConfig,
 }
 
 /// The local DNS resolver. Whether it is on is the user's saved choice
@@ -93,6 +94,65 @@ impl DevicesConfig {
         );
         cfg.dns_servers = dns;
         cfg
+    }
+}
+
+/// Vulnerability assessment (the `assess` actor). The engagement gate is
+/// enforced by the daemon; `nvd_api_key` is a credential: it is never logged,
+/// echoed in a status or written to a report.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct AssessConfig {
+    pub enabled: bool,
+    pub engagements_path: PathBuf,
+    pub assessments_path: PathBuf,
+    pub cve_db_path: PathBuf,
+    pub audit_path: PathBuf,
+    /// Re-probes (connects) per second during a run.
+    pub rate_per_sec: u32,
+    /// Kept for the configuration surface; checks run one probe at a time.
+    pub max_in_flight: usize,
+    pub connect_timeout_ms: u64,
+    /// Optional; raises the NVD update rate. Empty means none.
+    pub nvd_api_key: String,
+}
+
+impl Default for AssessConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            engagements_path: "/usr/local/etc/netsec/engagements.json".into(),
+            assessments_path: "/usr/local/etc/netsec/assessments.json".into(),
+            cve_db_path: "/usr/local/etc/netsec/cve.db".into(),
+            audit_path: "/usr/local/var/netsec/assess-audit.log".into(),
+            rate_per_sec: 20,
+            max_in_flight: 64,
+            connect_timeout_ms: 3000,
+            nvd_api_key: String::new(),
+        }
+    }
+}
+
+impl std::fmt::Debug for AssessConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AssessConfig")
+            .field("enabled", &self.enabled)
+            .field("engagements_path", &self.engagements_path)
+            .field("assessments_path", &self.assessments_path)
+            .field("cve_db_path", &self.cve_db_path)
+            .field("audit_path", &self.audit_path)
+            .field("rate_per_sec", &self.rate_per_sec)
+            .field("max_in_flight", &self.max_in_flight)
+            .field("connect_timeout_ms", &self.connect_timeout_ms)
+            .field(
+                "nvd_api_key",
+                &if self.nvd_api_key.is_empty() {
+                    "<unset>"
+                } else {
+                    "<redacted>"
+                },
+            )
+            .finish()
     }
 }
 
@@ -358,6 +418,31 @@ impl Config {
             "devices.connect_timeout_ms must be 200..=10000"
         );
         anyhow::ensure!(dv.path.is_absolute(), "devices.path must be absolute");
+        let a = &self.assess;
+        for (n, p) in [
+            ("engagements_path", &a.engagements_path),
+            ("assessments_path", &a.assessments_path),
+            ("cve_db_path", &a.cve_db_path),
+            ("audit_path", &a.audit_path),
+        ] {
+            anyhow::ensure!(p.is_absolute(), "assess.{n} must be absolute");
+        }
+        anyhow::ensure!(
+            (1..=500).contains(&a.rate_per_sec),
+            "assess.rate_per_sec must be 1..=500"
+        );
+        anyhow::ensure!(
+            (1..=256).contains(&a.max_in_flight),
+            "assess.max_in_flight must be 1..=256"
+        );
+        anyhow::ensure!(
+            (200..=10_000).contains(&a.connect_timeout_ms),
+            "assess.connect_timeout_ms must be 200..=10000"
+        );
+        anyhow::ensure!(
+            a.nvd_api_key.len() <= 128 && a.nvd_api_key.chars().all(|c| c.is_ascii_graphic()),
+            "assess.nvd_api_key must be at most 128 printable characters"
+        );
         let dn = &self.dns;
         anyhow::ensure!(
             (1..=4096).contains(&dn.max_in_flight),
@@ -415,6 +500,15 @@ mod tests {
         assert_eq!(cfg.dns.log_len, d.log_len);
         assert_eq!(cfg.dns.state_path, d.state_path);
         assert_eq!(cfg.dns.marker_path, d.marker_path);
+        let d = AssessConfig::default();
+        assert!(text.contains("[assess]"));
+        assert_eq!(cfg.assess.enabled, d.enabled);
+        assert_eq!(cfg.assess.engagements_path, d.engagements_path);
+        assert_eq!(cfg.assess.assessments_path, d.assessments_path);
+        assert_eq!(cfg.assess.cve_db_path, d.cve_db_path);
+        assert_eq!(cfg.assess.audit_path, d.audit_path);
+        assert_eq!(cfg.assess.rate_per_sec, d.rate_per_sec);
+        assert!(cfg.assess.nvd_api_key.is_empty());
     }
 
     #[test]
@@ -449,6 +543,49 @@ mod tests {
         let j = cfg.devices.job_config(std::sync::Arc::new(Vec::new));
         assert_eq!(j.limits.per_host, 4);
         assert_eq!(j.max_hosts, 4096);
+    }
+
+    #[test]
+    fn assess_defaults_limits_and_secret() {
+        let cfg: Config = toml::from_str("").unwrap();
+        let a = &cfg.assess;
+        assert!(a.enabled);
+        assert_eq!(a.rate_per_sec, 20);
+        assert_eq!(a.max_in_flight, 64);
+        assert_eq!(a.connect_timeout_ms, 3000);
+        assert_eq!(
+            a.engagements_path,
+            PathBuf::from("/usr/local/etc/netsec/engagements.json")
+        );
+        assert_eq!(
+            a.audit_path,
+            PathBuf::from("/usr/local/var/netsec/assess-audit.log")
+        );
+        assert!(a.nvd_api_key.is_empty());
+        cfg.validate().unwrap();
+        for bad in [
+            "engagements_path = \"e.json\"",
+            "assessments_path = \"a.json\"",
+            "cve_db_path = \"cve.db\"",
+            "audit_path = \"audit.log\"",
+            "rate_per_sec = 0",
+            "rate_per_sec = 501",
+            "max_in_flight = 0",
+            "max_in_flight = 257",
+            "connect_timeout_ms = 199",
+            "connect_timeout_ms = 10001",
+            "nvd_api_key = \"has space\"",
+        ] {
+            let cfg: Config = toml::from_str(&format!("[assess]\n{bad}")).unwrap();
+            assert!(cfg.validate().is_err(), "{bad} accepted");
+        }
+        assert!(toml::from_str::<Config>("[assess]\nports = [22]").is_err());
+        // The key never shows in Debug output of the config.
+        let cfg: Config = toml::from_str("[assess]\nnvd_api_key = \"SECRET-KEY-VALUE\"").unwrap();
+        cfg.validate().unwrap();
+        let shown = format!("{cfg:?} {:?}", cfg.assess);
+        assert!(!shown.contains("SECRET-KEY-VALUE"));
+        assert!(shown.contains("<redacted>"));
     }
 
     #[test]

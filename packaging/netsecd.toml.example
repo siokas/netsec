@@ -77,3 +77,21 @@ state_path = "/usr/local/etc/netsec/resolver.json"
 # Present while the resolver is on. Left behind by a crash or power loss, it
 # makes the next start raise a "DNS protection was off" alert.
 marker_path = "/usr/local/var/netsec/resolver.marker"
+
+[assess]
+# Vulnerability assessment: engagements (the authorisation record), the local
+# CVE database and assessment runs. Active checks only run inside an active
+# engagement's scope and window, on the network the inventory was taken on.
+# false (or --no-assess, or replay mode): runs and CVE updates are refused.
+enabled = true
+engagements_path = "/usr/local/etc/netsec/engagements.json"
+assessments_path = "/usr/local/etc/netsec/assessments.json"
+cve_db_path = "/usr/local/etc/netsec/cve.db"
+# Append-only record of what each check inspected or sent.
+audit_path = "/usr/local/var/netsec/assess-audit.log"
+rate_per_sec = 20          # re-probes per second (1..=500)
+max_in_flight = 64         # 1..=256
+connect_timeout_ms = 3000  # 200..=10000
+# Optional NVD API key: raises the CVE update rate. A credential: never
+# logged and never shown by the daemon. Leave unset to update without one.
+# nvd_api_key = ""

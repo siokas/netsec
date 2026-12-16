@@ -1,0 +1,2454 @@
+//! The assess actor (spec §5, §6, §7): one task that owns the engagements,
+//! the stored assessments and the CVE database path, answers the assessment
+//! requests, runs at most one assessment or one CVE update at a time, and
+//! pushes progress on the `assess` topic.
+//!
+//! Safety: the authorisation gate is enforced here, in the root daemon, with
+//! LIVE data. A run starts only when the Mac is attached to a network that
+//! overlaps the engagement's scope, the default gateway answers ARP (its MAC
+//! is the network identity, `<cidr>@<gateway mac>`), and the Phase 3
+//! inventory holds that very network. Every check is then gated per target
+//! by `netsec_assess::gate` with a `NetworkContext` built from the live
+//! attachment, and the attachment is re-checked about once a second: a change
+//! cancels the run and raises `network_changed`. Nothing about scope or
+//! attachment is taken from the client.
+//!
+//! Threading: `CveStore` is `!Sync`, so the assessment future is `!Send` and
+//! cannot go through `tokio::spawn`. A run (and a CVE update) therefore owns a
+//! dedicated OS thread with its own current-thread runtime and opens its own
+//! store connection there; the actor never holds a store across an await.
+//!
+//! Secrets: the NVD API key is handed straight to the feed fetch. It is never
+//! logged, echoed in a reply or push, or written to a report; requests are
+//! never formatted into log lines.
+//!
+//! Reports: `get_report` returns the HTML as a reply, built in memory. The
+//! daemon never writes a client-chosen path (nor a temp file). A report larger
+//! than one frame is shrunk by trimming the audit appendix; if it still does
+//! not fit, the reply is an `internal` error.
+
+use crate::config::AssessConfig;
+use crate::convert;
+use crate::frames::{FRAME_BUDGET, encoded_len};
+use crate::hub::{Event, HubHandle};
+use crate::inventory::{mac_str, network_key};
+use futures::future::{BoxFuture, LocalBoxFuture};
+use netsec_assess::checks::ScanConnector;
+use netsec_assess::cvedb::nvd::{self, UpdateProgress, UpdateSummary};
+use netsec_assess::cvedb::{Counts, CveStore};
+use netsec_assess::{
+    AssessError, Assessment, Assessments, AuditLog, Check, Connector, Engagement, EngagementState,
+    Engagements, NetworkContext, RunProgress, builtin_checks, render_report,
+    run_assessment_detailed,
+};
+use netsec_proto::v1::{self as p, ClientMessage, DeviceDetail, ErrorCode, ServerMessage, Topic};
+use netsec_scan::job::Env;
+use netsec_scan::target::{Attached, Ipv4Net};
+use std::collections::HashMap;
+use std::future::Future;
+use std::net::{IpAddr, Ipv4Addr};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+use tokio::sync::mpsc;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+const OFF: &str = "assessment is off";
+/// An inventory scanned longer ago than this is reported as stale.
+const STALE_MS: i64 = 24 * 60 * 60 * 1000;
+/// How long the gateway gets to answer ARP when a run starts.
+const GATEWAY_ARP_TIMEOUT: Duration = Duration::from_secs(3);
+/// Live attachment re-check while a run is active.
+const NET_POLL: Duration = Duration::from_secs(1);
+/// Evidence is cut to this when a findings reply would not fit in a frame.
+const EVIDENCE_SHORT: usize = 512;
+
+/// Fetches Devices-tool data (`get_networks`, `get_devices`, `get_device`).
+pub type DeviceSource =
+    Arc<dyn Fn(ClientMessage) -> BoxFuture<'static, ServerMessage> + Send + Sync>;
+pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
+
+/// What a CVE update job is given. Deliberately no `Debug`: it carries the key.
+pub struct UpdateArgs {
+    pub path: PathBuf,
+    pub nvd_key: Option<String>,
+    pub progress: Arc<dyn Fn(UpdateProgress) + Send + Sync>,
+    pub cancel: CancellationToken,
+}
+
+/// Runs a CVE update on the job's own thread (the future need not be `Send`).
+/// Production uses the NVD/KEV feeds; tests supply a canned one (no network).
+pub type Updater = Arc<
+    dyn Fn(UpdateArgs) -> LocalBoxFuture<'static, Result<UpdateSummary, AssessError>> + Send + Sync,
+>;
+
+pub fn real_updater() -> Updater {
+    Arc::new(|a: UpdateArgs| {
+        Box::pin(async move {
+            let mut store = CveStore::open(&a.path)?;
+            nvd::update_default(&mut store, a.nvd_key.as_deref(), &*a.progress, &a.cancel).await
+        })
+    })
+}
+
+/// Everything the actor touches outside itself, injectable for tests.
+pub struct Seams {
+    /// Live interfaces, default gateway and ARP.
+    pub env: Arc<dyn Env>,
+    pub devices: DeviceSource,
+    pub connector: Arc<dyn Connector>,
+    pub now: Clock,
+    pub updater: Updater,
+    /// Live attachment re-check period during a run.
+    pub net_poll: Duration,
+}
+
+pub enum Req {
+    Call {
+        msg: ClientMessage,
+        reply: oneshot::Sender<ServerMessage>,
+    },
+    /// What a new `assess` subscriber is sent first.
+    Snapshot {
+        id: Option<u64>,
+        reply: oneshot::Sender<Vec<ServerMessage>>,
+    },
+    /// Cancels any job and waits briefly for it to save. Replies when done.
+    Shutdown { reply: oneshot::Sender<()> },
+}
+
+#[derive(Clone)]
+pub struct AssessHandle {
+    tx: mpsc::Sender<Req>,
+    /// Runs and CVE updates are allowed (reported by `get_tools`).
+    pub enabled: bool,
+}
+
+fn error(id: Option<u64>, code: ErrorCode, message: impl Into<String>) -> ServerMessage {
+    ServerMessage::Error(p::ErrorMsg {
+        id,
+        code,
+        message: message.into(),
+    })
+}
+
+impl AssessHandle {
+    pub async fn call(&self, msg: ClientMessage) -> ServerMessage {
+        let id = msg.id();
+        let (reply, rx) = oneshot::channel();
+        if self.tx.send(Req::Call { msg, reply }).await.is_err() {
+            return error(id, ErrorCode::Unavailable, "assessment stopped");
+        }
+        rx.await
+            .unwrap_or_else(|_| error(id, ErrorCode::Internal, "assessment stopped"))
+    }
+
+    /// The messages a new subscriber to the `assess` topic gets first.
+    pub async fn snapshot(&self, id: Option<u64>) -> Vec<ServerMessage> {
+        let (reply, rx) = oneshot::channel();
+        if self.tx.send(Req::Snapshot { id, reply }).await.is_err() {
+            return Vec::new();
+        }
+        rx.await.unwrap_or_default()
+    }
+
+    pub async fn shutdown(&self) {
+        let (reply, rx) = oneshot::channel();
+        if self.tx.send(Req::Shutdown { reply }).await.is_ok() {
+            let _ = rx.await;
+        }
+    }
+}
+
+fn now_ms() -> i64 {
+    netsec_core::Timestamp::now().as_millis()
+}
+
+/// Starts the actor on the real system. `allowed` is `Err(why)` when runs and
+/// CVE updates are refused (replay, `--no-assess`, `assess.enabled = false`).
+pub fn start(
+    cfg: &AssessConfig,
+    allowed: Result<(), String>,
+    devices: crate::devices::DevicesHandle,
+    hub: HubHandle,
+    env: Arc<dyn Env>,
+) -> (AssessHandle, JoinHandle<()>) {
+    let source: DeviceSource = Arc::new(move |m| {
+        let devices = devices.clone();
+        Box::pin(async move { devices.call(m).await })
+    });
+    let connector: Arc<dyn Connector> = Arc::new(PacedConnector::new(
+        Arc::new(ScanConnector),
+        cfg.rate_per_sec,
+        Duration::from_millis(cfg.connect_timeout_ms),
+    ));
+    start_with(
+        cfg,
+        allowed,
+        hub,
+        Seams {
+            env,
+            devices: source,
+            connector,
+            now: Arc::new(now_ms),
+            updater: real_updater(),
+            net_poll: NET_POLL,
+        },
+    )
+}
+
+pub fn start_with(
+    cfg: &AssessConfig,
+    allowed: Result<(), String>,
+    hub: HubHandle,
+    seams: Seams,
+) -> (AssessHandle, JoinHandle<()>) {
+    let mut allowed = allowed;
+    if let Err(why) = &allowed {
+        tracing::info!(reason = %why, "assessment is off");
+    }
+    // A damaged file is never replaced: fail closed and leave it for the user.
+    let engs = match Engagements::load(&cfg.engagements_path) {
+        Ok(e) => e,
+        Err(e) => {
+            tracing::error!(error = %e, path = %cfg.engagements_path.display(), "cannot read engagements; assessment is off");
+            allowed = Err("engagements file is unreadable".into());
+            Engagements::default()
+        }
+    };
+    let assessments = match Assessments::load(&cfg.assessments_path) {
+        Ok(a) => a,
+        Err(e) => {
+            tracing::error!(error = %e, path = %cfg.assessments_path.display(), "cannot read assessments; assessment is off");
+            allowed = Err("assessments file is unreadable".into());
+            Assessments::default()
+        }
+    };
+    let (tx, rx) = mpsc::channel(32);
+    let (jobs_tx, jobs_rx) = mpsc::unbounded_channel();
+    let handle = AssessHandle {
+        tx,
+        enabled: allowed.is_ok(),
+    };
+    let nvd_key = (!cfg.nvd_api_key.is_empty()).then(|| cfg.nvd_api_key.clone());
+    let actor = Actor {
+        allowed,
+        engagements_path: cfg.engagements_path.clone(),
+        assessments_path: cfg.assessments_path.clone(),
+        cve_path: cfg.cve_db_path.clone(),
+        audit: AuditLog::new(cfg.audit_path.clone()),
+        nvd_key,
+        engs,
+        assessments,
+        hub,
+        seams,
+        checks: builtin_checks(),
+        jobs_tx,
+        run: None,
+        upd: None,
+        last_note: None,
+        counts: CveInfo::default(),
+        inventory_ms: HashMap::new(),
+    };
+    (handle, tokio::spawn(actor.run(rx, jobs_rx)))
+}
+
+// ---- paced connector -------------------------------------------------------
+
+/// Spaces re-probes at `rate_per_sec` and bounds each one by a timeout.
+pub struct PacedConnector {
+    inner: Arc<dyn Connector>,
+    interval: Duration,
+    timeout: Duration,
+    next: Mutex<Instant>,
+}
+
+impl PacedConnector {
+    pub fn new(inner: Arc<dyn Connector>, rate_per_sec: u32, timeout: Duration) -> Self {
+        Self {
+            inner,
+            interval: Duration::from_secs(1) / rate_per_sec.max(1),
+            timeout,
+            next: Mutex::new(Instant::now()),
+        }
+    }
+
+    fn slot(&self) -> Instant {
+        let mut next = self.next.lock().unwrap_or_else(|e| e.into_inner());
+        let at = (*next).max(Instant::now());
+        *next = at + self.interval;
+        at
+    }
+}
+
+impl Connector for PacedConnector {
+    fn get<'a>(&'a self, ip: IpAddr, port: u16, path: &'a str) -> BoxFuture<'a, Vec<u8>> {
+        let at = self.slot();
+        Box::pin(async move {
+            tokio::time::sleep_until(at).await;
+            tokio::time::timeout(self.timeout, self.inner.get(ip, port, path))
+                .await
+                .unwrap_or_default()
+        })
+    }
+
+    fn banner<'a>(&'a self, ip: IpAddr, port: u16) -> BoxFuture<'a, Vec<u8>> {
+        let at = self.slot();
+        Box::pin(async move {
+            tokio::time::sleep_until(at).await;
+            tokio::time::timeout(self.timeout, self.inner.banner(ip, port))
+                .await
+                .unwrap_or_default()
+        })
+    }
+}
+
+// ---- jobs ------------------------------------------------------------------
+
+/// Messages from a job thread to the actor.
+enum JobMsg {
+    Run(RunProgress),
+    RunDone(RunOutcome),
+    Update(UpdateProgress),
+    UpdateDone(Result<UpdateSummary, AssessError>),
+    /// The job thread ended without reporting (panic or no runtime).
+    Crashed {
+        run: bool,
+    },
+}
+
+struct RunOutcome {
+    result: Result<Assessment, String>,
+    /// The live attachment changed while running.
+    network_changed: bool,
+}
+
+/// Reports a crash if a job thread unwinds before it could report.
+struct CrashGuard {
+    tx: mpsc::UnboundedSender<JobMsg>,
+    run: bool,
+    armed: bool,
+}
+
+impl Drop for CrashGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.tx.send(JobMsg::Crashed { run: self.run });
+        }
+    }
+}
+
+/// Runs `make()`'s future on a new OS thread with its own current-thread
+/// runtime. The future may be `!Send`; only `make` must be.
+fn spawn_local_job<F, Fut>(name: &str, make: F) -> std::io::Result<()>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = ()>,
+{
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    tracing::error!(error = %e, "cannot start a job runtime");
+                    return;
+                }
+            };
+            rt.block_on(make());
+        })
+        .map(|_| ())
+}
+
+struct RunJob {
+    engagement_id: String,
+    cancel: CancellationToken,
+    done: u32,
+    total: u32,
+    findings: u32,
+}
+
+struct UpdateJob {
+    cancel: CancellationToken,
+    progress: String,
+}
+
+#[derive(Default, Clone, Copy)]
+struct CveInfo {
+    cves: u64,
+    kev: u64,
+    nvd_ts: Option<i64>,
+    kev_ts: Option<i64>,
+}
+
+/// The live network a run is allowed on.
+struct Live {
+    att: Attached,
+    gw_ip: Ipv4Addr,
+    ctx: NetworkContext,
+}
+
+/// The attachment a run started on is unchanged (an unreadable listing counts as unchanged,
+/// like the scan job).
+fn same_network(env: &dyn Env, att: &Attached, gw: Ipv4Addr) -> bool {
+    let Some(list) = env.attached_listing() else {
+        return true;
+    };
+    list.iter()
+        .any(|a| a.iface == att.iface && a.net == att.net && a.addr == att.addr)
+        && env.gateway(&att.iface) == Some(gw)
+}
+
+async fn watch_network(
+    env: Arc<dyn Env>,
+    att: Attached,
+    gw: Ipv4Addr,
+    every: Duration,
+    changed: Arc<AtomicBool>,
+    cancel: CancellationToken,
+) -> std::convert::Infallible {
+    let mut tick = tokio::time::interval(every);
+    tick.tick().await;
+    loop {
+        tick.tick().await;
+        if !same_network(env.as_ref(), &att, gw) {
+            changed.store(true, Ordering::SeqCst);
+            cancel.cancel();
+            // The run notices the cancel and ends; this watcher just stops.
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+struct RunInput {
+    eng: Engagement,
+    devices: Vec<DeviceDetail>,
+    live: Live,
+    inv_key: String,
+    existing: Option<Assessment>,
+    cve_path: PathBuf,
+    audit: AuditLog,
+    env: Arc<dyn Env>,
+    connector: Arc<dyn Connector>,
+    now: Clock,
+    net_poll: Duration,
+    cancel: CancellationToken,
+    tx: mpsc::UnboundedSender<JobMsg>,
+}
+
+/// The assessment, on its job thread. The store is opened here and never leaves.
+async fn run_job(i: RunInput) -> RunOutcome {
+    let store = match CveStore::open(&i.cve_path) {
+        Ok(s) => s,
+        Err(e) => {
+            return RunOutcome {
+                result: Err(format!("cannot open the CVE database: {e}")),
+                network_changed: false,
+            };
+        }
+    };
+    let checks = builtin_checks();
+    let changed = Arc::new(AtomicBool::new(false));
+    let watch = watch_network(
+        Arc::clone(&i.env),
+        i.live.att.clone(),
+        i.live.gw_ip,
+        i.net_poll,
+        Arc::clone(&changed),
+        i.cancel.clone(),
+    );
+    let tx = i.tx.clone();
+    let progress = move |p: RunProgress| {
+        let _ = tx.send(JobMsg::Run(p));
+    };
+    let run = run_assessment_detailed(
+        i.devices,
+        &checks,
+        &i.eng,
+        Some(&i.live.ctx),
+        &i.inv_key,
+        &store,
+        i.connector.as_ref(),
+        &i.audit,
+        &*i.now,
+        &progress,
+        &i.cancel,
+        i.existing.as_ref(),
+    );
+    let (assessment, summary) = tokio::select! {
+        r = run => r,
+        never = watch => match never {},
+    };
+    tracing::info!(
+        engagement = %i.eng.id,
+        ran = summary.ran.values().sum::<usize>(),
+        skipped_by_gate = summary.skipped.values().sum::<usize>(),
+        "assessment run ended"
+    );
+    RunOutcome {
+        result: Ok(assessment),
+        network_changed: changed.load(Ordering::SeqCst),
+    }
+}
+
+// ---- actor -----------------------------------------------------------------
+
+struct Actor {
+    allowed: Result<(), String>,
+    engagements_path: PathBuf,
+    assessments_path: PathBuf,
+    cve_path: PathBuf,
+    audit: AuditLog,
+    /// From `[assess] nvd_api_key`. Never logged or shown.
+    nvd_key: Option<String>,
+    engs: Engagements,
+    assessments: Assessments,
+    hub: HubHandle,
+    seams: Seams,
+    checks: Vec<Box<dyn Check>>,
+    jobs_tx: mpsc::UnboundedSender<JobMsg>,
+    run: Option<RunJob>,
+    upd: Option<UpdateJob>,
+    /// How the last CVE update ended, if it did not succeed.
+    last_note: Option<String>,
+    counts: CveInfo,
+    /// When the inventory a run used was last scanned, per engagement.
+    inventory_ms: HashMap<String, i64>,
+}
+
+fn to_u32(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+/// Private IPv4 networks only (10/8, 172.16/12, 192.168/16).
+fn parse_scope(items: &[String]) -> Result<Vec<Ipv4Net>, String> {
+    const PRIVATE: [&str; 3] = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"];
+    if items.is_empty() {
+        return Err("the scope needs at least one network".into());
+    }
+    let mut out = Vec::new();
+    for s in items {
+        let n: Ipv4Net = s
+            .parse()
+            .map_err(|_| format!("{s:?} is not an IPv4 network (a.b.c.d/n)"))?;
+        let private = PRIVATE
+            .iter()
+            .filter_map(|b| b.parse::<Ipv4Net>().ok())
+            .any(|b| b.contains_net(&n));
+        if !private {
+            return Err(format!(
+                "{s} is not a private network (10.x, 172.16-31.x, 192.168.x)"
+            ));
+        }
+        out.push(n);
+    }
+    Ok(out)
+}
+
+/// `id` is a check id (`verify.banner`) or a family (`verify`).
+fn known_check(id: &str, checks: &[Box<dyn Check>]) -> bool {
+    checks
+        .iter()
+        .any(|c| c.id() == id || (c.id().contains('.') && c.id().split('.').next() == Some(id)))
+}
+
+fn db_counts(path: &Path) -> CveInfo {
+    if !path.exists() {
+        return CveInfo::default();
+    }
+    let Ok(store) = CveStore::open(path) else {
+        return CveInfo::default();
+    };
+    let Counts { cves, kev } = store.counts().unwrap_or(Counts { cves: 0, kev: 0 });
+    let ts = |k: &str| {
+        store
+            .meta_get(k)
+            .ok()
+            .flatten()
+            .and_then(|v| v.parse::<i64>().ok())
+    };
+    CveInfo {
+        cves,
+        kev,
+        nvd_ts: ts(nvd::META_NVD_TS),
+        kev_ts: ts(nvd::META_KEV_TS),
+    }
+}
+
+/// Fits a findings list in one frame: evidence is shortened first, then the
+/// lowest-severity findings (the list is sorted most severe first) are dropped.
+fn fit_findings(mut r: p::AssessFindings) -> p::AssessFindings {
+    let fits =
+        |r: &p::AssessFindings| encoded_len(&ServerMessage::Findings(r.clone())) <= FRAME_BUDGET;
+    if fits(&r) {
+        return r;
+    }
+    for f in &mut r.items {
+        if f.evidence.len() > EVIDENCE_SHORT {
+            let mut cut = EVIDENCE_SHORT;
+            while !f.evidence.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            f.evidence.truncate(cut);
+        }
+    }
+    let total = r.items.len();
+    while !fits(&r) && !r.items.is_empty() {
+        let keep = r.items.len() * 7 / 8;
+        r.items.truncate(keep);
+    }
+    if r.items.len() < total {
+        tracing::warn!(engagement = %r.engagement_id, total, sent = r.items.len(), "findings too large for one frame; truncated");
+    }
+    r
+}
+
+impl Actor {
+    async fn run(
+        mut self,
+        mut reqs: mpsc::Receiver<Req>,
+        mut jobs: mpsc::UnboundedReceiver<JobMsg>,
+    ) {
+        self.counts = db_counts(&self.cve_path);
+        loop {
+            tokio::select! {
+                biased;
+                r = reqs.recv() => match r {
+                    Some(Req::Call { msg, reply }) => {
+                        let m = self.call(msg).await;
+                        let _ = reply.send(m);
+                    }
+                    Some(Req::Snapshot { id, reply }) => {
+                        let _ = reply.send(self.snapshot(id));
+                    }
+                    Some(Req::Shutdown { reply }) => {
+                        self.shutdown(&mut jobs).await;
+                        let _ = reply.send(());
+                        break;
+                    }
+                    None => {
+                        self.shutdown(&mut jobs).await;
+                        break;
+                    }
+                },
+                Some(m) = jobs.recv() => self.on_job(m),
+            }
+        }
+        tracing::info!("assess actor stopped");
+    }
+
+    /// Cancels the jobs and gives a running assessment a moment to save its partial result.
+    async fn shutdown(&mut self, jobs: &mut mpsc::UnboundedReceiver<JobMsg>) {
+        if let Some(r) = &self.run {
+            r.cancel.cancel();
+        }
+        if let Some(u) = &self.upd {
+            u.cancel.cancel();
+        }
+        while self.run.is_some() || self.upd.is_some() {
+            match tokio::time::timeout(Duration::from_secs(2), jobs.recv()).await {
+                Ok(Some(m)) => self.on_job(m),
+                _ => break,
+            }
+        }
+    }
+
+    fn publish(&self, msg: &ServerMessage) {
+        if self.hub.events.receiver_count() > 0 {
+            let payload = serde_json::to_vec(msg).expect("server messages always serialize");
+            let _ = self.hub.events.send(Event {
+                topic: Topic::Assess,
+                payload: payload.into(),
+            });
+        }
+    }
+
+    fn run_status(&self, id: Option<u64>, state: &str) -> Option<ServerMessage> {
+        self.run.as_ref().map(|r| {
+            ServerMessage::AssessmentStatus(p::AssessmentStatus {
+                id,
+                engagement_id: r.engagement_id.clone(),
+                state: state.into(),
+                device_done: r.done,
+                device_total: r.total,
+                finding_count: r.findings,
+            })
+        })
+    }
+
+    fn cve_status(&self, id: Option<u64>) -> p::CveDbStatus {
+        // A running update does not re-count the database on every page.
+        let c = if self.upd.is_some() {
+            self.counts
+        } else {
+            db_counts(&self.cve_path)
+        };
+        p::CveDbStatus {
+            id,
+            cves: c.cves,
+            kev: c.kev,
+            nvd_last_ms: c.nvd_ts,
+            kev_last_ms: c.kev_ts,
+            updating: self.upd.is_some(),
+            progress: self
+                .upd
+                .as_ref()
+                .map(|u| u.progress.clone())
+                .or_else(|| self.last_note.clone()),
+        }
+    }
+
+    fn snapshot(&self, id: Option<u64>) -> Vec<ServerMessage> {
+        let mut v = vec![ServerMessage::CveDbStatus(self.cve_status(id))];
+        v.extend(self.run_status(id, "running"));
+        v
+    }
+
+    /// The error to reply with when the engagements cannot be written.
+    fn save_engs(&self, id: Option<u64>) -> Option<ServerMessage> {
+        self.engs.save(&self.engagements_path).err().map(|e| {
+            tracing::error!(error = %e, "cannot save engagements");
+            error(id, ErrorCode::Internal, "cannot save engagements")
+        })
+    }
+
+    fn save_assessments(&self) {
+        if let Err(e) = self.assessments.save(&self.assessments_path) {
+            tracing::error!(error = %e, "cannot save assessments");
+        }
+    }
+
+    fn engagements_reply(&self, id: Option<u64>) -> ServerMessage {
+        let mut items: Vec<p::ProtoEngagement> =
+            self.engs.list().iter().map(convert::engagement).collect();
+        items.sort_by_key(|e| std::cmp::Reverse(e.created_ms));
+        ServerMessage::Engagements(p::EngagementsReply { id, items })
+    }
+
+    fn refused(&self, id: Option<u64>) -> Option<ServerMessage> {
+        self.allowed
+            .as_ref()
+            .err()
+            .map(|why| error(id, ErrorCode::Unavailable, format!("{OFF}: {why}")))
+    }
+
+    // ---- requests ----
+
+    /// Every assessment request is listed here: a new variant is a compile error, not a no-op.
+    async fn call(&mut self, msg: ClientMessage) -> ServerMessage {
+        let id = msg.id();
+        match msg {
+            ClientMessage::ListEngagements(_) => self.engagements_reply(id),
+            ClientMessage::CreateEngagement(c) => {
+                if let Some(e) = self.refused(id) {
+                    return e;
+                }
+                self.create_engagement(id, c)
+            }
+            ClientMessage::UpdateEngagement(u) => {
+                if let Some(e) = self.refused(id) {
+                    return e;
+                }
+                self.update_engagement(id, u)
+            }
+            // Closing only ever removes authority, so it works even when runs are off.
+            ClientMessage::CloseEngagement(r) => self.close_engagement(id, &r.engagement_id),
+            ClientMessage::SetIntrusive(s) => {
+                if let Some(e) = self.refused(id) {
+                    return e;
+                }
+                self.set_intrusive(id, s)
+            }
+            ClientMessage::StartAssessment(s) => {
+                if let Some(e) = self.refused(id) {
+                    return e;
+                }
+                self.start_assessment(id, s).await
+            }
+            ClientMessage::CancelAssessment(_) => {
+                // Cancelling a run that is not there is a harmless no-op.
+                if let Some(r) = &self.run {
+                    tracing::info!(engagement = %r.engagement_id, "assessment cancelled by client");
+                    r.cancel.cancel();
+                }
+                ServerMessage::Ok(p::Simple { id })
+            }
+            ClientMessage::GetAssessFindings(r) => self.get_findings(id, &r.engagement_id),
+            ClientMessage::AcknowledgeFinding(a) => self.acknowledge(id, &a),
+            ClientMessage::UpdateCveDb(u) => {
+                if let Some(e) = self.refused(id) {
+                    return e;
+                }
+                self.update_cve(id, u.nvd_api_key)
+            }
+            ClientMessage::CancelCveUpdate(_) => {
+                if let Some(u) = &self.upd {
+                    tracing::info!("CVE update cancelled by client");
+                    u.cancel.cancel();
+                }
+                ServerMessage::Ok(p::Simple { id })
+            }
+            ClientMessage::GetCveDbStatus(_) => ServerMessage::CveDbStatus(self.cve_status(id)),
+            ClientMessage::GetReport(r) => self.get_report(id, &r.engagement_id).await,
+            // The rest belong to other actors; the router never sends them here.
+            ClientMessage::Hello(_)
+            | ClientMessage::Subscribe(_)
+            | ClientMessage::Unsubscribe(_)
+            | ClientMessage::GetFlows(_)
+            | ClientMessage::GetApps(_)
+            | ClientMessage::GetDns(_)
+            | ClientMessage::GetStatus(_)
+            | ClientMessage::GetTools(_)
+            | ClientMessage::Ping(_)
+            | ClientMessage::GetFindings(_)
+            | ClientMessage::AckFindings(_)
+            | ClientMessage::DeleteFindings(_)
+            | ClientMessage::GetRules(_)
+            | ClientMessage::SaveRule(_)
+            | ClientMessage::DeleteRule(_)
+            | ClientMessage::GetNetworks(_)
+            | ClientMessage::StartScan(_)
+            | ClientMessage::CancelScan(_)
+            | ClientMessage::GetDevices(_)
+            | ClientMessage::GetDevice(_)
+            | ClientMessage::ForgetDevice(_)
+            | ClientMessage::RenameNetwork(_)
+            | ClientMessage::SetResolver(_)
+            | ClientMessage::GetResolver(_) => {
+                error(id, ErrorCode::Internal, "not an assessment request")
+            }
+        }
+    }
+
+    fn bad_checks(&self, checks: &[String]) -> Option<String> {
+        checks
+            .iter()
+            .find(|c| !known_check(c, &self.checks))
+            .map(|c| format!("unknown check {c:?}"))
+    }
+
+    fn create_engagement(&mut self, id: Option<u64>, c: p::CreateEngagement) -> ServerMessage {
+        let invalid = |m: String| error(id, ErrorCode::InvalidRequest, m);
+        let scope = match parse_scope(&c.scope) {
+            Ok(s) => s,
+            Err(m) => return invalid(m),
+        };
+        if c.ends_ms <= c.starts_ms {
+            return invalid("the window must end after it starts".into());
+        }
+        if let Some(m) = self.bad_checks(&c.intrusive) {
+            return invalid(m);
+        }
+        let created = (self.seams.now)();
+        let mut eid = format!("eng-{created}");
+        let mut n = 1;
+        while self.engs.get(&eid).is_some() {
+            n += 1;
+            eid = format!("eng-{created}-{n}");
+        }
+        let _ = self.engs.create(
+            eid.clone(),
+            c.client,
+            scope,
+            c.authorised_by,
+            c.note,
+            c.starts_ms,
+            c.ends_ms,
+            created,
+        );
+        if !c.intrusive.is_empty() {
+            self.engs.set_intrusive(&eid, c.intrusive);
+        }
+        tracing::info!(engagement = %eid, "engagement created");
+        if let Some(e) = self.save_engs(id) {
+            return e;
+        }
+        self.engagements_reply(id)
+    }
+
+    fn update_engagement(&mut self, id: Option<u64>, u: p::UpdateEngagement) -> ServerMessage {
+        let invalid = |m: String| error(id, ErrorCode::InvalidRequest, m);
+        let Some(cur) = self.engs.get(&u.engagement_id) else {
+            return error(id, ErrorCode::NotFound, "unknown engagement");
+        };
+        if cur.state != EngagementState::Active {
+            return invalid("the engagement is closed".into());
+        }
+        if self
+            .run
+            .as_ref()
+            .is_some_and(|r| r.engagement_id == u.engagement_id)
+        {
+            return error(id, ErrorCode::Busy, "cancel the running assessment first");
+        }
+        let scope = match u.scope.as_deref().map(parse_scope).transpose() {
+            Ok(s) => s,
+            Err(m) => return invalid(m),
+        };
+        let starts = u.starts_ms.unwrap_or(cur.starts_ms);
+        let ends = u.ends_ms.unwrap_or(cur.ends_ms);
+        if ends <= starts {
+            return invalid("the window must end after it starts".into());
+        }
+        self.engs.update(&u.engagement_id, |e| {
+            if let Some(c) = u.client {
+                e.client = c;
+            }
+            if let Some(s) = scope {
+                e.scope = s;
+            }
+            if let Some(a) = u.authorised_by {
+                e.authorised_by = a;
+            }
+            if let Some(n) = u.note {
+                e.authorisation_note = Some(n);
+            }
+            e.starts_ms = starts;
+            e.ends_ms = ends;
+        });
+        tracing::info!(engagement = %u.engagement_id, "engagement updated");
+        if let Some(e) = self.save_engs(id) {
+            return e;
+        }
+        self.engagements_reply(id)
+    }
+
+    fn close_engagement(&mut self, id: Option<u64>, eid: &str) -> ServerMessage {
+        if !self.engs.close(eid) {
+            return error(id, ErrorCode::NotFound, "unknown engagement");
+        }
+        // A closed engagement authorises nothing: stop its run now.
+        if let Some(r) = self.run.as_ref().filter(|r| r.engagement_id == eid) {
+            r.cancel.cancel();
+        }
+        tracing::info!(engagement = %eid, "engagement closed");
+        if let Some(e) = self.save_engs(id) {
+            return e;
+        }
+        self.engagements_reply(id)
+    }
+
+    fn set_intrusive(&mut self, id: Option<u64>, s: p::SetIntrusive) -> ServerMessage {
+        if let Some(m) = self.bad_checks(&s.checks) {
+            return error(id, ErrorCode::InvalidRequest, m);
+        }
+        match self.engs.get(&s.engagement_id) {
+            None => return error(id, ErrorCode::NotFound, "unknown engagement"),
+            Some(e) if e.state != EngagementState::Active => {
+                return error(id, ErrorCode::InvalidRequest, "the engagement is closed");
+            }
+            Some(_) => {}
+        }
+        if self
+            .run
+            .as_ref()
+            .is_some_and(|r| r.engagement_id == s.engagement_id)
+        {
+            return error(id, ErrorCode::Busy, "cancel the running assessment first");
+        }
+        self.engs.set_intrusive(&s.engagement_id, s.checks);
+        tracing::info!(engagement = %s.engagement_id, "intrusive checks changed");
+        if let Some(e) = self.save_engs(id) {
+            return e;
+        }
+        self.engagements_reply(id)
+    }
+
+    fn get_findings(&self, id: Option<u64>, eid: &str) -> ServerMessage {
+        if self.engs.get(eid).is_none() {
+            return error(id, ErrorCode::NotFound, "unknown engagement");
+        }
+        let items = self
+            .assessments
+            .get(eid)
+            .map(|a| a.findings.iter().map(convert::assess_finding).collect())
+            .unwrap_or_default();
+        ServerMessage::Findings(fit_findings(p::AssessFindings {
+            id,
+            engagement_id: eid.into(),
+            items,
+        }))
+    }
+
+    fn acknowledge(&mut self, id: Option<u64>, a: &p::AcknowledgeFinding) -> ServerMessage {
+        let Some(mut asm) = self.assessments.get(&a.engagement_id).cloned() else {
+            return error(id, ErrorCode::NotFound, "unknown finding");
+        };
+        let Some(f) = asm
+            .findings
+            .iter_mut()
+            .find(|f| convert::assess_finding(f).key() == a.key)
+        else {
+            return error(id, ErrorCode::NotFound, "unknown finding");
+        };
+        if f.state == "open" {
+            f.state = "acknowledged".into();
+            self.assessments.upsert_run(asm);
+            self.save_assessments();
+        }
+        ServerMessage::Ok(p::Simple { id })
+    }
+
+    // ---- CVE update ----
+
+    fn update_cve(&mut self, id: Option<u64>, key: Option<String>) -> ServerMessage {
+        if self.run.is_some() || self.upd.is_some() {
+            return error(
+                id,
+                ErrorCode::Busy,
+                "an assessment or a CVE update is already running",
+            );
+        }
+        // The request's key wins over the configured one. It goes straight to the job.
+        let nvd_key = key.or_else(|| self.nvd_key.clone());
+        let cancel = CancellationToken::new();
+        let args = UpdateArgs {
+            path: self.cve_path.clone(),
+            nvd_key,
+            progress: {
+                let tx = self.jobs_tx.clone();
+                Arc::new(move |p| {
+                    let _ = tx.send(JobMsg::Update(p));
+                })
+            },
+            cancel: cancel.clone(),
+        };
+        let updater = Arc::clone(&self.seams.updater);
+        let tx = self.jobs_tx.clone();
+        let spawned = spawn_local_job("assess-cve-update", move || async move {
+            let mut guard = CrashGuard {
+                tx: tx.clone(),
+                run: false,
+                armed: true,
+            };
+            let r = updater(args).await;
+            guard.armed = false;
+            let _ = tx.send(JobMsg::UpdateDone(r));
+        });
+        if let Err(e) = spawned {
+            tracing::error!(error = %e, "cannot start the CVE update thread");
+            return error(id, ErrorCode::Internal, "cannot start the update");
+        }
+        self.counts = db_counts(&self.cve_path);
+        self.last_note = None;
+        self.upd = Some(UpdateJob {
+            cancel,
+            progress: "starting".into(),
+        });
+        tracing::info!("CVE update started");
+        ServerMessage::CveDbStatus(self.cve_status(id))
+    }
+
+    // ---- report ----
+
+    async fn inventory_scanned_ms(&self, eng: &Engagement, fallback: i64) -> i64 {
+        if let Some(ms) = self.inventory_ms.get(&eng.id) {
+            return *ms;
+        }
+        let ServerMessage::NetworksSnapshot(s) =
+            (self.seams.devices)(ClientMessage::GetNetworks(p::Simple { id: None })).await
+        else {
+            return fallback;
+        };
+        s.networks
+            .iter()
+            .filter(|n| {
+                n.cidr.parse::<Ipv4Net>().is_ok_and(|c| {
+                    eng.scope
+                        .iter()
+                        .any(|s| s.contains_net(&c) || c.contains_net(s))
+                })
+            })
+            .filter_map(|n| n.last_scan.as_ref())
+            .map(|l| l.finished_ms.unwrap_or(l.started_ms))
+            .max()
+            .unwrap_or(fallback)
+    }
+
+    async fn get_report(&self, id: Option<u64>, eid: &str) -> ServerMessage {
+        let Some(eng) = self.engs.get(eid) else {
+            return error(id, ErrorCode::NotFound, "unknown engagement");
+        };
+        let Some(asm) = self.assessments.get(eid) else {
+            return error(
+                id,
+                ErrorCode::NotFound,
+                "no assessment has been run for this engagement",
+            );
+        };
+        let mut audit = match netsec_assess::audit::read_all(&self.audit.path) {
+            Ok(a) => a,
+            Err(e) => {
+                tracing::error!(error = %e, "cannot read the audit log");
+                return error(id, ErrorCode::Internal, "cannot read the audit log");
+            }
+        };
+        audit.retain(|e| e.engagement_id == eid);
+        let scanned = self.inventory_scanned_ms(eng, asm.started_ms).await;
+        let now = (self.seams.now)();
+        let version = env!("CARGO_PKG_VERSION");
+        loop {
+            let html = render_report(eng, asm, &audit, version, scanned, now);
+            let msg = ServerMessage::Report(p::Report {
+                id,
+                html: html.clone(),
+            });
+            if encoded_len(&msg) <= FRAME_BUDGET {
+                return msg;
+            }
+            // Too big for one frame: the audit appendix is what grows, keep its newest half.
+            if audit.is_empty() {
+                tracing::warn!(engagement = %eid, bytes = html.len(), "report too large for one frame");
+                return error(id, ErrorCode::Internal, "the report is too large to send");
+            }
+            let keep = audit.len() / 2;
+            audit.drain(..audit.len() - keep);
+        }
+    }
+
+    // ---- assessment run ----
+
+    /// The live network, from the interfaces and the gateway's ARP answer, never from the client.
+    async fn live_network(&self, eng: &Engagement) -> Result<Live, (ErrorCode, String)> {
+        let env = &self.seams.env;
+        let attached = env.attached();
+        if attached.is_empty() {
+            return Err((
+                ErrorCode::NetworkChanged,
+                "this Mac is not connected to a Wi-Fi or Ethernet network".into(),
+            ));
+        }
+        let Some(att) = attached.into_iter().find(|a| {
+            eng.scope
+                .iter()
+                .any(|s| s.contains_net(&a.net) || a.net.contains_net(s))
+        }) else {
+            return Err((
+                ErrorCode::OutOfScope,
+                "this Mac is not attached to a network inside the engagement's scope".into(),
+            ));
+        };
+        let unknown = || {
+            (
+                ErrorCode::NetworkChanged,
+                "cannot identify this network (the default gateway did not answer)".to_string(),
+            )
+        };
+        let gw = env
+            .gateway(&att.iface)
+            .filter(|g| att.net.contains(*g))
+            .ok_or_else(unknown)?;
+        let cancel = CancellationToken::new();
+        let found = tokio::time::timeout(
+            GATEWAY_ARP_TIMEOUT,
+            env.discover(&att, vec![gw], &cancel, &|_, _| {}),
+        )
+        .await;
+        let mac = match found {
+            Ok(Ok(v)) => v.iter().find(|f| f.ip == gw).map(|f| f.mac),
+            _ => None,
+        }
+        .ok_or_else(unknown)?;
+        let ctx = NetworkContext {
+            cidr: att.net,
+            gateway_mac: mac_str(mac),
+            our_ip: att.addr,
+        };
+        Ok(Live {
+            att,
+            gw_ip: gw,
+            ctx,
+        })
+    }
+
+    async fn start_assessment(&mut self, id: Option<u64>, s: p::StartAssessment) -> ServerMessage {
+        if self.run.is_some() || self.upd.is_some() {
+            return error(
+                id,
+                ErrorCode::Busy,
+                "an assessment or a CVE update is already running",
+            );
+        }
+        let Some(eng) = self.engs.get(&s.engagement_id).cloned() else {
+            return error(id, ErrorCode::NotFound, "unknown engagement");
+        };
+        let now = (self.seams.now)();
+        if eng.state != EngagementState::Active {
+            return error(id, ErrorCode::NotAuthorised, "the engagement is closed");
+        }
+        if now < eng.starts_ms || now > eng.ends_ms {
+            return error(
+                id,
+                ErrorCode::NotAuthorised,
+                "the engagement window is not open now",
+            );
+        }
+        // Explicitly requested devices must be inside the scope.
+        let mut wanted: Vec<Ipv4Addr> = Vec::new();
+        for d in &s.devices {
+            let Ok(ip) = d.parse::<Ipv4Addr>() else {
+                return error(
+                    id,
+                    ErrorCode::InvalidRequest,
+                    "devices must be IPv4 addresses",
+                );
+            };
+            if !eng.scope.iter().any(|n| n.contains(ip)) {
+                return error(
+                    id,
+                    ErrorCode::OutOfScope,
+                    format!("{ip} is outside the engagement's scope"),
+                );
+            }
+            wanted.push(ip);
+        }
+        let live = match self.live_network(&eng).await {
+            Ok(l) => l,
+            Err((code, m)) => return error(id, code, m),
+        };
+        let key = network_key(
+            live.att.net,
+            parse_mac(&live.ctx.gateway_mac),
+            &live.att.iface,
+        );
+        let no_inv = |m: &str| error(id, ErrorCode::NoInventory, m.to_string());
+        let ServerMessage::NetworksSnapshot(nets) =
+            (self.seams.devices)(ClientMessage::GetNetworks(p::Simple { id: None })).await
+        else {
+            return error(id, ErrorCode::Internal, "cannot read the device inventory");
+        };
+        let Some(net) = nets.networks.iter().find(|n| n.key == key) else {
+            return no_inv("there is no device inventory for this network: scan it first");
+        };
+        let Some(last) = net.last_scan.as_ref().filter(|_| net.devices > 0) else {
+            return no_inv("there is no device inventory for this network: scan it first");
+        };
+        let scanned = last.finished_ms.unwrap_or(last.started_ms);
+        if now - scanned > STALE_MS {
+            tracing::warn!(
+                engagement = %eng.id,
+                age_hours = (now - scanned) / 3_600_000,
+                "device inventory is older than 24 h; assessing it anyway"
+            );
+        }
+        let ServerMessage::DevicesSnapshot(snap) =
+            (self.seams.devices)(ClientMessage::GetDevices(p::GetDevices {
+                id: None,
+                network: key.clone(),
+            }))
+            .await
+        else {
+            return error(id, ErrorCode::Internal, "cannot read the device inventory");
+        };
+        let mut picked = Vec::new();
+        if wanted.is_empty() {
+            // Every device that answered in the last scan, except this Mac.
+            picked.extend(snap.devices.iter().filter(|d| d.online && !d.is_self));
+        } else {
+            for ip in &wanted {
+                match snap.devices.iter().find(|d| d.ip == ip.to_string()) {
+                    Some(d) => picked.push(d),
+                    None => {
+                        return error(
+                            id,
+                            ErrorCode::NotFound,
+                            format!("{ip} is not in the device inventory"),
+                        );
+                    }
+                }
+            }
+        }
+        let mut devices = Vec::new();
+        for d in picked {
+            let r = (self.seams.devices)(ClientMessage::GetDevice(p::DeviceRef {
+                id: None,
+                network: key.clone(),
+                mac: d.mac.clone(),
+            }))
+            .await;
+            match r {
+                ServerMessage::Device(r) => devices.push(r.device),
+                _ => tracing::warn!(device = %d.ip, "device detail unavailable; skipped"),
+            }
+        }
+        if devices.is_empty() {
+            return no_inv("the inventory has no devices to assess: scan the network first");
+        }
+        let total = to_u32(devices.len());
+        let cancel = CancellationToken::new();
+        let input = RunInput {
+            eng: eng.clone(),
+            devices,
+            live,
+            inv_key: key,
+            existing: self.assessments.get(&eng.id).cloned(),
+            cve_path: self.cve_path.clone(),
+            audit: self.audit.clone(),
+            env: Arc::clone(&self.seams.env),
+            connector: Arc::clone(&self.seams.connector),
+            now: Arc::clone(&self.seams.now),
+            net_poll: self.seams.net_poll,
+            cancel: cancel.clone(),
+            tx: self.jobs_tx.clone(),
+        };
+        let tx = self.jobs_tx.clone();
+        let spawned = spawn_local_job("assess-run", move || async move {
+            let mut guard = CrashGuard {
+                tx: tx.clone(),
+                run: true,
+                armed: true,
+            };
+            let out = run_job(input).await;
+            guard.armed = false;
+            let _ = tx.send(JobMsg::RunDone(out));
+        });
+        if let Err(e) = spawned {
+            tracing::error!(error = %e, "cannot start the assessment thread");
+            return error(id, ErrorCode::Internal, "cannot start the assessment");
+        }
+        self.inventory_ms.insert(eng.id.clone(), scanned);
+        self.run = Some(RunJob {
+            engagement_id: eng.id.clone(),
+            cancel,
+            done: 0,
+            total,
+            findings: 0,
+        });
+        tracing::info!(engagement = %eng.id, devices = total, "assessment started");
+        if let Some(m) = self.run_status(None, "running") {
+            self.publish(&m);
+        }
+        self.run_status(id, "running")
+            .unwrap_or_else(|| error(id, ErrorCode::Internal, "no run"))
+    }
+
+    // ---- job messages ----
+
+    fn on_job(&mut self, m: JobMsg) {
+        match m {
+            JobMsg::Run(RunProgress::Device { done, total }) => {
+                if let Some(r) = &mut self.run {
+                    r.done = to_u32(done);
+                    r.total = to_u32(total);
+                }
+                if let Some(m) = self.run_status(None, "running") {
+                    self.publish(&m);
+                }
+            }
+            JobMsg::Run(RunProgress::Finding(_)) => {
+                if let Some(r) = &mut self.run {
+                    r.findings += 1;
+                }
+                if let Some(m) = self.run_status(None, "running") {
+                    self.publish(&m);
+                }
+            }
+            JobMsg::RunDone(out) => self.on_run_done(out),
+            JobMsg::Crashed { run: true } => {
+                tracing::error!("assessment thread ended unexpectedly");
+                self.on_run_done(RunOutcome {
+                    result: Err("the assessment stopped unexpectedly".into()),
+                    network_changed: false,
+                });
+            }
+            JobMsg::Crashed { run: false } => {
+                self.on_update_done(Err(AssessError::Parse(
+                    "update stopped unexpectedly".into(),
+                )));
+            }
+            JobMsg::Update(p) => {
+                if let Some(u) = &mut self.upd {
+                    u.progress = match p {
+                        UpdateProgress::NvdPage { done, total } => format!("NVD {done}/{total}"),
+                        UpdateProgress::Kev => "KEV".into(),
+                        UpdateProgress::Done => "finishing".into(),
+                    };
+                }
+                self.publish(&ServerMessage::CveDbStatus(self.cve_status(None)));
+            }
+            JobMsg::UpdateDone(r) => self.on_update_done(r),
+        }
+    }
+
+    fn on_run_done(&mut self, out: RunOutcome) {
+        let Some(job) = self.run.take() else { return };
+        if out.network_changed {
+            self.publish(&error(
+                None,
+                ErrorCode::NetworkChanged,
+                "the Mac left the network the assessment started on; the run was stopped",
+            ));
+        }
+        let (state, count) = match out.result {
+            Ok(a) => {
+                let state = a.state.clone();
+                let count = a.findings.iter().filter(|f| f.state != "resolved").count();
+                self.assessments.upsert_run(a);
+                self.save_assessments();
+                (state, to_u32(count))
+            }
+            Err(m) => {
+                tracing::error!(engagement = %job.engagement_id, error = %m, "assessment failed");
+                self.publish(&error(None, ErrorCode::Internal, m));
+                ("cancelled".to_string(), job.findings)
+            }
+        };
+        self.publish(&ServerMessage::AssessmentStatus(p::AssessmentStatus {
+            id: None,
+            engagement_id: job.engagement_id,
+            state,
+            device_done: job.done,
+            device_total: job.total,
+            finding_count: count,
+        }));
+    }
+
+    fn on_update_done(&mut self, r: Result<UpdateSummary, AssessError>) {
+        self.upd = None;
+        self.last_note = match r {
+            Ok(s) => {
+                tracing::info!(
+                    added = s.added,
+                    updated = s.updated,
+                    kev = s.kev,
+                    "CVE update finished"
+                );
+                None
+            }
+            Err(AssessError::Cancelled) => Some("update cancelled".into()),
+            Err(e) => {
+                tracing::warn!(error = %e, "CVE update failed");
+                Some(format!("update failed: {e}"))
+            }
+        };
+        self.publish(&ServerMessage::CveDbStatus(self.cve_status(None)));
+    }
+}
+
+/// `aa:bb:cc:dd:ee:ff` back to bytes (the live gateway MAC is formatted by `mac_str`).
+fn parse_mac(s: &str) -> Option<[u8; 6]> {
+    let mut out = [0u8; 6];
+    let mut parts = s.split(':');
+    for b in &mut out {
+        *b = u8::from_str_radix(parts.next()?, 16).ok()?;
+    }
+    parts.next().is_none().then_some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use netsec_assess::cvedb::{CpeRange, CveRow};
+    use netsec_proto::v1::{PortDetail, PortHttp, Severity};
+    use netsec_scan::arp::Found;
+    use netsec_scan::error::ScanError;
+    use netsec_scan::target::IfaceKind;
+    use std::sync::atomic::AtomicUsize;
+    use tokio::sync::{Semaphore, broadcast};
+    use tokio::time::timeout;
+
+    const NOW: i64 = 1_800_000_000_000;
+    const NET: &str = "192.168.77.0/24";
+    const GW_MAC: [u8; 6] = [0xa4, 0x91, 0xb1, 0x0c, 0x22, 0x01];
+    const KEY: &str = "192.168.77.0/24@a4:91:b1:0c:22:01";
+    const IN_SCOPE: &str = "192.168.77.5";
+    const OUT_OF_SCOPE: &str = "192.168.77.50";
+    const SECRET: &str = "NVD-KEY-DO-NOT-LEAK";
+
+    struct FakeEnv {
+        attached: bool,
+        /// The default gateway changed.
+        moved: AtomicBool,
+    }
+
+    impl FakeEnv {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                attached: true,
+                moved: AtomicBool::new(false),
+            })
+        }
+    }
+
+    impl Env for FakeEnv {
+        fn attached(&self) -> Vec<Attached> {
+            if !self.attached {
+                return Vec::new();
+            }
+            vec![Attached {
+                iface: "en0".into(),
+                kind: IfaceKind::WiFi,
+                addr: Ipv4Addr::new(192, 168, 77, 20),
+                net: NET.parse().unwrap(),
+            }]
+        }
+
+        fn discover<'a>(
+            &'a self,
+            _att: &'a Attached,
+            targets: Vec<Ipv4Addr>,
+            _cancel: &'a CancellationToken,
+            _progress: &'a (dyn Fn(usize, usize) + Send + Sync),
+        ) -> BoxFuture<'a, Result<Vec<Found>, ScanError>> {
+            Box::pin(async move {
+                Ok(targets
+                    .into_iter()
+                    .map(|ip| Found {
+                        ip,
+                        mac: GW_MAC,
+                        rtt_ms: 1,
+                    })
+                    .collect())
+            })
+        }
+
+        fn gateway(&self, _iface: &str) -> Option<Ipv4Addr> {
+            Some(if self.moved.load(Ordering::SeqCst) {
+                Ipv4Addr::new(192, 168, 77, 2)
+            } else {
+                Ipv4Addr::new(192, 168, 77, 1)
+            })
+        }
+    }
+
+    /// Records every probe; optionally waits for a permit before answering.
+    struct FakeConnector {
+        calls: Mutex<Vec<String>>,
+        hold: Option<Arc<Semaphore>>,
+    }
+
+    impl FakeConnector {
+        fn new(hold: Option<Arc<Semaphore>>) -> Arc<Self> {
+            Arc::new(Self {
+                calls: Mutex::new(Vec::new()),
+                hold,
+            })
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl Connector for FakeConnector {
+        fn get<'a>(&'a self, ip: IpAddr, port: u16, path: &'a str) -> BoxFuture<'a, Vec<u8>> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("get {ip} {port} {path}"));
+            Box::pin(async move {
+                if let Some(h) = &self.hold {
+                    let _ = h.acquire().await.map(|p| p.forget());
+                }
+                b"HTTP/1.1 200 OK\r\nServer: Apache/2.4.49 (Unix)\r\n\r\nhi".to_vec()
+            })
+        }
+
+        fn banner<'a>(&'a self, ip: IpAddr, port: u16) -> BoxFuture<'a, Vec<u8>> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("banner {ip} {port}"));
+            Box::pin(async { Vec::new() })
+        }
+    }
+
+    fn summary(ip: &str, mac: &str) -> p::DeviceSummary {
+        serde_json::from_value(serde_json::json!({
+            "mac": mac, "ip": ip, "open_ports": [80], "online": true,
+            "first_seen_ms": 1, "last_seen_ms": 2
+        }))
+        .unwrap()
+    }
+
+    fn detail(ip: &str, mac: &str) -> DeviceDetail {
+        DeviceDetail {
+            summary: summary(ip, mac),
+            names: serde_json::from_value(serde_json::json!({})).unwrap(),
+            os_evidence: vec![],
+            ports: vec![PortDetail {
+                port: 80,
+                service: "http".into(),
+                version: Some("Apache httpd 2.4.49".into()),
+                banner: None,
+                http: Some(PortHttp {
+                    status: 200,
+                    server: Some("Apache/2.4.49 (Unix)".into()),
+                    title: None,
+                    auth_scheme: None,
+                    location: None,
+                    password_form: false,
+                }),
+                tls: None,
+                smb: None,
+                rdp: None,
+                redis: None,
+            }],
+            risks: vec![],
+            answers_all_ports: false,
+        }
+    }
+
+    /// What the Devices actor would answer.
+    struct Inventory {
+        devices: Vec<(String, String)>,
+        /// `None`: the network was never scanned.
+        scanned_ms: Option<i64>,
+        key: String,
+    }
+
+    fn device_source(inv: Inventory) -> DeviceSource {
+        Arc::new(move |m| {
+            let devices = inv.devices.clone();
+            let (scanned, key) = (inv.scanned_ms, inv.key.clone());
+            Box::pin(async move {
+                match m {
+                    ClientMessage::GetNetworks(_) => {
+                        ServerMessage::NetworksSnapshot(p::NetworksSnapshot {
+                            id: None,
+                            networks: vec![p::ScanNetwork {
+                                key,
+                                name: "Wi-Fi".into(),
+                                iface: "en0".into(),
+                                kind: "wifi".into(),
+                                cidr: NET.into(),
+                                address: "192.168.77.20".into(),
+                                hosts: 254,
+                                attached: true,
+                                devices: u32::try_from(devices.len()).unwrap(),
+                                open_risks: 0,
+                                last_scan: scanned.map(|ms| p::ScanSummary {
+                                    scan_id: 1,
+                                    target: NET.into(),
+                                    profile: "quick".into(),
+                                    started_ms: ms - 1000,
+                                    finished_ms: Some(ms),
+                                    status: "completed".into(),
+                                    message: None,
+                                    hosts_up: 2,
+                                    open_ports: 2,
+                                }),
+                            }],
+                            active_scan: None,
+                        })
+                    }
+                    ClientMessage::GetDevices(g) => {
+                        ServerMessage::DevicesSnapshot(p::DevicesSnapshot {
+                            id: None,
+                            network: g.network,
+                            devices: devices.iter().map(|(ip, mac)| summary(ip, mac)).collect(),
+                        })
+                    }
+                    ClientMessage::GetDevice(d) => {
+                        match devices.iter().find(|(_, mac)| *mac == d.mac) {
+                            Some((ip, mac)) => ServerMessage::Device(p::DeviceReply {
+                                id: None,
+                                network: d.network,
+                                device: detail(ip, mac),
+                            }),
+                            None => error(None, ErrorCode::NotFound, "unknown device"),
+                        }
+                    }
+                    _ => error(None, ErrorCode::Internal, "unexpected"),
+                }
+            })
+        })
+    }
+
+    fn two_devices() -> Inventory {
+        Inventory {
+            devices: vec![
+                (IN_SCOPE.into(), "aa:aa:aa:aa:aa:05".into()),
+                (OUT_OF_SCOPE.into(), "aa:aa:aa:aa:aa:32".into()),
+            ],
+            scanned_ms: Some(NOW - 60_000),
+            key: KEY.into(),
+        }
+    }
+
+    struct Rig {
+        handle: AssessHandle,
+        task: JoinHandle<()>,
+        events: broadcast::Receiver<Event>,
+        dir: tempfile::TempDir,
+        conn: Arc<FakeConnector>,
+        env: Arc<FakeEnv>,
+        key_seen: Arc<Mutex<Option<String>>>,
+        updates: Arc<AtomicUsize>,
+    }
+
+    impl Rig {
+        fn path(&self, f: &str) -> PathBuf {
+            self.dir.path().join(f)
+        }
+    }
+
+    fn seed_cve_db(path: &Path) {
+        let mut s = CveStore::open(path).unwrap();
+        s.upsert(
+            &[CveRow {
+                id: "CVE-2021-41773".into(),
+                published_ms: 1,
+                modified_ms: 2,
+                cvss: Some(7.5),
+                severity: Severity::High,
+                summary: "path traversal".into(),
+                kev: true,
+                kev_added_ms: None,
+            }],
+            &[CpeRange {
+                cve_id: "CVE-2021-41773".into(),
+                vendor: "apache".into(),
+                product: "http_server".into(),
+                version_start: Some("2.4.49".into()),
+                version_end: Some("2.4.49".into()),
+                start_incl: true,
+                end_incl: true,
+            }],
+        )
+        .unwrap();
+    }
+
+    fn rig_with(
+        allowed: Result<(), String>,
+        inv: Inventory,
+        env: Arc<FakeEnv>,
+        hold: Option<Arc<Semaphore>>,
+        nvd_key: &str,
+    ) -> Rig {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        seed_cve_db(&d.join("cve.db"));
+        let cfg = AssessConfig {
+            engagements_path: d.join("engagements.json"),
+            assessments_path: d.join("assessments.json"),
+            cve_db_path: d.join("cve.db"),
+            audit_path: d.join("audit.log"),
+            nvd_api_key: nvd_key.into(),
+            ..AssessConfig::default()
+        };
+        let (events_tx, events) = broadcast::channel(256);
+        let (req, _hub_rx) = mpsc::channel(8);
+        let hub = HubHandle {
+            req,
+            events: events_tx,
+            scan_enabled: false,
+        };
+        let conn = FakeConnector::new(hold);
+        let key_seen = Arc::new(Mutex::new(None));
+        let updates = Arc::new(AtomicUsize::new(0));
+        let updater: Updater = {
+            let (seen, n) = (Arc::clone(&key_seen), Arc::clone(&updates));
+            Arc::new(move |a: UpdateArgs| {
+                let (seen, n) = (Arc::clone(&seen), Arc::clone(&n));
+                Box::pin(async move {
+                    *seen.lock().unwrap() = a.nvd_key.clone();
+                    n.fetch_add(1, Ordering::SeqCst);
+                    (a.progress)(UpdateProgress::NvdPage { done: 1, total: 2 });
+                    let mut s = CveStore::open(&a.path)?;
+                    s.meta_set(nvd::META_NVD_TS, "123")?;
+                    Ok(UpdateSummary {
+                        added: 1,
+                        updated: 0,
+                        kev: 0,
+                        nvd_ts_ms: 123,
+                        kev_ts_ms: 124,
+                    })
+                })
+            })
+        };
+        let seams = Seams {
+            env: env.clone(),
+            devices: device_source(inv),
+            connector: conn.clone(),
+            now: Arc::new(|| NOW),
+            updater,
+            net_poll: Duration::from_millis(20),
+        };
+        let (handle, task) = start_with(&cfg, allowed, hub, seams);
+        Rig {
+            handle,
+            task,
+            events,
+            dir,
+            conn,
+            env,
+            key_seen,
+            updates,
+        }
+    }
+
+    fn rig() -> Rig {
+        rig_with(Ok(()), two_devices(), FakeEnv::new(), None, "")
+    }
+
+    async fn create(r: &Rig, scope: &str, intrusive: &[&str]) -> String {
+        let msg = ClientMessage::CreateEngagement(p::CreateEngagement {
+            id: None,
+            client: "Acme Ltd".into(),
+            scope: vec![scope.into()],
+            authorised_by: "J. Doe, IT Manager".into(),
+            note: None,
+            starts_ms: NOW - 1000,
+            ends_ms: NOW + 1_000_000,
+            intrusive: intrusive.iter().map(|s| (*s).to_string()).collect(),
+        });
+        match r.handle.call(msg).await {
+            ServerMessage::Engagements(e) => e.items[0].id.clone(),
+            other => panic!("create failed: {other:?}"),
+        }
+    }
+
+    fn start_msg(eid: &str, devices: &[&str]) -> ClientMessage {
+        ClientMessage::StartAssessment(p::StartAssessment {
+            id: Some(7),
+            engagement_id: eid.into(),
+            devices: devices.iter().map(|s| (*s).to_string()).collect(),
+        })
+    }
+
+    fn code(m: &ServerMessage) -> ErrorCode {
+        match m {
+            ServerMessage::Error(e) => e.code,
+            other => panic!("expected an error, got {other:?}"),
+        }
+    }
+
+    /// Waits for an `assess` push matching `f`.
+    async fn push<T>(
+        events: &mut broadcast::Receiver<Event>,
+        mut f: impl FnMut(&ServerMessage) -> Option<T>,
+    ) -> T {
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let ev = events.recv().await.unwrap();
+                assert_eq!(ev.topic, Topic::Assess);
+                let m: ServerMessage = serde_json::from_slice(&ev.payload).unwrap();
+                if let Some(t) = f(&m) {
+                    return t;
+                }
+            }
+        })
+        .await
+        .expect("push in time")
+    }
+
+    async fn wait_done(events: &mut broadcast::Receiver<Event>) -> p::AssessmentStatus {
+        push(events, |m| match m {
+            ServerMessage::AssessmentStatus(s) if s.state != "running" => Some(s.clone()),
+            _ => None,
+        })
+        .await
+    }
+
+    fn findings(m: ServerMessage) -> Vec<p::ProtoFinding> {
+        match m {
+            ServerMessage::Findings(f) => f.items,
+            other => panic!("expected findings, got {other:?}"),
+        }
+    }
+
+    fn get_findings(eid: &str) -> ClientMessage {
+        ClientMessage::GetAssessFindings(p::EngagementRef {
+            id: None,
+            engagement_id: eid.into(),
+        })
+    }
+
+    #[tokio::test]
+    async fn refused_when_not_allowed() {
+        let r = rig_with(
+            Err("replay mode".into()),
+            two_devices(),
+            FakeEnv::new(),
+            None,
+            "",
+        );
+        assert!(!r.handle.enabled);
+        let m = r.handle.call(start_msg("eng-1", &[])).await;
+        assert_eq!(code(&m), ErrorCode::Unavailable);
+        let m = r
+            .handle
+            .call(ClientMessage::UpdateCveDb(p::UpdateCveDb {
+                id: None,
+                nvd_api_key: Some(SECRET.into()),
+            }))
+            .await;
+        assert_eq!(code(&m), ErrorCode::Unavailable);
+        assert!(!format!("{m:?}").contains(SECRET));
+        assert_eq!(r.updates.load(Ordering::SeqCst), 0);
+        // Closing only removes authority and stays available.
+        assert_eq!(
+            code(
+                &r.handle
+                    .call(ClientMessage::CloseEngagement(p::EngagementRef {
+                        id: None,
+                        engagement_id: "nope".into()
+                    }))
+                    .await
+            ),
+            ErrorCode::NotFound
+        );
+    }
+
+    #[tokio::test]
+    async fn start_without_inventory() {
+        // No devices remembered.
+        let r = rig_with(
+            Ok(()),
+            Inventory {
+                devices: vec![],
+                scanned_ms: None,
+                key: KEY.into(),
+            },
+            FakeEnv::new(),
+            None,
+            "",
+        );
+        let eid = create(&r, NET, &[]).await;
+        let m = r.handle.call(start_msg(&eid, &[])).await;
+        assert_eq!(code(&m), ErrorCode::NoInventory);
+        assert!(r.conn.calls().is_empty());
+
+        // An inventory of another network (other gateway) is no inventory for this one.
+        let r = rig_with(
+            Ok(()),
+            Inventory {
+                key: "192.168.77.0/24@de:ad:be:ef:00:01".into(),
+                ..two_devices()
+            },
+            FakeEnv::new(),
+            None,
+            "",
+        );
+        let eid = create(&r, NET, &[]).await;
+        assert_eq!(
+            code(&r.handle.call(start_msg(&eid, &[])).await),
+            ErrorCode::NoInventory
+        );
+        assert!(r.conn.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn gate_blocks_out_of_scope() {
+        let mut r = rig();
+        // The scope is a /28: the second device (.50) is on the network but outside it.
+        let eid = create(&r, "192.168.77.0/28", &["verify"]).await;
+        let m = r.handle.call(start_msg(&eid, &[])).await;
+        assert!(
+            matches!(m, ServerMessage::AssessmentStatus(ref s) if s.state == "running" && s.device_total == 2 && s.id == Some(7)),
+            "{m:?}"
+        );
+        let done = wait_done(&mut r.events).await;
+        assert_eq!(done.state, "done");
+
+        // Traffic went to the in-scope device only.
+        let calls = r.conn.calls();
+        assert!(!calls.is_empty(), "the in-scope device must be probed");
+        assert!(calls.iter().all(|c| c.contains(IN_SCOPE)), "{calls:?}");
+        assert!(calls.iter().all(|c| !c.contains(OUT_OF_SCOPE)));
+        // The audit log names the in-scope device only, under the engagement.
+        let audit = netsec_assess::audit::read_all(&r.path("audit.log")).unwrap();
+        assert!(!audit.is_empty());
+        assert!(
+            audit
+                .iter()
+                .all(|e| e.target == IN_SCOPE && e.engagement_id == eid)
+        );
+        // No finding for the out-of-scope device; the in-scope one is confirmed.
+        let f = findings(r.handle.call(get_findings(&eid)).await);
+        assert!(f.iter().all(|f| f.device_ip == IN_SCOPE), "{f:?}");
+        assert!(
+            f.iter()
+                .any(|f| f.cve_id.as_deref() == Some("CVE-2021-41773")
+                    && f.confidence == p::Confidence::Confirmed)
+        );
+    }
+
+    #[tokio::test]
+    async fn intrusive_checks_need_the_engagement_to_opt_in() {
+        let mut r = rig();
+        let eid = create(&r, NET, &[]).await;
+        r.handle.call(start_msg(&eid, &[])).await;
+        wait_done(&mut r.events).await;
+        // Passive matching ran, the verify.* probes were denied by the gate.
+        assert!(r.conn.calls().is_empty(), "{:?}", r.conn.calls());
+        let f = findings(r.handle.call(get_findings(&eid)).await);
+        assert!(
+            f.iter()
+                .any(|f| f.cve_id.is_some() && f.confidence != p::Confidence::Confirmed)
+        );
+    }
+
+    #[tokio::test]
+    async fn requested_device_outside_scope_is_refused() {
+        let r = rig();
+        let eid = create(&r, "192.168.77.0/28", &[]).await;
+        let m = r.handle.call(start_msg(&eid, &[OUT_OF_SCOPE])).await;
+        assert_eq!(code(&m), ErrorCode::OutOfScope);
+        assert!(r.conn.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn live_attachment_decides() {
+        // Not on any network.
+        let env = Arc::new(FakeEnv {
+            attached: false,
+            moved: AtomicBool::new(false),
+        });
+        let r = rig_with(Ok(()), two_devices(), env, None, "");
+        let eid = create(&r, NET, &[]).await;
+        assert_eq!(
+            code(&r.handle.call(start_msg(&eid, &[])).await),
+            ErrorCode::NetworkChanged
+        );
+        // On a network, but not the one in scope.
+        let r = rig();
+        let eid = create(&r, "10.0.0.0/24", &[]).await;
+        assert_eq!(
+            code(&r.handle.call(start_msg(&eid, &[])).await),
+            ErrorCode::OutOfScope
+        );
+        assert!(r.conn.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn closed_or_expired_engagement_is_not_authorised() {
+        let r = rig();
+        let eid = create(&r, NET, &[]).await;
+        r.handle
+            .call(ClientMessage::CloseEngagement(p::EngagementRef {
+                id: None,
+                engagement_id: eid.clone(),
+            }))
+            .await;
+        assert_eq!(
+            code(&r.handle.call(start_msg(&eid, &[])).await),
+            ErrorCode::NotAuthorised
+        );
+        // A window that is over.
+        let msg = ClientMessage::CreateEngagement(p::CreateEngagement {
+            id: None,
+            client: "Old".into(),
+            scope: vec![NET.into()],
+            authorised_by: "J. Doe".into(),
+            note: None,
+            starts_ms: NOW - 2000,
+            ends_ms: NOW - 1000,
+            intrusive: vec![],
+        });
+        let ServerMessage::Engagements(e) = r.handle.call(msg).await else {
+            panic!()
+        };
+        assert_eq!(
+            code(&r.handle.call(start_msg(&e.items[0].id, &[])).await),
+            ErrorCode::NotAuthorised
+        );
+        assert!(r.conn.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn stale_inventory_still_runs() {
+        let mut inv = two_devices();
+        inv.scanned_ms = Some(NOW - 3 * STALE_MS);
+        let mut r = rig_with(Ok(()), inv, FakeEnv::new(), None, "");
+        let eid = create(&r, NET, &[]).await;
+        let m = r.handle.call(start_msg(&eid, &[])).await;
+        assert!(matches!(m, ServerMessage::AssessmentStatus(_)), "{m:?}");
+        assert_eq!(wait_done(&mut r.events).await.state, "done");
+    }
+
+    #[tokio::test]
+    async fn one_job_at_a_time() {
+        let hold = Arc::new(Semaphore::new(0));
+        let mut r = rig_with(
+            Ok(()),
+            two_devices(),
+            FakeEnv::new(),
+            Some(hold.clone()),
+            "",
+        );
+        let eid = create(&r, NET, &["verify"]).await;
+        assert!(matches!(
+            r.handle.call(start_msg(&eid, &[])).await,
+            ServerMessage::AssessmentStatus(_)
+        ));
+        assert_eq!(
+            code(&r.handle.call(start_msg(&eid, &[])).await),
+            ErrorCode::Busy
+        );
+        let upd = ClientMessage::UpdateCveDb(p::UpdateCveDb {
+            id: None,
+            nvd_api_key: None,
+        });
+        assert_eq!(code(&r.handle.call(upd).await), ErrorCode::Busy);
+        // The running assessment's engagement cannot be edited underneath it.
+        let m = r
+            .handle
+            .call(ClientMessage::SetIntrusive(p::SetIntrusive {
+                id: None,
+                engagement_id: eid.clone(),
+                checks: vec![],
+            }))
+            .await;
+        assert_eq!(code(&m), ErrorCode::Busy);
+        hold.add_permits(100);
+        wait_done(&mut r.events).await;
+    }
+
+    #[tokio::test]
+    async fn network_change_stops_the_run() {
+        let hold = Arc::new(Semaphore::new(0));
+        let mut r = rig_with(
+            Ok(()),
+            two_devices(),
+            FakeEnv::new(),
+            Some(hold.clone()),
+            "",
+        );
+        let eid = create(&r, NET, &["verify"]).await;
+        r.handle.call(start_msg(&eid, &[])).await;
+        // The run is waiting in its first probe; the gateway changes and the watcher notices
+        // (it polls every 20 ms here) before the probe is let go.
+        r.env.moved.store(true, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        hold.add_permits(100);
+        let msg = push(&mut r.events, |m| match m {
+            ServerMessage::Error(e) if e.code == ErrorCode::NetworkChanged => {
+                Some(e.message.clone())
+            }
+            _ => None,
+        })
+        .await;
+        assert!(msg.contains("network"));
+        let done = wait_done(&mut r.events).await;
+        assert_eq!(done.state, "cancelled");
+        // Only the probe that was already in flight went out.
+        assert_eq!(r.conn.calls().len(), 1, "{:?}", r.conn.calls());
+        // A new run is possible again once the job ended (after the network is back).
+        r.env.moved.store(false, Ordering::SeqCst);
+        assert!(matches!(
+            r.handle.call(start_msg(&eid, &[])).await,
+            ServerMessage::AssessmentStatus(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn status_push() {
+        let mut r = rig();
+        let eid = create(&r, NET, &["verify"]).await;
+        r.handle.call(start_msg(&eid, &[])).await;
+        let running = push(&mut r.events, |m| match m {
+            ServerMessage::AssessmentStatus(s) if s.state == "running" => Some(s.clone()),
+            _ => None,
+        })
+        .await;
+        assert_eq!(running.engagement_id, eid);
+        assert_eq!(running.device_total, 2);
+        let done = wait_done(&mut r.events).await;
+        assert_eq!((done.state.as_str(), done.device_done), ("done", 2));
+        assert!(done.finding_count >= 1);
+    }
+
+    #[tokio::test]
+    async fn acknowledge_persists() {
+        let mut r = rig();
+        let eid = create(&r, NET, &["verify"]).await;
+        r.handle.call(start_msg(&eid, &[])).await;
+        wait_done(&mut r.events).await;
+        let key = format!("{IN_SCOPE}|80|cve|CVE-2021-41773");
+        let m = r
+            .handle
+            .call(ClientMessage::AcknowledgeFinding(p::AcknowledgeFinding {
+                id: Some(3),
+                engagement_id: eid.clone(),
+                key: key.clone(),
+            }))
+            .await;
+        assert!(matches!(m, ServerMessage::Ok(_)), "{m:?}");
+        let state = |items: &[p::ProtoFinding]| {
+            items
+                .iter()
+                .find(|f| f.key() == key)
+                .map(|f| f.state.clone())
+        };
+        let f = findings(r.handle.call(get_findings(&eid)).await);
+        assert_eq!(state(&f).as_deref(), Some("acknowledged"));
+        // It survives a reload from disk.
+        let loaded = Assessments::load(&r.path("assessments.json")).unwrap();
+        let stored = loaded.get(&eid).unwrap();
+        assert!(
+            stored
+                .findings
+                .iter()
+                .any(|s| convert::assess_finding(s).key() == key && s.state == "acknowledged")
+        );
+        // An unknown key is NotFound.
+        let m = r
+            .handle
+            .call(ClientMessage::AcknowledgeFinding(p::AcknowledgeFinding {
+                id: None,
+                engagement_id: eid,
+                key: "1.2.3.4|0|check|x".into(),
+            }))
+            .await;
+        assert_eq!(code(&m), ErrorCode::NotFound);
+    }
+
+    #[tokio::test]
+    async fn report_is_content() {
+        let mut r = rig();
+        let eid = create(&r, NET, &["verify"]).await;
+        // Nothing to report before a run.
+        let req = ClientMessage::GetReport(p::EngagementRef {
+            id: Some(9),
+            engagement_id: eid.clone(),
+        });
+        assert_eq!(code(&r.handle.call(req.clone()).await), ErrorCode::NotFound);
+        r.handle.call(start_msg(&eid, &[])).await;
+        wait_done(&mut r.events).await;
+        let ServerMessage::Report(rep) = r.handle.call(req).await else {
+            panic!("expected a report")
+        };
+        assert_eq!(rep.id, Some(9));
+        assert!(rep.html.contains("<html") && rep.html.contains("Acme Ltd"));
+        assert!(rep.html.contains("CVE-2021-41773"));
+        // The daemon wrote no file for it: only its own state files exist.
+        let mut names: Vec<_> = std::fs::read_dir(r.dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| !n.starts_with("cve.db"))
+            .collect();
+        names.sort();
+        assert_eq!(names, ["assessments.json", "audit.log", "engagements.json"]);
+    }
+
+    #[tokio::test]
+    async fn cve_update_uses_the_seam_and_never_echoes_the_key() {
+        let mut r = rig_with(
+            Ok(()),
+            two_devices(),
+            FakeEnv::new(),
+            None,
+            "CONFIG-KEY-SECRET",
+        );
+        let m = r
+            .handle
+            .call(ClientMessage::UpdateCveDb(p::UpdateCveDb {
+                id: Some(4),
+                nvd_api_key: Some(SECRET.into()),
+            }))
+            .await;
+        let ServerMessage::CveDbStatus(s) = &m else {
+            panic!("{m:?}")
+        };
+        assert!(s.updating && s.id == Some(4));
+        let mut seen = vec![serde_json::to_string(&m).unwrap()];
+        // Progress pushes, then the final status.
+        let fin = loop {
+            let ev = timeout(Duration::from_secs(10), r.events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            seen.push(String::from_utf8(ev.payload.to_vec()).unwrap());
+            let m: ServerMessage = serde_json::from_slice(&ev.payload).unwrap();
+            if let ServerMessage::CveDbStatus(s) = m
+                && !s.updating
+            {
+                break s;
+            }
+        };
+        assert_eq!(fin.cves, 1);
+        assert_eq!(fin.nvd_last_ms, Some(123));
+        assert!(seen.iter().any(|s| s.contains("NVD 1/2")));
+        // The request's key reached the fetch; nothing ever echoed it.
+        assert_eq!(r.key_seen.lock().unwrap().as_deref(), Some(SECRET));
+        let snap = serde_json::to_string(&r.handle.snapshot(None).await).unwrap();
+        for text in seen.iter().chain(std::iter::once(&snap)) {
+            assert!(
+                !text.contains(SECRET) && !text.contains("CONFIG-KEY-SECRET"),
+                "{text}"
+            );
+        }
+        // Without a request key the configured one is used.
+        r.handle
+            .call(ClientMessage::UpdateCveDb(p::UpdateCveDb {
+                id: None,
+                nvd_api_key: None,
+            }))
+            .await;
+        timeout(Duration::from_secs(10), async {
+            while r.updates.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            r.key_seen.lock().unwrap().as_deref(),
+            Some("CONFIG-KEY-SECRET")
+        );
+    }
+
+    #[tokio::test]
+    async fn engagement_lifecycle_and_validation() {
+        let r = rig();
+        let bad = |scope: &str| {
+            ClientMessage::CreateEngagement(p::CreateEngagement {
+                id: None,
+                client: "Acme".into(),
+                scope: vec![scope.into()],
+                authorised_by: "J. Doe".into(),
+                note: None,
+                starts_ms: 1,
+                ends_ms: 2,
+                intrusive: vec![],
+            })
+        };
+        // Public and oversized scopes are refused by the daemon.
+        for s in ["8.8.8.0/24", "0.0.0.0/0", "10.0.0.0/7"] {
+            assert_eq!(
+                code(&r.handle.call(bad(s)).await),
+                ErrorCode::InvalidRequest,
+                "{s}"
+            );
+        }
+        let eid = create(&r, "192.168.77.0/24", &[]).await;
+        // Unknown check ids are refused.
+        let m = r
+            .handle
+            .call(ClientMessage::SetIntrusive(p::SetIntrusive {
+                id: None,
+                engagement_id: eid.clone(),
+                checks: vec!["no.such.check".into()],
+            }))
+            .await;
+        assert_eq!(code(&m), ErrorCode::InvalidRequest);
+        let m = r
+            .handle
+            .call(ClientMessage::SetIntrusive(p::SetIntrusive {
+                id: None,
+                engagement_id: eid.clone(),
+                checks: vec!["verify".into(), "verify.banner".into()],
+            }))
+            .await;
+        let ServerMessage::Engagements(e) = m else {
+            panic!()
+        };
+        assert_eq!(e.items[0].intrusive, ["verify", "verify.banner"]);
+        // Update, with a window check.
+        let upd = |ends: Option<i64>| {
+            ClientMessage::UpdateEngagement(p::UpdateEngagement {
+                id: None,
+                engagement_id: eid.clone(),
+                client: Some("Acme Holdings".into()),
+                scope: Some(vec!["192.168.77.0/25".into()]),
+                authorised_by: None,
+                note: Some("SOW-12".into()),
+                starts_ms: None,
+                ends_ms: ends,
+            })
+        };
+        assert_eq!(
+            code(&r.handle.call(upd(Some(5))).await),
+            ErrorCode::InvalidRequest
+        );
+        let ServerMessage::Engagements(e) = r.handle.call(upd(None)).await else {
+            panic!()
+        };
+        assert_eq!(e.items[0].client, "Acme Holdings");
+        assert_eq!(e.items[0].scope, ["192.168.77.0/25"]);
+        assert_eq!(e.items[0].authorisation_note.as_deref(), Some("SOW-12"));
+        // Persisted: a fresh actor on the same files sees it; closed ones cannot be edited.
+        let on_disk = Engagements::load(&r.path("engagements.json")).unwrap();
+        assert_eq!(on_disk.get(&eid).unwrap().client, "Acme Holdings");
+        r.handle
+            .call(ClientMessage::CloseEngagement(p::EngagementRef {
+                id: None,
+                engagement_id: eid.clone(),
+            }))
+            .await;
+        assert_eq!(
+            code(&r.handle.call(upd(None)).await),
+            ErrorCode::InvalidRequest
+        );
+        let ServerMessage::Engagements(e) = r
+            .handle
+            .call(ClientMessage::ListEngagements(p::Simple { id: None }))
+            .await
+        else {
+            panic!()
+        };
+        assert_eq!(e.items[0].state, p::EngagementState::Closed);
+    }
+
+    #[tokio::test]
+    async fn damaged_engagements_file_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("engagements.json");
+        std::fs::write(&path, b"{ not json").unwrap();
+        let cfg = AssessConfig {
+            engagements_path: path.clone(),
+            assessments_path: dir.path().join("a.json"),
+            cve_db_path: dir.path().join("cve.db"),
+            audit_path: dir.path().join("audit.log"),
+            ..AssessConfig::default()
+        };
+        let (events_tx, _) = broadcast::channel(4);
+        let (req, _rx) = mpsc::channel(1);
+        let hub = HubHandle {
+            req,
+            events: events_tx,
+            scan_enabled: false,
+        };
+        let seams = Seams {
+            env: FakeEnv::new(),
+            devices: device_source(two_devices()),
+            connector: FakeConnector::new(None),
+            now: Arc::new(|| NOW),
+            updater: real_updater(),
+            net_poll: NET_POLL,
+        };
+        let (h, _t) = start_with(&cfg, Ok(()), hub, seams);
+        assert!(!h.enabled);
+        let m = h.call(start_msg("x", &[])).await;
+        assert_eq!(code(&m), ErrorCode::Unavailable);
+        // The damaged file is left as it was.
+        assert_eq!(std::fs::read(&path).unwrap(), b"{ not json");
+    }
+
+    #[tokio::test]
+    async fn shutdown_stops_the_actor() {
+        let r = rig();
+        r.handle.shutdown().await;
+        timeout(Duration::from_secs(2), r.task)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[test]
+    fn mac_round_trip() {
+        assert_eq!(parse_mac(&mac_str(GW_MAC)), Some(GW_MAC));
+        assert_eq!(parse_mac("aa:bb"), None);
+        assert_eq!(network_key(NET.parse().unwrap(), Some(GW_MAC), "en0"), KEY);
+    }
+
+    #[tokio::test]
+    async fn paced_connector_spaces_and_bounds_probes() {
+        let inner = FakeConnector::new(Some(Arc::new(Semaphore::new(0))));
+        let c = PacedConnector::new(inner, 1000, Duration::from_millis(30));
+        // The inner probe never answers: the timeout turns it into an empty reply.
+        let ip = IpAddr::V4(Ipv4Addr::new(192, 168, 77, 5));
+        assert!(c.get(ip, 80, "/").await.is_empty());
+        assert!(c.banner(ip, 80).await.is_empty());
+    }
+}
