@@ -173,6 +173,11 @@ pub enum JobEvent {
         hosts_up: usize,
         open_ports: usize,
     },
+    /// Discovery succeeded. Sent exactly once, before any `Ports` progress or `Host`; never
+    /// when discovery fails or is cancelled. Carries what the network key needs.
+    Discovered {
+        gateway_mac: Option<[u8; 6]>,
+    },
     Host(HostResult),
 }
 
@@ -470,7 +475,13 @@ async fn phases(
         .collect();
     out.hosts_up = live.len();
     counters.hosts_up.store(live.len(), Ordering::Relaxed);
-    if !rep.progress(Phase::Discovery, counters, true).await {
+    if !rep.progress(Phase::Discovery, counters, true).await
+        || !rep
+            .send(JobEvent::Discovered {
+                gateway_mac: out.gateway_mac,
+            })
+            .await
+    {
         return Err(JobStatus::Cancelled);
     }
 
@@ -666,6 +677,8 @@ mod tests {
         answer: Vec<(Ipv4Addr, [u8; 6])>,
         /// Every target list `discover` was given.
         seen: std::sync::Mutex<Vec<Vec<Ipv4Addr>>>,
+        /// `discover` fails with an I/O error.
+        fail_discovery: bool,
     }
 
     impl TestEnv {
@@ -684,6 +697,7 @@ mod tests {
                 discovered: AtomicBool::new(false),
                 answer: vec![(LO, LO_MAC)],
                 seen: std::sync::Mutex::new(Vec::new()),
+                fail_discovery: false,
             }
         }
     }
@@ -712,6 +726,9 @@ mod tests {
                 progress(2 * targets.len(), 2 * targets.len());
                 self.discovered.store(true, Ordering::SeqCst);
                 self.seen.lock().unwrap().push(targets.clone());
+                if self.fail_discovery {
+                    return Err(ScanError::Io("no pcap".into()));
+                }
                 Ok(self
                     .answer
                     .iter()
@@ -775,7 +792,7 @@ mod tests {
             .iter()
             .filter_map(|e| match e {
                 JobEvent::Host(h) => Some(h),
-                JobEvent::Progress { .. } => None,
+                _ => None,
             })
             .collect()
     }
@@ -785,7 +802,7 @@ mod tests {
             .iter()
             .filter_map(|e| match e {
                 JobEvent::Progress { phase, .. } => Some(*phase),
-                JobEvent::Host(_) => None,
+                _ => None,
             })
             .collect()
     }
@@ -1096,6 +1113,58 @@ mod tests {
         ips.sort_unstable();
         assert_eq!(ips, vec![LO, GW]);
         assert_eq!(final_progress(&events, Phase::Discovery), Some((254, 254)));
+    }
+
+    #[tokio::test]
+    async fn discovered_comes_once_before_ports_and_hosts() {
+        let open = listen(|_s| async {}).await;
+        let mut cfg = JobConfig::loopback_for_tests();
+        cfg.test.ports = Some(vec![open]);
+        cfg.test.resolver = Some(quiet_names());
+        let mut env = TestEnv::new();
+        env.gateway = Some(GW);
+        env.answer = vec![(LO, LO_MAC), (GW, GW_MAC)];
+        let (out, events) = run_collect(&env, "127.0.0.1/32", Profile::Quick, &cfg).await;
+        assert_eq!(out.status, JobStatus::Completed);
+        let at: Vec<usize> = events
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| matches!(e, JobEvent::Discovered { .. }))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(at.len(), 1, "exactly one Discovered: {events:?}");
+        assert_eq!(
+            events[at[0]],
+            JobEvent::Discovered {
+                gateway_mac: Some(GW_MAC)
+            }
+        );
+        assert!(
+            events[..at[0]].iter().all(|e| matches!(
+                e,
+                JobEvent::Progress {
+                    phase: Phase::Discovery,
+                    ..
+                }
+            )),
+            "only discovery progress before Discovered: {events:?}"
+        );
+        assert!(!hosts(&events[at[0]..]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn no_discovered_when_discovery_fails() {
+        let cfg = JobConfig::loopback_for_tests();
+        let mut env = TestEnv::new();
+        env.fail_discovery = true;
+        let (out, events) = run_collect(&env, "127.0.0.1/32", Profile::Quick, &cfg).await;
+        assert!(matches!(out.status, JobStatus::Failed(_)), "{out:?}");
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, JobEvent::Discovered { .. })),
+            "{events:?}"
+        );
     }
 
     #[tokio::test]
