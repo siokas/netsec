@@ -41,6 +41,11 @@ fn qname(msg: &[u8]) -> Option<(String, u16)> {
     Some((name, u16::from_be_bytes([t[0], t[1]])))
 }
 
+/// A reply belongs to a query only if the 16-bit transaction IDs match.
+fn reply_matches(query: &[u8], reply: &[u8]) -> bool {
+    query.len() >= 2 && reply.len() >= 2 && query[..2] == reply[..2]
+}
+
 /// First non-loopback IPv4 address in a DNS server list.
 fn upstream_from_dns_dict(addrs: &[String]) -> Option<Ipv4Addr> {
     addrs
@@ -151,7 +156,7 @@ fn serve(layout: &str, upstream_arg: Option<Ipv4Addr>) {
 
     let (key, value) = build_override(layout, &st, &primary);
     if !st.add_temporary(&key, &value.into_untyped()) {
-        fail(&format!("add_temporary failed for {key}"));
+        fail(&format!("add_temporary failed for {key}: {}", store::last_error()));
     }
     println!("override added: {key}");
 
@@ -174,17 +179,30 @@ fn serve(layout: &str, upstream_arg: Option<Ipv4Addr>) {
         if let Err(e) = up.send(&buf[..n]) {
             fail(&format!("relay upstream send: {e}"));
         }
+        let query = buf[..n].to_vec();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
         let mut resp = [0u8; 4096];
-        match up.recv(&mut resp) {
-            Ok(m) => {
-                if let Err(e) = listen.send_to(&resp[..m], src) {
-                    fail(&format!("relay reply: {e}"));
-                }
-            }
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
                 println!("  (upstream timeout)");
+                break;
             }
-            Err(e) => fail(&format!("relay upstream recv: {e}")),
+            up.set_read_timeout(Some(left)).unwrap_or_else(|e| fail(&e.to_string()));
+            match up.recv(&mut resp) {
+                Ok(m) if reply_matches(&query, &resp[..m]) => {
+                    if let Err(e) = listen.send_to(&resp[..m], src) {
+                        fail(&format!("relay reply: {e}"));
+                    }
+                    break;
+                }
+                Ok(_) => println!("  (discarded reply with mismatched id)"),
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                    println!("  (upstream timeout)");
+                    break;
+                }
+                Err(e) => fail(&format!("relay upstream recv: {e}")),
+            }
         }
     }
 }
@@ -202,8 +220,12 @@ fn main() {
                     "--layout" => layout = it.next().cloned(),
                     "--upstream" => {
                         upstream = it.next().and_then(|s| s.parse::<Ipv4Addr>().ok());
-                        if upstream.is_none() {
-                            fail("--upstream needs an IPv4 address");
+                        match upstream {
+                            None => fail("--upstream needs an IPv4 address"),
+                            Some(ip) if ip.is_loopback() || ip.is_unspecified() => {
+                                fail("--upstream must not be loopback or unspecified (the relay would forward to itself)")
+                            }
+                            Some(_) => {}
                         }
                     }
                     _ => fail(&format!("unknown argument {a}")),
@@ -230,6 +252,12 @@ mod tests {
         assert_eq!(qname(b""), None);
         assert_eq!(qname(b"\x00\x00\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x3fabc"), None); // label runs past end
         assert_eq!(qname(b"\x00\x00\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\xc0\x0c\x00\x01\x00\x01"), None); // pointer in question
+    }
+    #[test]
+    fn reply_matches_checks_id() {
+        assert!(reply_matches(b"\x12\x34rest", b"\x12\x34other"));
+        assert!(!reply_matches(b"\x12\x34", b"\x12\x35"));
+        assert!(!reply_matches(b"\x12", b"\x12\x34"));
     }
     #[test]
     fn upstream_skips_loopback() {

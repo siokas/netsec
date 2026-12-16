@@ -31,6 +31,8 @@ extern "C" {
         value: CFPropertyListRef,
     ) -> u8;
     fn SCDynamicStoreRemoveValue(store: SCDynamicStoreRef, key: CFStringRef) -> u8;
+    fn SCError() -> i32;
+    fn SCErrorString(status: i32) -> *const std::os::raw::c_char;
 }
 
 extern "C" {
@@ -160,4 +162,14 @@ pub fn dict_pairs(value: &CFPropertyList) -> Vec<(CFType, CFType)> {
             (CFType::wrap_under_get_rule(k as CFTypeRef), CFType::wrap_under_get_rule(v as CFTypeRef))
         })
         .collect()
+}
+
+/// Last SystemConfiguration error as "code: text".
+pub fn last_error() -> String {
+    unsafe {
+        let code = SCError();
+        let p = SCErrorString(code);
+        let text = if p.is_null() { String::new() } else { std::ffi::CStr::from_ptr(p).to_string_lossy().into_owned() };
+        format!("SCError {code}: {text}")
+    }
 }
