@@ -183,6 +183,11 @@ extension ScanNetwork {
     /// Known to the daemon's inventory (scanned before), so it can be renamed and has devices.
     public var isRemembered: Bool { lastScan != nil || devices > 0 }
 
+    /// Sent with `start_scan` as `expected_network`: the daemon stops the scan
+    /// right after discovery if the network found is not this one. None for a
+    /// network never scanned (its `<cidr>@<iface>` placeholder).
+    public var expectedKey: String? { isRemembered ? key : nil }
+
     public var symbol: String { kind == "wifi" ? "wifi" : "cable.connector" }
 }
 
@@ -323,8 +328,23 @@ public enum ScanText {
         default:
             guard let m = s.message, !m.isEmpty else { return "Failed" }
             if m == "network changed" { return "Stopped: this Mac moved to another network" }
+            if m == differentNetworkMessage { return "Stopped: not the same network" }
             return "Failed: \(m)"
         }
+    }
+
+    /// The daemon's message when discovery found another network than the one chosen.
+    static let differentNetworkMessage = "different network"
+
+    /// The scan stopped after discovery: not the network that was chosen.
+    public static func isDifferentNetwork(_ s: ScanSummary) -> Bool {
+        s.status == "failed" && s.message == differentNetworkMessage
+    }
+
+    /// Says what happened when the scan found another network than `name`:
+    /// discovery ran (ARP), then the daemon stopped before scanning any port.
+    public static func differentNetwork(_ name: String) -> String {
+        "This isn’t the same network as \(name). Nothing was scanned beyond finding devices."
     }
 
     /// Sentences for `ScanAvailability.off`.

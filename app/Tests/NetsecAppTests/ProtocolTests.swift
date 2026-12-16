@@ -98,7 +98,10 @@ struct ProtocolTests {
         let net = "192.168.1.0/24@a4:91:b1:0c:22:01"
         let pairs: [(ClientMessage, String)] = [
             (.getNetworks(id: 20), "client_get_networks.json"),
-            (.startScan(id: 21, target: "192.168.1.0/24", interface: "en0", profile: "quick"), "client_start_scan.json"),
+            (.startScan(id: 21, target: "192.168.1.0/24", interface: "en0", profile: "quick", expectedNetwork: nil),
+             "client_start_scan.json"),
+            (.startScan(id: 21, target: "192.168.1.0/24", interface: "en0", profile: "quick", expectedNetwork: net),
+             "client_start_scan_expected.json"),
             (.cancelScan(id: 22, scanId: 7), "client_cancel_scan.json"),
             (.getDevices(id: 23, network: net), "client_get_devices.json"),
             (.getDevice(id: 24, network: net, mac: "00:11:32:aa:bb:cc"), "client_get_device.json"),
@@ -305,9 +308,12 @@ struct DevicesStoreTests {
         #expect(store.scanProgress?.phase == "ports")
         #expect(store.scanProgress?.done == 600)
 
+        #expect(store.lastFinished == nil)
         store.apply(.scanFinished(finished))
         #expect(store.activeScan == nil)
         #expect(store.scanProgress == nil)
+        // Kept even when no listed network has the finished scan's key.
+        #expect(store.lastFinished?.scan.scanId == 7)
         #expect(store.networks.first?.lastScan?.scanId == 7)
         #expect(store.networks.first?.lastScan?.message == "network changed")
     }

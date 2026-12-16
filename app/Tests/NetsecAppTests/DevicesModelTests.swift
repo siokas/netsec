@@ -165,6 +165,13 @@ struct DevicesModelTests {
         #expect(net("k", cidr: "192.168.1.0/24", scanned: true).isRemembered)
     }
 
+    @Test("A scan names the remembered network it expects; a never-scanned one names none")
+    func expectedNetworkKey() {
+        let home = "192.168.1.0/24@a4:91:b1:0c:22:01"
+        #expect(net(home, cidr: "192.168.1.0/24", scanned: true).expectedKey == home)
+        #expect(net("192.168.1.0/24@en0", cidr: "192.168.1.0/24").expectedKey == nil)
+    }
+
     // MARK: Progress and outcome
 
     @Test func progressText() {
@@ -185,9 +192,19 @@ struct DevicesModelTests {
         #expect(ScanText.outcome(summary(status: "cancelled")) == "Stopped before it finished")
         #expect(ScanText.outcome(summary(status: "failed", message: "network changed"))
                 == "Stopped: this Mac moved to another network")
+        #expect(ScanText.outcome(summary(status: "failed", message: "different network"))
+                == "Stopped: not the same network")
         #expect(ScanText.outcome(summary(status: "failed", message: "pcap broke")) == "Failed: pcap broke")
         #expect(ScanText.outcome(summary(status: "failed")) == "Failed")
         #expect(ScanText.outcome(summary(status: "running")) == "Running")
+    }
+
+    @Test func differentNetworkWording() {
+        #expect(ScanText.differentNetwork("Home")
+                == "This isn’t the same network as Home. Nothing was scanned beyond finding devices.")
+        #expect(ScanText.isDifferentNetwork(summary(status: "failed", message: "different network")))
+        #expect(!ScanText.isDifferentNetwork(summary(status: "failed", message: "network changed")))
+        #expect(!ScanText.isDifferentNetwork(summary(status: "completed")))
     }
 
     // MARK: Errors

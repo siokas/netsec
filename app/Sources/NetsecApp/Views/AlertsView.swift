@@ -210,6 +210,7 @@ struct AlertDetail: View {
         switch finding.toolId {
         case "scan.detect": "Scan detection"
         case "rules": "Rule"
+        case "devices.scan": "Devices"
         default: finding.toolId
         }
     }
@@ -245,6 +246,11 @@ struct AlertDetail: View {
             add("Port", "remote_port")
             add("Blocked", "target")
             add("Addresses", "addresses")
+        case "devices.scan":
+            add("Address", "ip")
+            add("Port", "port")
+            add("Evidence", "evidence")
+            add("What to do", "remediation")
         default:
             if case .object(let o) = d {
                 for k in o.keys.sorted() { out.append((k, o[k]!.display)) }

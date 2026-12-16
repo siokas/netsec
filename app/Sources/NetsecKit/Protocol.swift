@@ -427,7 +427,8 @@ public struct DeviceSummary: Codable, Sendable, Hashable, Identifiable {
     public var firstSeenMs: Int64
     public var lastSeenMs: Int64
     public var isSelf: Bool
-    /// More than 256 ports answered; only the lowest 256 were inspected.
+    /// The host answers (nearly) every port: more than 256 open ports, or 90 or
+    /// more of the top 100 on a quick scan. At most 256 ports are inspected.
     public var answersAllPorts: Bool = false
 
     public var id: String { mac }
@@ -565,7 +566,8 @@ public struct DeviceDetail: Codable, Sendable, Hashable {
     public var osEvidence: [String]
     public var ports: [PortDetail]
     public var risks: [DeviceRisk]
-    /// More than 256 ports answered; only the lowest 256 were inspected.
+    /// The host answers (nearly) every port: more than 256 open ports, or 90 or
+    /// more of the top 100 on a quick scan. At most 256 ports are inspected.
     public var answersAllPorts: Bool
 
     public init(from decoder: Decoder) throws {
@@ -682,7 +684,8 @@ public enum ClientMessage: Sendable {
     case saveRule(id: UInt64, rule: RuleSpec)
     case deleteRule(id: UInt64, ruleId: UInt64)
     case getNetworks(id: UInt64)
-    case startScan(id: UInt64, target: String, interface: String, profile: String)
+    /// `expectedNetwork`: the remembered network's key, or nil for one never scanned.
+    case startScan(id: UInt64, target: String, interface: String, profile: String, expectedNetwork: String?)
     case cancelScan(id: UInt64, scanId: UInt64)
     case getDevices(id: UInt64, network: String)
     case getDevice(id: UInt64, network: String, mac: String)
@@ -717,8 +720,9 @@ public enum ClientMessage: Sendable {
             ["type": "delete_rule", "id": id, "rule_id": ruleId]
         case .getNetworks(let id):
             ["type": "get_networks", "id": id]
-        case .startScan(let id, let target, let interface, let profile):
+        case .startScan(let id, let target, let interface, let profile, let expected):
             ["type": "start_scan", "id": id, "target": target, "interface": interface, "profile": profile]
+                .merging(expected.map { ["expected_network": $0] } ?? [:]) { a, _ in a }
         case .cancelScan(let id, let scanId):
             ["type": "cancel_scan", "id": id, "scan_id": scanId]
         case .getDevices(let id, let network):

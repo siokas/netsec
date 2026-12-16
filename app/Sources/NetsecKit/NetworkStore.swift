@@ -15,6 +15,9 @@ public final class NetworkStore {
     public private(set) var networks: [ScanNetwork] = []
     public private(set) var activeScan: ScanSummary?
     public private(set) var scanProgress: ScanProgress?
+    /// The latest `scan_finished`, whichever network it reports (a scan that
+    /// found a different network reports one that may not be listed).
+    public private(set) var lastFinished: ScanFinished?
     /// Device summaries by network key.
     public private(set) var devices: [String: [DeviceSummary]] = [:]
     /// Device detail by `"\(networkKey)/\(mac)"`, loaded on demand.
@@ -170,13 +173,14 @@ public final class NetworkStore {
 
     /// Starts a scan. The reply is the running scan or the daemon's error (for
     /// example `busy`, or `unavailable` when scanning is off).
-    public func startScan(target: String, interface: String, profile: String,
+    public func startScan(target: String, interface: String, profile: String, expectedNetwork: String? = nil,
                           completion: @escaping @MainActor (Result<ScanSummary, RequestError>) -> Void) {
         guard client.state.isConnected else {
             completion(.failure(RequestError(message: "Not connected to the daemon.")))
             return
         }
-        request({ .startScan(id: $0, target: target, interface: interface, profile: profile) }) { reply in
+        request({ .startScan(id: $0, target: target, interface: interface, profile: profile,
+                             expectedNetwork: expectedNetwork) }) { reply in
             switch reply {
             case .scanStarted(let s): completion(.success(s.scan))
             case .error(let e): completion(.failure(RequestError(message: e.message, code: e.errorCode)))
@@ -273,6 +277,7 @@ public final class NetworkStore {
             if let active = activeScan, active.scanId != f.scan.scanId { break }
             activeScan = nil
             scanProgress = nil
+            lastFinished = f
             if let i = networks.firstIndex(where: { $0.key == f.network }) {
                 networks[i].lastScan = f.scan
             }

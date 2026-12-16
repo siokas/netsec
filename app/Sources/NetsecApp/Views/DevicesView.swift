@@ -37,6 +37,8 @@ struct DevicesView: View {
     @State private var forgetting: DeviceSummary?
     @State private var renaming = false
     @State private var nameDraft = ""
+    /// The scan this page started, with the name of the network it expected.
+    @State private var started: (scanId: UInt64, network: String)?
     @FocusState private var nameFocused: Bool
 
     private var connected: Bool { store.client.state.isConnected }
@@ -98,6 +100,7 @@ struct DevicesView: View {
         }
         .onChange(of: network?.key) { old, new in adopt(old: old, new: new) }
         .onChange(of: router.scanRequest) { takeScanRequest() }
+        .onChange(of: store.lastFinished?.scan.scanId) { finished() }
         .onAppear { takeScanRequest() }
         .sheet(item: $confirming) { plan in
             ScanConfirm(target: plan.target) { dontAsk in
@@ -487,10 +490,25 @@ struct DevicesView: View {
             fail("Can’t Scan Now", availability.help)
             return
         }
-        store.startScan(target: plan.target, interface: plan.network.iface, profile: plan.profile) { result in
-            guard case .failure(let e) = result else { return }
-            if e.code == .unavailable { router.scanRefused = true }
-            fail("Couldn’t Start the Scan", ScanText.startScanError(e))
+        store.startScan(target: plan.target, interface: plan.network.iface, profile: plan.profile,
+                        expectedNetwork: plan.network.expectedKey) { result in
+            switch result {
+            case .success(let scan):
+                started = (scan.scanId, plan.network.name)
+            case .failure(let e):
+                if e.code == .unavailable { router.scanRefused = true }
+                fail("Couldn’t Start the Scan", ScanText.startScanError(e))
+            }
+        }
+    }
+
+    /// A scan this page started found another network than the one chosen:
+    /// say so, since nothing about it shows on the chosen network.
+    private func finished() {
+        guard let f = store.lastFinished, let s = started, f.scan.scanId == s.scanId else { return }
+        started = nil
+        if ScanText.isDifferentNetwork(f.scan) {
+            fail("Not the Same Network", ScanText.differentNetwork(s.network))
         }
     }
 
