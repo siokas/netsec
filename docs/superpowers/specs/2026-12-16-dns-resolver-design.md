@@ -192,29 +192,32 @@ Replaces the placeholder.
 
 ## 11. Spike results (2026-12-16, macOS 26, Wi‑Fi on en0)
 
-Run with a throwaway probe (plan `docs/superpowers/plans/2026-12-16-dns-override-spike.md`, removed after this section was written). Network: router 192.168.1.1, DHCP option 6 = 192.168.1.1, and an IPv6 DNS server announced by the router, `fe80::1%en0`.
+Run with a throwaway probe (plan `docs/superpowers/plans/2026-12-16-dns-override-spike.md`, removed after this section was written). Evidence is the probe output the user pasted into the session (both runs). Network: router 192.168.1.1, DHCP option 6 = 192.168.1.1, and an IPv6 DNS server announced by the router, `fe80::1%en0`.
 
-**Layout tried: `supplemental`.** Key `State:/Network/Service/netsec-spike/DNS`, added with `SCDynamicStoreAddTemporaryValue`, value `{ServerAddresses: ["127.0.0.1"], SupplementalMatchDomains: [""], SupplementalMatchOrders: [0], SearchOrder: 1}`.
+**Layout tried: `supplemental`.** Key `State:/Network/Service/netsec-spike/DNS`, added with `SCDynamicStoreAddTemporaryValue`, value `{ServerAddresses: ["127.0.0.1"], SupplementalMatchDomains: [""], SupplementalMatchOrders: [0], SearchOrder: 1}` (as written by the probe's code; `State:/Network/Global/DNS` then showed `SearchOrder = 0`, so configd assigns the final order itself).
+
+**Why it wins (check 2):** configd treats a supplemental entry for the empty domain as matching every name and gives it order 0, ahead of the network's default resolver (order 200000). Supplemental matching is by most specific domain, so an entry for a real domain (split DNS) still wins for that domain.
 
 | Check | Result | What was seen |
 |---|---|---|
-| 1. Becomes the default resolver | Pass | `scutil --dns` resolver #1 = `127.0.0.1` (flags `Supplemental`). `State:/Network/Global/DNS` became `{ServerAddresses: [127.0.0.1], __CONFIGURATION_ID__: "Supplemental: netsec-spike 0", __ORDER__: 0}`. The relay logged `example.com` and all normal browsing (A, AAAA, HTTPS, PTR and SVCB queries). |
+| 1. Becomes the default resolver | Pass | `scutil --dns` resolver #1 = `127.0.0.1` (flags `Supplemental`). `State:/Network/Global/DNS` became `{ServerAddresses: [127.0.0.1], SearchOrder: 0, __CONFIGURATION_ID__: "Supplemental: netsec-spike 0", __ORDER__: 0}`. `dscacheutil -q host -a name example.com` resolved, and the relay logged it and all normal browsing (query types 1, 28, 65, 12 and 64: A, AAAA, HTTPS, PTR, SVCB). |
 | 3. `kill -9` returns to the network's DNS | Pass | Within 2 s resolver #1 was `fe80::1%en0` again, `dig` and `dscacheutil` resolved, and the netsec key was gone. No recovery needed. |
-| Clean stop (SIGINT) | Pass | Key removed, resolver #1 back to `fe80::1%en0`, `dig` resolves. |
-| 4. Split DNS still works | Pass | With `/etc/resolver/spike.test` in place (after configd picked it up, about 5 s), `scutil --dns` listed it as its own resolver and `router.spike.test` never reached the relay. A more specific domain wins over our empty-domain entry. |
-| 5. Network's DNS readable during the override | Pass | `State:/Network/Service/<service>/DNS` keys of the network's own services keep their values (`DHCP-en0` → 192.168.1.1; the IPv6 service key holds `fe80::1%en0`), and DHCP `Option_6` stays readable. Only `State:/Network/Global/DNS` and `/etc/resolv.conf` show `127.0.0.1`. |
+| Clean stop (SIGINT) | Pass | Key removed, resolver #1 back to `fe80::1%en0`, `dig` resolves. The probe acted on SIGINT only after the query in progress finished. |
+| 4. Split DNS still works | Pass (`/etc/resolver` only) | Run 1 was inconclusive: the check ran straight after the file was created, `scutil --dns` did not list it yet and `router.spike.test` reached the relay. Run 2 waited 5 s: `scutil --dns` listed `spike.test` as its own resolver and `router.spike.test` never reached the relay. **A VPN's split DNS was not tested** (no VPN available); it uses the same supplemental mechanism, so it is expected to behave the same, but this is unverified. |
+| 5. Network's DNS readable during the override | Pass | `State:/Network/Service/<service>/DNS` keys of the network's own services keep their values (`DHCP-en0` → 192.168.1.1, read during the override), and DHCP `Option_6` stays readable. The IPv6 service key (`State:/Network/Service/D5099EFE-…/DNS`) was listed during the override but its value was not printed; after the kill, Global DNS showed `fe80::1%en0` from it. `State:/Network/Global/DNS` shows `127.0.0.1` during the override. `/etc/resolv.conf` was not checked; it is expected to show `127.0.0.1` too. |
 
 **Layout `replace-primary`: not run.** `supplemental` passed every check under the pass rule (7.1). `replace-primary` could at best repeat that, and at worst leave the IPv4 service without DNS until a DHCP renew.
 
-**Approach IPv4 ordering / `OverridePrimary`: not tried** by design, because it changes routing.
+**Approach IPv4 ordering / `OverridePrimary`: not tried**, because the spike plan's constraints forbid writing `IPv4`/`IPv6` keys (it changes routing).
 
 **Verdict: approach B holds, with the `supplemental` layout.** The full build uses an own-service key `State:/Network/Service/<netsec id>/DNS` with the value above.
 
 **What this changes in the design:**
 
-- **Upstream servers (7.2, 7.4).** Read them from the network's own `State:/Network/Service/<id>/DNS` keys (never our key, never `State:/Network/Global/DNS` or `/etc/resolv.conf`), in the order macOS uses them without netsec. On this network the default is the **IPv6 link-local** server `fe80::1%en0`, so the forwarder must support IPv6 upstreams, including link-local addresses with their interface scope. DHCP `Option_6` is a fallback source.
-- **Reply matching (7.2).** The router sent many duplicate or late replies. The forwarder must match each reply to its query by ID and question, and drop the rest.
+- **Upstream servers (7.2, 7.4; this replaces 7.4's "primary service" wording).** Read them from the DNS keys of all the network's own services on the primary interface, IPv4 and IPv6 (`State:/Network/Service/<id>/DNS`; never our key, never `State:/Network/Global/DNS` or `/etc/resolv.conf`). Watch all of them, not only the primary service. The ordering macOS would use without netsec is not measured here; the builder reproduces it from each entry's order and decides how. On this network the default is the **IPv6 link-local** server `fe80::1%en0`, so the forwarder must support IPv6 upstreams, including link-local addresses with their interface scope. DHCP `Option_6` is a fallback source.
+- **Reply matching (7.2, 7.11).** The router sent many duplicate or late replies. The forwarder must match each reply to its query by ID and question, and drop the rest. This adds to 7.2's "relay the answer unchanged" (a matched answer is still relayed unchanged) and needs a test in 7.11.
 - **Concurrency (7.2).** The single-threaded probe made mDNSResponder repeat queries while it waited. The real forwarder handles queries concurrently (within `max_in_flight`).
-- **Shutdown (7.4).** Removing the key on SIGINT/SIGTERM works and takes effect at once. The daemon must not wait for a query in progress before removing it.
+- **Shutdown (7.4).** Removing the key on SIGINT/SIGTERM works and DNS switches back at once. The probe waited for the query in progress before acting; the daemon must remove the key first, without waiting.
+- **Loopback address.** The override advertises `127.0.0.1` only. Binding `[::1]:53` as well (Goal 1) is harmless but unused unless also advertised; the builder decides whether to keep it.
 - **Device scanner (7.6).** It takes its servers from the same per-service source, since `/etc/resolv.conf` shows `127.0.0.1` while the override is on.
-- **configd pick-up delay.** configd takes a few seconds to notice changes such as new `/etc/resolver` files. The network-change watch should expect such delays and not treat one stale read as final.
+- **configd pick-up delay.** configd did not list a new `/etc/resolver` file immediately but did within 5 s (not measured more finely). Goal 3's "within a few seconds" stands; the network-change watch should expect such delays and not treat one stale read as final.
