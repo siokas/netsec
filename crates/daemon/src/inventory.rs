@@ -15,7 +15,7 @@ use netsec_proto::v1 as p;
 use netsec_scan::job::{HostResult, JobOutcome, JobStatus, PortSet, Profile};
 use netsec_scan::ports::TOP_100;
 use netsec_scan::probe::{PortInfo, RdpProto, RedisAuth, Service};
-use netsec_scan::risk::{Risk, Severity};
+use netsec_scan::risk::{Risk, Severity, port_confirmed};
 use netsec_scan::target::{Attached, IfaceKind, Ipv4Net};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -24,15 +24,13 @@ use std::net::Ipv4Addr;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
+/// Networks remembered. Scanning another one evicts the network scanned longest ago.
 pub const MAX_NETWORKS: usize = 8;
 pub const MAX_DEVICES: usize = 4096;
 /// Scan summaries kept per network.
 pub const MAX_SCANS: usize = 20;
 pub const TOOL_ID: &str = "devices.scan";
 
-/// Open ports out of the top 100 from which a quick scan treats a host as
-/// answering every port.
-const TARPIT_TOP100: usize = 90;
 const BANNER_MAX: usize = 1024;
 const TITLE_MAX: usize = 256;
 const SANS_MAX: usize = 32;
@@ -51,8 +49,6 @@ const NEW_PORT: &str = "change.new_port";
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum InventoryError {
-    #[error("at most {MAX_NETWORKS} networks are remembered; forget one first")]
-    TooManyNetworks,
     #[error("at most {MAX_DEVICES} devices are remembered per network")]
     TooManyDevices,
     #[error("unknown network")]
@@ -151,11 +147,13 @@ pub fn network_key(cidr: Ipv4Net, gateway_mac: Option<[u8; 6]>, iface: &str) -> 
     }
 }
 
-/// Device id within a network: the MAC, or `ip:<addr>` for this Mac and
-/// devices without one.
+/// Device id within a network: the MAC, or `ip:<addr>` for this Mac, for
+/// devices without one and for a MAC that answered at several addresses in
+/// this scan (it identifies none of them). This Mac keeps the id it was first
+/// stored under (see `apply_host`).
 fn device_id(h: &HostResult) -> String {
     match h.mac {
-        Some(m) if !h.is_self => mac_str(m),
+        Some(m) if !h.is_self && !h.shared_mac => mac_str(m),
         _ => format!("ip:{}", h.ip),
     }
 }
@@ -474,12 +472,13 @@ fn risk_checked(h: &HostResult, check_id: &str, port: Option<u16>) -> bool {
         // Closed, unless the host answers every port and this one lies above
         // the 256 that were inspected (open, just not reported).
         None => !h.answers_all_ports || h.open.last().is_some_and(|last| port <= last.port),
-        Some(pi) => has_detail(check_id, pi),
+        Some(pi) => has_detail(check_id, pi, h.answers_all_ports),
     }
 }
 
-/// Whether `pi` carries what check `check_id` looks at.
-fn has_detail(check_id: &str, pi: &PortInfo) -> bool {
+/// Whether `pi` carries what check `check_id` looks at. On a host answering
+/// every port, an open port number alone checks nothing.
+fn has_detail(check_id: &str, pi: &PortInfo, answers_all: bool) -> bool {
     let family = check_id.split('.').next().unwrap_or_default();
     match (family, check_id) {
         ("smb", _) => pi.smb.is_some(),
@@ -489,7 +488,7 @@ fn has_detail(check_id: &str, pi: &PortInfo) -> bool {
         ("tls", _) => pi.tls.is_some(),
         (_, "vnc.open") => pi.service == Service::Vnc,
         (_, "ftp.open") => pi.service == Service::Ftp,
-        (_, "telnet.open" | "db.exposed") => true,
+        (_, "telnet.open" | "db.exposed") => !answers_all || port_confirmed(pi),
         // Unknown checks are never resolved by absence.
         _ => false,
     }
@@ -606,6 +605,7 @@ impl Inventory {
     ) -> Result<p::ScanSummary, InventoryError> {
         let id = self.file.next_scan_id;
         self.begin_scan_as(key, att, target, profile, id, now_ms)
+            .map(|(scan, _)| scan)
     }
 
     /// Takes the next scan id, for a scan whose network is not known yet
@@ -625,10 +625,26 @@ impl Inventory {
         profile: Profile,
         scan_id: u64,
         now_ms: i64,
-    ) -> Result<p::ScanSummary, InventoryError> {
+    ) -> Result<(p::ScanSummary, Option<String>), InventoryError> {
         let nets = &mut self.file.networks;
+        // A new network beyond the limit evicts the one scanned longest ago,
+        // with its devices. The caller removes its alerts.
+        let mut evicted = None;
         if !nets.contains_key(key) && nets.len() >= MAX_NETWORKS {
-            return Err(InventoryError::TooManyNetworks);
+            let last_scan = |n: &Network| {
+                n.scans
+                    .last()
+                    .map_or(i64::MIN, |s| s.finished_ms.unwrap_or(s.started_ms))
+            };
+            if let Some(old) = nets
+                .iter()
+                .min_by_key(|(_, n)| last_scan(n))
+                .map(|(k, _)| k.clone())
+            {
+                let n = nets.remove(&old);
+                tracing::info!(network = %old, devices = n.map_or(0, |n| n.devices.len()), max = MAX_NETWORKS, "network limit reached; forgot the network scanned longest ago");
+                evicted = Some(old);
+            }
         }
         let net = nets.entry(key.to_string()).or_insert_with(|| Network {
             name: None,
@@ -667,7 +683,7 @@ impl Inventory {
         net.scans.push(scan.clone());
         let extra = net.scans.len().saturating_sub(MAX_SCANS);
         net.scans.drain(..extra);
-        Ok(scan)
+        Ok((scan, evicted))
     }
 
     /// Merges one host result of the running scan into the inventory.
@@ -683,7 +699,12 @@ impl Inventory {
             .get_mut(key)
             .ok_or(InventoryError::UnknownNetwork)?;
         let scan_id = net.running_mut().ok_or(InventoryError::NotRunning)?.scan_id;
-        let id = device_id(h);
+        // This Mac is one device whatever address DHCP gave it.
+        let id = net
+            .devices
+            .iter()
+            .find(|(_, d)| h.is_self && d.is_self)
+            .map_or_else(|| device_id(h), |(k, _)| k.clone());
         let is_new = !net.devices.contains_key(&id);
         if is_new && net.devices.len() >= MAX_DEVICES {
             return Err(InventoryError::TooManyDevices);
@@ -730,11 +751,9 @@ impl Inventory {
             .entry(id.clone())
             .or_insert_with(|| Device::new(h, now_ms));
 
-        // A quick scan that finds nearly every port open is a host answering
-        // all ports (SYN proxy, tarpit), like a full scan past the 256 cap.
-        let answers_all = h.answers_all_ports
-            || (h.ports_checked == PortSet::Top100
-                && h.open.iter().filter(|pi| in_top100(pi.port)).count() >= TARPIT_TOP100);
+        // A host answering all ports (SYN proxy, tarpit), as the job decided
+        // (`job::answers_all_ports`): no new-port signal from it.
+        let answers_all = h.answers_all_ports;
 
         // change.new_port: open now, checked and not open by the previous scan
         // that checked it. A host answering every port gives no signal.
@@ -765,7 +784,7 @@ impl Inventory {
                 dev.ports.clear();
                 dev.checked_all_ms = Some(now_ms);
                 dev.checked_top100_ms = Some(now_ms);
-                dev.answers_all_ports = h.answers_all_ports;
+                dev.answers_all_ports = answers_all;
             }
             PortSet::Top100 => {
                 dev.ports.retain(|port, _| !in_top100(*port));
@@ -1119,7 +1138,7 @@ mod tests {
     fn reserved_scan_id_is_used_once() {
         let mut inv = Inventory::empty(None);
         let id = inv.reserve_scan_id();
-        let s = inv
+        let (s, _) = inv
             .begin_scan_as(
                 &key1(),
                 &attached("192.168.1.0/24"),
@@ -1447,8 +1466,12 @@ mod tests {
                 .unwrap();
             inv.finish_scan(&k, &completed(), 2);
         }
-        let r = inv.begin_scan("192.168.1.0/24@en9", &att, att.net, Profile::Quick, 1);
-        assert!(matches!(r, Err(InventoryError::TooManyNetworks)));
+        // A ninth network makes room by evicting the one scanned longest ago.
+        assert!(
+            inv.begin_scan("192.168.1.0/24@en9", &att, att.net, Profile::Quick, 1)
+                .is_ok()
+        );
+        assert_eq!(inv.networks().len(), MAX_NETWORKS);
 
         let k = "192.168.1.0/24@en0";
         inv.begin_scan(k, &att, att.net, Profile::Quick, 1).unwrap();
@@ -1724,16 +1747,123 @@ mod tests {
             "192.168.1.0/24",
             &[host(5, 5, &[22, 80, 443], PortSet::Top100)],
         );
-        let a = scan(
-            &mut inv,
-            &k,
-            "192.168.1.0/24",
-            &[host(5, 5, &TOP_100, PortSet::Top100)],
-        );
+        // The job flags a quick scan with 90+ of the top 100 open (job::answers_all_ports).
+        let mut tarpit = host(5, 5, &TOP_100, PortSet::Top100);
+        tarpit.answers_all_ports = true;
+        let a = scan(&mut inv, &k, "192.168.1.0/24", &[tarpit]);
         assert!(keys(&a).is_empty(), "{:?}", keys(&a));
         assert!(inv.detail(&k, &mac_s(5)).unwrap().answers_all_ports);
         // The table row carries the flag too.
         assert!(inv.summaries(&k).unwrap()[0].answers_all_ports);
+    }
+
+    #[test]
+    fn ninth_network_evicts_the_one_scanned_longest_ago() {
+        let mut inv = Inventory::empty(None);
+        let att = attached("192.168.1.0/24");
+        // en3 was scanned first; the others later, in order.
+        let order = [3, 0, 1, 2, 4, 5, 6, 7];
+        for (t, i) in order.iter().enumerate() {
+            let k = format!("192.168.1.0/24@en{i}");
+            let at = 100 * i64::try_from(t).unwrap();
+            inv.begin_scan(&k, &att, att.net, Profile::Quick, at)
+                .unwrap();
+            inv.apply_host(&k, &host(5, 5, &[], PortSet::Top100), at)
+                .unwrap();
+            inv.finish_scan(&k, &completed(), at + 10).unwrap();
+        }
+        // en0 is scanned again: it is now the most recent, not a candidate.
+        let k0 = "192.168.1.0/24@en0";
+        inv.begin_scan(k0, &att, att.net, Profile::Quick, 5_000)
+            .unwrap();
+        inv.finish_scan(k0, &completed(), 5_010).unwrap();
+        let id = inv.reserve_scan_id();
+        let (scan, evicted) = inv
+            .begin_scan_as(
+                "192.168.1.0/24@en9",
+                &att,
+                att.net,
+                Profile::Quick,
+                id,
+                6_000,
+            )
+            .unwrap();
+        assert_eq!(scan.status, "running");
+        assert_eq!(evicted.as_deref(), Some("192.168.1.0/24@en3"));
+        let keys: Vec<String> = inv.networks().into_iter().map(|n| n.key).collect();
+        assert_eq!(keys.len(), MAX_NETWORKS);
+        assert!(!keys.contains(&"192.168.1.0/24@en3".to_string()));
+        assert!(keys.contains(&"192.168.1.0/24@en9".to_string()));
+        // Its devices are gone with it.
+        assert!(inv.summaries("192.168.1.0/24@en3").is_none());
+        // A known network evicts nothing.
+        let id = inv.reserve_scan_id();
+        let (_, evicted) = inv
+            .begin_scan_as(k0, &att, att.net, Profile::Quick, id, 7_000)
+            .unwrap();
+        assert_eq!(evicted, None);
+    }
+
+    #[test]
+    fn hosts_sharing_a_mac_are_separate_devices() {
+        let k = key1();
+        let mut inv = Inventory::empty(None);
+        let pair = || {
+            let mut a = host(5, 9, &[22], PortSet::Top100);
+            let mut b = host(6, 9, &[80], PortSet::Top100);
+            a.shared_mac = true;
+            b.shared_mac = true;
+            [a, b]
+        };
+        let first = scan(&mut inv, &k, "192.168.1.0/24", &pair());
+        let mut ids: Vec<String> = first.iter().map(|a| a.summary.mac.clone()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, ["ip:192.168.1.5", "ip:192.168.1.6"]);
+        assert_eq!(inv.summaries(&k).unwrap().len(), 2);
+        // The same answer again: no port "moves" between them.
+        let again = scan(&mut inv, &k, "192.168.1.0/24", &pair());
+        assert!(keys(&again).is_empty(), "{:?}", keys(&again));
+        let d = inv.detail(&k, "ip:192.168.1.5").unwrap();
+        assert_eq!(d.summary.open_ports, vec![22]);
+        assert_eq!(
+            inv.detail(&k, "ip:192.168.1.6").unwrap().summary.open_ports,
+            vec![80]
+        );
+    }
+
+    #[test]
+    fn this_mac_is_one_device_across_address_changes() {
+        let k = key1();
+        let mut inv = Inventory::empty(None);
+        let me = |last: u8| {
+            let mut h = host(last, 20, &[22], PortSet::Top100);
+            h.is_self = true;
+            h
+        };
+        scan(&mut inv, &k, "192.168.1.0/24", &[me(20)]);
+        // DHCP gave this Mac another address.
+        let a = scan(&mut inv, &k, "192.168.1.0/24", &[me(21)]);
+        assert!(keys(&a).is_empty(), "{:?}", keys(&a));
+        let all = inv.summaries(&k).unwrap();
+        assert_eq!(all.len(), 1, "{all:?}");
+        assert!(all[0].is_self && all[0].online);
+        assert_eq!(all[0].ip, "192.168.1.21");
+    }
+
+    #[test]
+    fn unconfirmed_port_on_tarpit_keeps_risk_state() {
+        let k = key1();
+        let mut inv = Inventory::empty(None);
+        let mut h = host(5, 5, &[23], PortSet::Top100);
+        h.risks = vec![telnet_risk()];
+        scan(&mut inv, &k, "192.168.1.0/24", &[h]);
+        // Now the host answers every port: 23 is open, no banner, and the job raised no
+        // risk for it. That says nothing about Telnet, so the risk is not resolved.
+        let mut t = host(5, 5, &TOP_100, PortSet::Top100);
+        t.answers_all_ports = true;
+        let a = scan(&mut inv, &k, "192.168.1.0/24", &[t]);
+        assert!(a[0].resolved.is_empty(), "{:?}", a[0].resolved);
+        assert_eq!(inv.detail(&k, &mac_s(5)).unwrap().risks[0].state, "open");
     }
 
     #[test]

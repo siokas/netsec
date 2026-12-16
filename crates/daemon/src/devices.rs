@@ -576,7 +576,7 @@ impl Actor {
                     a.scan.scan_id,
                     a.scan.started_ms,
                 ) {
-                    Ok(s) => {
+                    Ok((s, _evicted)) => {
                         a.scan.status = s.status;
                         a.key = Some(key);
                         self.dirty = true;
