@@ -38,6 +38,12 @@ pub fn details(pid: i32) -> Option<ProcDetails> {
     })
 }
 
+/// Start time of `pid` as (seconds, microseconds); `None` when unreadable.
+pub fn start_time(pid: i32) -> Option<(u64, u64)> {
+    let bsd = proc_pid::pidinfo::<BSDInfo>(pid, 0).ok()?;
+    Some((bsd.pbi_start_tvsec, bsd.pbi_start_tvusec))
+}
+
 fn user_name(uid: u32) -> Option<String> {
     let mut buf = vec![0u8; 1024];
     // SAFETY: an all-zero `passwd` is a valid value for the out-parameter (null pointers, zero ints).
