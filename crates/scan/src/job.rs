@@ -57,10 +57,16 @@ pub enum Profile {
     Full,
 }
 
-#[derive(Debug, Clone)]
+/// The DNS servers a job may ask for reverse names (`rdns_server` still
+/// picks only one inside the scanned network).
+pub type DnsServers = Arc<dyn Fn() -> Vec<IpAddr> + Send + Sync>;
+
+#[derive(Clone)]
 pub struct JobConfig {
     pub limits: Limits,
     pub max_hosts: usize,
+    /// Read once per job. Default: `/etc/resolv.conf` (`names::dns_servers`).
+    pub dns_servers: DnsServers,
     #[cfg(test)]
     test: TestHooks,
 }
@@ -92,6 +98,15 @@ impl std::fmt::Debug for TestHooks {
     }
 }
 
+impl std::fmt::Debug for JobConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JobConfig")
+            .field("limits", &self.limits)
+            .field("max_hosts", &self.max_hosts)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Default for JobConfig {
     fn default() -> Self {
         Self::new(Limits::default(), MAX_HOSTS)
@@ -103,6 +118,7 @@ impl JobConfig {
         Self {
             limits,
             max_hosts,
+            dns_servers: Arc::new(dns_servers),
             #[cfg(test)]
             test: TestHooks::default(),
         }
@@ -647,7 +663,7 @@ async fn phases(
     let inspector = cfg.inspector();
     let resolver = cfg.resolver();
     // Reverse DNS only to a resolver on the scanned network itself; read once per job.
-    let dns = rdns_server(&dns_servers(), att.net);
+    let dns = rdns_server(&(cfg.dns_servers)(), att.net);
     let mut work = Vec::new();
     for (ip, f) in &live {
         let mut p = open.remove(ip).unwrap_or_default();
@@ -1230,6 +1246,32 @@ mod tests {
             ),
             collect(rx)
         )
+    }
+
+    #[tokio::test]
+    async fn rdns_uses_injected_servers() {
+        let mut cfg = JobConfig::loopback_for_tests();
+        cfg.test.ports = Some(Vec::new());
+        // One server outside the scanned network, one inside it.
+        cfg.dns_servers = Arc::new(|| {
+            vec![
+                IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
+                IpAddr::V4(Ipv4Addr::new(127, 0, 0, 53)),
+            ]
+        });
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen2 = Arc::clone(&seen);
+        cfg.test.resolver = Some(Arc::new(move |_, dns| {
+            seen2.lock().unwrap().push(dns);
+            Box::pin(async { Names::default() })
+        }));
+        let env = TestEnv::new();
+        let (out, _) = run_collect(&env, "127.0.0.1/32", Profile::Quick, &cfg).await;
+        assert_eq!(out.status, JobStatus::Completed);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![Some(Ipv4Addr::new(127, 0, 0, 53))]
+        );
     }
 
     #[tokio::test]

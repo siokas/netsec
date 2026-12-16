@@ -22,8 +22,8 @@ pub use attached::{attached_networks, from_devices};
 pub use connect::{Limits, PortState, scan_ports};
 pub use error::ScanError;
 pub use job::{
-    Accept, DIFFERENT_NETWORK, Env, HostResult, JobConfig, JobEvent, JobOutcome, JobStatus, Phase,
-    PortSet, Profile, SystemEnv, run, run_expecting,
+    Accept, DIFFERENT_NETWORK, DnsServers, Env, HostResult, JobConfig, JobEvent, JobOutcome,
+    JobStatus, Phase, PortSet, Profile, SystemEnv, run, run_expecting,
 };
 pub use names::{Names, os_guess, resolve_names};
 pub use ports::TOP_100;

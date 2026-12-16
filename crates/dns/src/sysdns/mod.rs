@@ -35,6 +35,11 @@ const GLOBAL_V6: &str = "State:/Network/Global/IPv6";
 pub struct StoreView {
     pub primary_v4_iface: Option<String>,
     pub primary_v6_iface: Option<String>,
+    /// `PrimaryService` of `State:/Network/Global/IPv4`: its servers come
+    /// first among the IPv4 services.
+    pub primary_v4_service: Option<String>,
+    /// `PrimaryService` of `State:/Network/Global/IPv6`.
+    pub primary_v6_service: Option<String>,
     pub services: Vec<ServiceDns>,
 }
 
@@ -51,7 +56,9 @@ pub struct ServiceDns {
 
 /// The network's own DNS servers on the primary interface(s), port 53.
 ///
-/// IPv4 services first, then IPv6 ones; our own service, loopback,
+/// IPv4 services first, then IPv6 ones; within each family the primary
+/// service (`PrimaryService`) first, then the others in service id order.
+/// Our own service, loopback,
 /// unspecified and unparsable addresses are dropped, as are link-local
 /// addresses whose interface `scope` does not know. Duplicates are removed,
 /// first occurrence kept.
@@ -63,12 +70,17 @@ pub fn select_upstreams(view: &StoreView, scope: impl Fn(&str) -> Option<u32>) -
                 .as_ref()
                 .is_some_and(|i| primaries.iter().any(|p| p.as_ref() == Some(i)))
     };
-    let ordered = view
-        .services
-        .iter()
-        .filter(|s| !s.is_v6)
-        .chain(view.services.iter().filter(|s| s.is_v6))
-        .filter(on_primary);
+    let mut ordered: Vec<&ServiceDns> = Vec::new();
+    for (v6, primary) in [
+        (false, &view.primary_v4_service),
+        (true, &view.primary_v6_service),
+    ] {
+        let family = view.services.iter().filter(|s| s.is_v6 == v6);
+        let is_primary = |s: &&ServiceDns| primary.as_deref() == Some(s.service_id.as_str());
+        ordered.extend(family.clone().filter(is_primary));
+        ordered.extend(family.filter(|s| !is_primary(s)));
+    }
+    ordered.retain(|s| on_primary(s));
 
     let mut out = Vec::new();
     for svc in ordered {
@@ -138,11 +150,11 @@ fn read_view(store: &ffi::Store) -> StoreView {
                 .and_then(|n| n.as_str().map(str::to_owned))
         })
     };
-    let primary = |key: &str| {
-        store.value(key).and_then(|v| {
-            v.get("PrimaryInterface")
-                .and_then(|n| n.as_str().map(str::to_owned))
-        })
+    let global_v4 = store.value(GLOBAL_V4);
+    let global_v6 = store.value(GLOBAL_V6);
+    let field = |v: &Option<ffi::Plist>, name: &str| {
+        v.as_ref()
+            .and_then(|v| v.get(name).and_then(|n| n.as_str().map(str::to_owned)))
     };
     let mut keys = store.keys(DNS_KEYS);
     keys.sort();
@@ -171,10 +183,19 @@ fn read_view(store: &ffi::Store) -> StoreView {
         })
         .collect();
     StoreView {
-        primary_v4_iface: primary(GLOBAL_V4),
-        primary_v6_iface: primary(GLOBAL_V6),
+        primary_v4_iface: field(&global_v4, "PrimaryInterface"),
+        primary_v6_iface: field(&global_v6, "PrimaryInterface"),
+        primary_v4_service: field(&global_v4, "PrimaryService"),
+        primary_v6_service: field(&global_v6, "PrimaryService"),
         services,
     }
+}
+
+/// Raises the soft open-file limit toward `want` (never above the hard
+/// limit) and returns the soft limit in force afterwards (the old one if
+/// raising is refused). Errs only when the limit cannot be read.
+pub fn raise_open_files(want: u64) -> std::io::Result<u64> {
+    ffi::raise_nofile(want)
 }
 
 /// Reads `ServerAddresses` of a DNS key through a fresh, read-only store
@@ -281,18 +302,37 @@ fn run(
 ) {
     let value = override_dict().as_CFType();
     let mut on = false;
+    let mut first = true;
     let mut next_poll = Instant::now();
     loop {
         let now = Instant::now();
         if now >= next_poll {
             let fresh = select_upstreams(&read_view(store), ffi::if_index);
-            upstreams.send_if_modified(|cur| {
-                let changed = *cur != fresh;
-                if changed {
-                    *cur = fresh;
+            if first {
+                // Always announce the first list, even an empty one, so a
+                // waiter knows the network has been read.
+                upstreams.send_replace(fresh);
+                first = false;
+            } else {
+                upstreams.send_if_modified(|cur| {
+                    let changed = *cur != fresh;
+                    if changed {
+                        *cur = fresh;
+                    }
+                    changed
+                });
+            }
+            // configd may have restarted and lost our temporary key.
+            if on && store.value(OVERRIDE_KEY).is_none() {
+                match store.add_temporary(OVERRIDE_KEY, &value) {
+                    Ok(()) => tracing::warn!(
+                        "DNS override key was missing (configd restart?); added it again"
+                    ),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "DNS override key was missing and could not be added again")
+                    }
                 }
-                changed
-            });
+            }
             next_poll = now + poll;
             continue;
         }
@@ -354,6 +394,8 @@ mod tests {
         StoreView {
             primary_v4_iface: Some(primary.into()),
             primary_v6_iface: Some(primary.into()),
+            primary_v4_service: None,
+            primary_v6_service: None,
             services: vec![
                 svc("D5099EFE", "en0", true, &["fe80::1%en0"]),
                 svc("DHCP-en0", "en0", false, &["192.168.1.1"]),
@@ -381,10 +423,46 @@ mod tests {
     }
 
     #[test]
+    fn primary_service_comes_first() {
+        // Two IPv4 services on en0: service id order would put "A-vpn" first.
+        let mut view = StoreView {
+            primary_v4_iface: Some("en0".into()),
+            primary_v6_iface: Some("en0".into()),
+            primary_v4_service: Some("B-wifi".into()),
+            primary_v6_service: Some("D-v6".into()),
+            services: vec![
+                svc("A-vpn", "en0", false, &["10.8.0.1"]),
+                svc("B-wifi", "en0", false, &["192.168.1.1"]),
+                svc("C-v6", "en0", true, &["2001:db8::1"]),
+                svc("D-v6", "en0", true, &["2001:db8::2"]),
+            ],
+        };
+        let want: Vec<SocketAddr> = vec![
+            v4([192, 168, 1, 1]),
+            v4([10, 8, 0, 1]),
+            "[2001:db8::2]:53".parse().unwrap(),
+            "[2001:db8::1]:53".parse().unwrap(),
+        ];
+        assert_eq!(select_upstreams(&view, en0_scope), want);
+        // Without a primary service, service id order stays.
+        view.primary_v4_service = None;
+        view.primary_v6_service = None;
+        let want: Vec<SocketAddr> = vec![
+            v4([10, 8, 0, 1]),
+            v4([192, 168, 1, 1]),
+            "[2001:db8::1]:53".parse().unwrap(),
+            "[2001:db8::2]:53".parse().unwrap(),
+        ];
+        assert_eq!(select_upstreams(&view, en0_scope), want);
+    }
+
+    #[test]
     fn own_and_loopback_are_never_upstreams() {
         let view = StoreView {
             primary_v4_iface: Some("en0".into()),
             primary_v6_iface: None,
+            primary_v4_service: None,
+            primary_v6_service: None,
             services: vec![
                 svc(OWN_SERVICE_ID, "en0", false, &["127.0.0.1"]),
                 svc(
@@ -434,6 +512,8 @@ mod tests {
         let view = StoreView {
             primary_v4_iface: Some("en0".into()),
             primary_v6_iface: Some("en0".into()),
+            primary_v4_service: None,
+            primary_v6_service: None,
             services: vec![
                 svc("v6", "en0", true, &["2001:db8::53", "192.168.1.1"]),
                 svc(

@@ -8,6 +8,7 @@ mod attrib;
 mod config;
 mod convert;
 mod devices;
+mod dns;
 mod enforce;
 mod engine;
 mod frames;
@@ -22,8 +23,9 @@ use config::Config;
 use std::path::PathBuf;
 
 const DEFAULT_CONFIG: &str = "/usr/local/etc/netsec/netsecd.toml";
-/// Resolver and captured DNS events kept in memory.
-const DNS_LOG_LEN: usize = 10_000;
+/// The only address the resolver binds (spec 11: `[::1]` is not advertised).
+const RESOLVER_LISTEN: std::net::SocketAddr =
+    std::net::SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 53);
 
 #[derive(Parser, Debug)]
 #[command(version, about = "netsec capture and analysis daemon")]
@@ -61,6 +63,9 @@ struct Args {
     /// Override devices.path, the device inventory (development).
     #[arg(long)]
     inventory: Option<PathBuf>,
+    /// Never run the local DNS resolver (never bind port 53, never touch configd).
+    #[arg(long)]
+    no_dns: bool,
 }
 
 fn load_config(args: &Args) -> anyhow::Result<Config> {
@@ -105,6 +110,26 @@ fn main() -> anyhow::Result<()> {
     result
 }
 
+/// launchd's default soft open-file limit (256) is below what the resolver
+/// needs: raise it, and if it stays low, lower `max_in_flight` to fit.
+fn fit_open_files(dns: &mut config::DnsConfig) {
+    match netsec_dns::sysdns::raise_open_files(dns::WANT_NOFILE) {
+        Ok(nofile) => {
+            let fit = dns::fit_in_flight(dns.max_in_flight, nofile);
+            if fit < dns.max_in_flight {
+                tracing::warn!(
+                    nofile,
+                    configured = dns.max_in_flight,
+                    max_in_flight = fit,
+                    "open-file limit too low; resolver max_in_flight lowered"
+                );
+                dns.max_in_flight = fit;
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, "cannot read the open-file limit"),
+    }
+}
+
 async fn run(cfg: Config, args: Args) -> anyhow::Result<()> {
     let mut server_cfg = ipc::ServerConfig {
         path: cfg.socket.path.clone(),
@@ -142,7 +167,7 @@ async fn run(cfg: Config, args: Args) -> anyhow::Result<()> {
     let rules = rules::RuleSet::load(&cfg.rules.path);
     let (ack_tx, ack_rx) = tokio::sync::mpsc::channel(64);
     // Allow-all until the hub sends the current rules (it does so in `new`).
-    let (dns_policy_tx, _dns_policy_rx) =
+    let (dns_policy_tx, dns_policy_rx) =
         tokio::sync::watch::channel::<std::sync::Arc<dyn netsec_dns::Policy>>(std::sync::Arc::new(
             rules::RulePolicy::new(Vec::new(), false),
         ));
@@ -156,7 +181,7 @@ async fn run(cfg: Config, args: Args) -> anyhow::Result<()> {
         enforcer.handle.clone(),
         ack_tx,
         dns_policy_tx,
-        DNS_LOG_LEN,
+        cfg.dns.log_len,
     );
     handle.scan_enabled = cfg.scan.enabled;
     let hub_task = tokio::spawn(hub.run(delta_rx, attrib_res_rx, hub_reqs, enforce_rx));
@@ -171,12 +196,47 @@ async fn run(cfg: Config, args: Args) -> anyhow::Result<()> {
     } else {
         Ok(())
     };
+    // The resolver changes the Mac's DNS: never from a replay, and only when allowed.
+    let dns_allowed = if replaying {
+        Err("replay mode".to_string())
+    } else if args.no_dns {
+        Err("started with --no-dns".to_string())
+    } else if !cfg.dns.allowed {
+        Err("dns.allowed = false".to_string())
+    } else {
+        Ok(())
+    };
+    let mut dns_cfg = cfg.dns.clone();
+    if dns_allowed.is_ok() {
+        fit_open_files(&mut dns_cfg);
+    }
+    let (dns, dns_task) = dns::start(
+        &dns_cfg,
+        dns_allowed,
+        dns::system_factory(),
+        handle.clone(),
+        dns_policy_rx,
+        RESOLVER_LISTEN,
+    );
+
     let inventory = inventory::Inventory::load(&cfg.devices.path);
-    let (devices, devices_task) =
-        devices::start(&cfg.devices, inventory, scans, handle.clone(), ack_rx);
+    let (devices, devices_task) = devices::start(
+        &cfg.devices,
+        inventory,
+        scans,
+        handle.clone(),
+        ack_rx,
+        dns.servers(),
+    );
 
     let socket_path = server_cfg.path.clone();
-    let server = tokio::spawn(ipc::serve(listener, server_cfg, handle, devices.clone()));
+    let server = tokio::spawn(ipc::serve(
+        listener,
+        server_cfg,
+        handle,
+        devices.clone(),
+        dns.clone(),
+    ));
 
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     tokio::select! {
@@ -185,6 +245,14 @@ async fn run(cfg: Config, args: Args) -> anyhow::Result<()> {
     }
 
     tracing::info!("shutting down");
+    // The DNS override goes first: macOS must stop sending queries to us
+    // before anything else stops (queries in progress are not waited for).
+    if tokio::time::timeout(std::time::Duration::from_secs(2), dns.shutdown())
+        .await
+        .is_err()
+    {
+        tracing::warn!("DNS actor did not stop in time");
+    }
     server.abort();
     ipc::remove_socket(&socket_path);
     // Stop any scan and save the inventory with the scan marked interrupted.
@@ -195,6 +263,7 @@ async fn run(cfg: Config, args: Args) -> anyhow::Result<()> {
         tracing::warn!("devices actor did not stop in time");
     }
     let _ = tokio::time::timeout(std::time::Duration::from_secs(1), devices_task).await;
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), dns_task).await;
     // Remove pf rules and release the pf reference before anything else.
     tokio::task::spawn_blocking(move || enforcer.shutdown()).await?;
     tokio::task::spawn_blocking(move || engine.shutdown()).await?;

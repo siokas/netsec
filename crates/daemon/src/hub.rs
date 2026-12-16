@@ -80,10 +80,8 @@ pub enum HubReq {
     /// `device:<network>:<id>:`).
     RemoveAlertPrefix(String),
     /// Queries answered by the local resolver.
-    #[allow(dead_code, reason = "sent by the DNS actor, wired in the next task")]
     ResolverRecords(Vec<QueryRecord>),
     /// The resolver started or stopped, or its upstream servers changed.
-    #[allow(dead_code, reason = "sent by the DNS actor, wired in the next task")]
     ResolverActive {
         active: bool,
         upstreams: Vec<SocketAddr>,

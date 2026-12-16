@@ -15,6 +15,38 @@ pub struct Config {
     pub alerts: AlertsConfig,
     pub scan: ScanSection,
     pub devices: DevicesConfig,
+    pub dns: DnsConfig,
+}
+
+/// The local DNS resolver. Whether it is on is the user's saved choice
+/// (`state_path`), not a config key: config only says whether it may run.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct DnsConfig {
+    /// `false`: the resolver can never be turned on (like `--no-dns`).
+    pub allowed: bool,
+    pub upstream_timeout_ms: u64,
+    /// Queries in flight; the excess is answered SERVFAIL.
+    pub max_in_flight: usize,
+    /// DNS events kept in memory.
+    pub log_len: usize,
+    /// The on/off choice, written by the daemon (root, mode 0600).
+    pub state_path: PathBuf,
+    /// Present while the resolver is on; left behind by an unclean stop.
+    pub marker_path: PathBuf,
+}
+
+impl Default for DnsConfig {
+    fn default() -> Self {
+        Self {
+            allowed: true,
+            upstream_timeout_ms: 1000,
+            max_in_flight: 512,
+            log_len: 10_000,
+            state_path: "/usr/local/etc/netsec/resolver.json".into(),
+            marker_path: "/usr/local/var/netsec/resolver.marker".into(),
+        }
+    }
 }
 
 /// The Devices tool: on-demand scans of attached private networks.
@@ -47,9 +79,10 @@ impl Default for DevicesConfig {
 }
 
 impl DevicesConfig {
-    pub fn job_config(&self) -> netsec_scan::JobConfig {
+    /// `dns`: where the scan's reverse-DNS server comes from (the DNS actor).
+    pub fn job_config(&self, dns: netsec_scan::DnsServers) -> netsec_scan::JobConfig {
         let d = netsec_scan::Limits::default();
-        netsec_scan::JobConfig::new(
+        let mut cfg = netsec_scan::JobConfig::new(
             netsec_scan::Limits {
                 rate_per_sec: self.rate_per_sec,
                 max_in_flight: self.max_in_flight,
@@ -57,7 +90,9 @@ impl DevicesConfig {
                 connect_timeout: std::time::Duration::from_millis(self.connect_timeout_ms),
             },
             self.max_hosts,
-        )
+        );
+        cfg.dns_servers = dns;
+        cfg
     }
 }
 
@@ -323,6 +358,27 @@ impl Config {
             "devices.connect_timeout_ms must be 200..=10000"
         );
         anyhow::ensure!(dv.path.is_absolute(), "devices.path must be absolute");
+        let dn = &self.dns;
+        anyhow::ensure!(
+            (1..=4096).contains(&dn.max_in_flight),
+            "dns.max_in_flight must be 1..=4096"
+        );
+        anyhow::ensure!(
+            (100..=10_000).contains(&dn.upstream_timeout_ms),
+            "dns.upstream_timeout_ms must be 100..=10000"
+        );
+        anyhow::ensure!(
+            (100..=100_000).contains(&dn.log_len),
+            "dns.log_len must be 100..=100000"
+        );
+        anyhow::ensure!(
+            dn.state_path.is_absolute(),
+            "dns.state_path must be absolute"
+        );
+        anyhow::ensure!(
+            dn.marker_path.is_absolute(),
+            "dns.marker_path must be absolute"
+        );
         for a in &sc.allow {
             anyhow::ensure!(
                 a.parse::<std::net::IpAddr>().is_ok(),
@@ -351,6 +407,14 @@ mod tests {
         assert_eq!(cfg.devices.connect_timeout_ms, d.connect_timeout_ms);
         assert_eq!(cfg.devices.path, d.path);
         assert!(text.contains("[devices]"));
+        let d = DnsConfig::default();
+        assert!(text.contains("[dns]"));
+        assert_eq!(cfg.dns.allowed, d.allowed);
+        assert_eq!(cfg.dns.upstream_timeout_ms, d.upstream_timeout_ms);
+        assert_eq!(cfg.dns.max_in_flight, d.max_in_flight);
+        assert_eq!(cfg.dns.log_len, d.log_len);
+        assert_eq!(cfg.dns.state_path, d.state_path);
+        assert_eq!(cfg.dns.marker_path, d.marker_path);
     }
 
     #[test]
@@ -382,9 +446,46 @@ mod tests {
         assert!(toml::from_str::<Config>("[devices]\nports = [22]").is_err());
         let cfg: Config = toml::from_str("[devices]\nmax_in_flight = 4").unwrap();
         cfg.validate().unwrap();
-        let j = cfg.devices.job_config();
+        let j = cfg.devices.job_config(std::sync::Arc::new(Vec::new));
         assert_eq!(j.limits.per_host, 4);
         assert_eq!(j.max_hosts, 4096);
+    }
+
+    #[test]
+    fn dns_defaults_and_limits() {
+        let cfg: Config = toml::from_str("").unwrap();
+        let d = &cfg.dns;
+        assert!(d.allowed);
+        assert_eq!(d.upstream_timeout_ms, 1000);
+        assert_eq!(d.max_in_flight, 512);
+        assert_eq!(d.log_len, 10_000);
+        assert_eq!(
+            d.state_path,
+            PathBuf::from("/usr/local/etc/netsec/resolver.json")
+        );
+        assert_eq!(
+            d.marker_path,
+            PathBuf::from("/usr/local/var/netsec/resolver.marker")
+        );
+        cfg.validate().unwrap();
+        for bad in [
+            "max_in_flight = 0",
+            "max_in_flight = 4097",
+            "upstream_timeout_ms = 99",
+            "upstream_timeout_ms = 10001",
+            "log_len = 99",
+            "log_len = 100001",
+            "state_path = \"resolver.json\"",
+            "marker_path = \"resolver.marker\"",
+        ] {
+            let cfg: Config = toml::from_str(&format!("[dns]\n{bad}")).unwrap();
+            assert!(cfg.validate().is_err(), "{bad} accepted");
+        }
+        assert!(toml::from_str::<Config>("[dns]\nenabled = true").is_err());
+        let cfg: Config =
+            toml::from_str("[dns]\nallowed = false\nmax_in_flight = 1\nlog_len = 100").unwrap();
+        cfg.validate().unwrap();
+        assert!(!cfg.dns.allowed);
     }
 
     #[test]

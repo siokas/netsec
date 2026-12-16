@@ -224,3 +224,32 @@ pub(super) fn if_index(name: &str) -> Option<u32> {
     let idx = unsafe { libc::if_nametoindex(cname.as_ptr()) };
     (idx != 0).then_some(idx)
 }
+
+/// Raises the soft `RLIMIT_NOFILE` to `min(want, hard)` if it is lower;
+/// returns the soft limit in force afterwards (the old one if raising is
+/// refused). Errs only when the limit cannot be read.
+pub(super) fn raise_nofile(want: u64) -> std::io::Result<u64> {
+    let mut lim = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `lim` is a valid, writable rlimit for the call.
+    if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut lim) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let target = want.min(lim.rlim_max);
+    if lim.rlim_cur >= target {
+        return Ok(lim.rlim_cur);
+    }
+    let new = libc::rlimit {
+        rlim_cur: target,
+        rlim_max: lim.rlim_max,
+    };
+    // SAFETY: `new` is a valid rlimit that lives for the call.
+    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &new) } != 0 {
+        let e = std::io::Error::last_os_error();
+        tracing::warn!(error = %e, soft = lim.rlim_cur, want = target, "cannot raise the open-file limit");
+        return Ok(lim.rlim_cur);
+    }
+    Ok(target)
+}

@@ -60,3 +60,20 @@ max_in_flight = 256       # TCP connects in flight (1..=1024)
 connect_timeout_ms = 1500 # 200..=10000
 # Remembered devices, written by the daemon (root, mode 0600).
 path = "/usr/local/etc/netsec/inventory.json"
+
+[dns]
+# The local DNS resolver on 127.0.0.1:53. While it is on, macOS sends every
+# DNS query to it (a temporary configd entry that disappears if netsecd
+# stops), and it forwards them to the network's own DNS servers, answering
+# names blocked by your host-only block rules with NXDOMAIN. Whether it is on
+# is your choice in the app (saved in `state_path`), not a key here.
+# false (or --no-dns, or replay mode): it can never be turned on.
+allowed = true
+upstream_timeout_ms = 1000  # per upstream query (100..=10000)
+max_in_flight = 512         # queries in flight; the excess gets SERVFAIL (1..=4096)
+log_len = 10000             # DNS events kept in memory (100..=100000)
+# The on/off choice, written by the daemon (root, mode 0600).
+state_path = "/usr/local/etc/netsec/resolver.json"
+# Present while the resolver is on. Left behind by a crash or power loss, it
+# makes the next start raise a "DNS protection was off" alert.
+marker_path = "/usr/local/var/netsec/resolver.marker"

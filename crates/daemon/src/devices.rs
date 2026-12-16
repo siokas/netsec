@@ -113,15 +113,17 @@ pub fn job_starter(env: Arc<dyn Env>, cfg: job::JobConfig) -> Starter {
 /// Starts the actor on the real system (pcap interfaces, ARP, TCP).
 /// `enabled` is `Err(why)` when scans are refused (replay, `--no-scan`,
 /// `devices.enabled = false`); the inventory stays readable either way.
+/// `dns_servers` gives the reverse-DNS candidates (the DNS actor's).
 pub fn start(
     cfg: &DevicesConfig,
     inventory: Inventory,
     enabled: Result<(), String>,
     hub: HubHandle,
     acks: mpsc::Receiver<Vec<String>>,
+    dns_servers: netsec_scan::DnsServers,
 ) -> (DevicesHandle, JoinHandle<()>) {
     let env: Arc<dyn Env> = Arc::new(job::SystemEnv);
-    let starter = job_starter(Arc::clone(&env), cfg.job_config());
+    let starter = job_starter(Arc::clone(&env), cfg.job_config(dns_servers));
     start_with(cfg.max_hosts, inventory, enabled, hub, acks, env, starter)
 }
 
