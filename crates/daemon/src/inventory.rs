@@ -430,6 +430,7 @@ impl Device {
             first_seen_ms: self.first_seen_ms,
             last_seen_ms: self.last_seen_ms,
             is_self: self.is_self,
+            answers_all_ports: self.answers_all_ports,
         }
     }
 
@@ -1730,6 +1731,8 @@ mod tests {
         );
         assert!(keys(&a).is_empty(), "{:?}", keys(&a));
         assert!(inv.detail(&k, &mac_s(5)).unwrap().answers_all_ports);
+        // The table row carries the flag too.
+        assert!(inv.summaries(&k).unwrap()[0].answers_all_ports);
     }
 
     #[test]

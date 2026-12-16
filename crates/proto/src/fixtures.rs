@@ -155,6 +155,7 @@ fn nas_summary() -> DeviceSummary {
         first_seen_ms: 1_765_000_000_000,
         last_seen_ms: 1_765_823_150_000,
         is_self: false,
+        answers_all_ports: false,
     }
 }
 
@@ -651,6 +652,7 @@ pub fn server_messages() -> Vec<(&'static str, ServerMessage)> {
                         first_seen_ms: 1_765_000_000_000,
                         last_seen_ms: 1_765_823_150_000,
                         is_self: true,
+                        answers_all_ports: false,
                     },
                 ],
             }),

@@ -404,6 +404,11 @@ pub struct DeviceSummary {
     pub last_seen_ms: i64,
     #[serde(default)]
     pub is_self: bool,
+    /// More than 256 ports answered (a firewall or trap answering every port);
+    /// only the lowest 256 were inspected. Same as `DeviceDetail::answers_all_ports`.
+    /// Omitted when false, so a 4,096-row snapshot still fits in one frame.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub answers_all_ports: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]

@@ -998,6 +998,10 @@
       "description": "One row of the device table.",
       "type": "object",
       "properties": {
+        "answers_all_ports": {
+          "description": "More than 256 ports answered (a firewall or trap answering every port);\nonly the lowest 256 were inspected. Same as `DeviceDetail::answers_all_ports`.\nOmitted when false, so a 4,096-row snapshot still fits in one frame.",
+          "type": "boolean"
+        },
         "first_seen_ms": {
           "type": "integer",
           "format": "int64"

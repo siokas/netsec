@@ -1396,6 +1396,7 @@ mod tests {
                     first_seen_ms: 0,
                     last_seen_ms: 0,
                     is_self: false,
+                    answers_all_ports: true,
                 },
                 names: p::DeviceNames::default(),
                 os_evidence: Vec::new(),
@@ -1433,6 +1434,7 @@ mod tests {
                 first_seen_ms: 1,
                 last_seen_ms: 2,
                 is_self: false,
+                answers_all_ports: false,
             })
             .collect();
         let snap = fit_snapshot(p::DevicesSnapshot {
