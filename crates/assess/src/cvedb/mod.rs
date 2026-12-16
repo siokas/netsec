@@ -1,6 +1,7 @@
 //! SQLite-backed CVE store.
 
 pub mod kev;
+pub mod r#match;
 pub mod nvd;
 
 use crate::error::AssessError;
