@@ -1057,6 +1057,7 @@ mod tests {
             os: None,
             risks: Vec::new(),
             answers_all_ports: false,
+            shared_mac: false,
         }
     }
 

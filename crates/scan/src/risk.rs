@@ -59,12 +59,23 @@ fn seen(p: &PortInfo) -> String {
     }
 }
 
+/// Whether something on the port itself, a banner or a recognised service, shows it is
+/// really open. On a host that answers every port, an open port number alone proves nothing.
+pub fn port_confirmed(p: &PortInfo) -> bool {
+    p.service != Service::Unknown || p.banner.is_some()
+}
+
 /// Every risk check of spec section 7.4 except `change.*`, which the daemon owns.
-pub fn risks(ports: &[PortInfo], now_ms: i64) -> Vec<Risk> {
+///
+/// `answers_all_ports`: the host answers every port (see `job::answers_all_ports`). The
+/// checks that go by port number alone (`telnet.open`, `db.exposed`) then need
+/// [`port_confirmed`]; the others rest on a protocol answer anyway.
+pub fn risks(ports: &[PortInfo], now_ms: i64, answers_all_ports: bool) -> Vec<Risk> {
     let mut out = Vec::new();
     for p in ports {
         let n = p.port;
-        if n == 23 {
+        let by_number = !answers_all_ports || port_confirmed(p);
+        if n == 23 && by_number {
             out.push(risk(
                 "telnet.open",
                 n,
@@ -131,7 +142,11 @@ pub fn risks(ports: &[PortInfo], now_ms: i64) -> Vec<Risk> {
                 "Set a Redis password and bind it to localhost.",
             ));
         }
-        if let Some((_, db)) = DB_PORTS.iter().find(|(dp, _)| *dp == n) {
+        if let Some((_, db)) = DB_PORTS
+            .iter()
+            .find(|(dp, _)| *dp == n)
+            .filter(|_| by_number)
+        {
             out.push(risk(
                 "db.exposed",
                 n,
@@ -279,7 +294,7 @@ mod tests {
 
     /// (check id, port, severity) of every risk, in order.
     fn ids(ports: &[PortInfo]) -> Vec<(&'static str, Option<u16>, Severity)> {
-        risks(ports, NOW)
+        risks(ports, NOW, false)
             .iter()
             .map(|r| (r.check_id, r.port, r.severity))
             .collect()
@@ -480,17 +495,43 @@ mod tests {
         let mut https = port(443, Service::Https);
         https.tls = Some(tls());
         https.http = Some(http());
-        assert!(risks(&[ssh, https], NOW).is_empty());
+        assert!(risks(&[ssh, https], NOW, false).is_empty());
     }
 
     #[test]
     fn risks_carry_text_and_sanitised_evidence() {
         let mut p = port(21, Service::Ftp);
         p.banner = Some("220 hi\u{1b}[31m\u{e9}".into());
-        let r = &risks(&[p], NOW)[0];
+        let r = &risks(&[p], NOW, false)[0];
         assert!(!r.title.is_empty() && !r.remediation.is_empty());
         assert!(r.evidence.contains("220 hi"));
         assert!(r.evidence.bytes().all(|b| (0x20..=0x7e).contains(&b)));
+    }
+
+    #[test]
+    fn host_answering_all_ports_needs_confirmation_for_port_only_checks() {
+        let bare = [
+            port(23, Service::Unknown),
+            port(3306, Service::Unknown),
+            port(5432, Service::Unknown),
+        ];
+        // Ports open by number alone prove nothing on a host that answers every port.
+        assert!(risks(&bare, NOW, true).is_empty());
+        // The same ports on an ordinary host are risks.
+        assert_eq!(risks(&bare, NOW, false).len(), 3);
+        // A banner or a recognised service confirms them.
+        let mut telnet = port(23, Service::Unknown);
+        telnet.banner = Some("login:".into());
+        let mysql = port(3306, Service::Mysql);
+        let got: Vec<_> = risks(&[telnet, mysql], NOW, true)
+            .iter()
+            .map(|r| (r.check_id, r.port))
+            .collect();
+        assert_eq!(got, [("telnet.open", Some(23)), ("db.exposed", Some(3306))]);
+        // Checks backed by a protocol answer are not affected.
+        let mut redis = port(6379, Service::Redis);
+        redis.redis = Some(RedisAuth::Open);
+        assert_eq!(risks(&[redis], NOW, true).len(), 1);
     }
 
     #[test]

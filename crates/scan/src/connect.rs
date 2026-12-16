@@ -6,10 +6,12 @@
 use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tokio::io::AsyncWriteExt;
-use tokio::net::TcpStream;
+use tokio::net::TcpSocket;
 use tokio::task::JoinSet;
 use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
 use tokio_util::sync::CancellationToken;
@@ -70,15 +72,20 @@ pub(crate) fn classify(err: &std::io::Error) -> Verdict {
 }
 
 /// Connect-scan `hosts` x `ports`. Calls `on_result` for every probe, from this task.
+///
+/// Every connection is made from `bind`, this Mac's address on the scanned network. If that
+/// address is gone (the Mac left the network) binding fails and the scan stops with
+/// [`ScanError::NetworkChanged`]: no probe ever leaves from another address or interface.
 pub async fn scan_ports(
     hosts: &[Ipv4Addr],
     ports: &[u16],
     limits: &Limits,
+    bind: Ipv4Addr,
     cancel: &CancellationToken,
     mut on_result: impl FnMut(Ipv4Addr, u16, PortState),
 ) -> Result<(), ScanError> {
     let ips: Vec<IpAddr> = hosts.iter().map(|h| IpAddr::V4(*h)).collect();
-    scan_ports_ip(&ips, ports, limits, cancel, |h, p, s| {
+    scan_ports_ip(&ips, ports, limits, IpAddr::V4(bind), cancel, |h, p, s| {
         if let IpAddr::V4(h) = h {
             on_result(h, p, s);
         }
@@ -88,27 +95,48 @@ pub async fn scan_ports(
 
 type Outcome = (PortState, bool);
 
-async fn probe(addr: SocketAddr, connect_timeout: Duration) -> Outcome {
+/// One connect from `bind` (port 0). `None` when the socket cannot be bound to `bind`: the
+/// source address is gone, and the scan must stop rather than probe from another one.
+async fn probe(addr: SocketAddr, bind: IpAddr, connect_timeout: Duration) -> Option<Outcome> {
     loop {
-        match timeout(connect_timeout, TcpStream::connect(addr)).await {
+        let sock = match bind {
+            IpAddr::V4(_) => TcpSocket::new_v4(),
+            IpAddr::V6(_) => TcpSocket::new_v6(),
+        };
+        let sock = match sock {
+            Ok(s) => s,
+            Err(e) if classify(&e) == Verdict::Retry => {
+                sleep(FD_BACKOFF).await;
+                continue;
+            }
+            Err(_) => return None,
+        };
+        if sock.bind(SocketAddr::new(bind, 0)).is_err() {
+            return None;
+        }
+        let outcome = match timeout(connect_timeout, sock.connect(addr)).await {
             Ok(Ok(mut stream)) => {
                 // Close at once, no data sent.
                 let _ = stream.shutdown().await;
-                return (PortState::Open, false);
+                (PortState::Open, false)
             }
             Ok(Err(e)) => match classify(&e) {
-                Verdict::Retry => sleep(FD_BACKOFF).await,
+                Verdict::Retry => {
+                    sleep(FD_BACKOFF).await;
+                    continue;
+                }
                 Verdict::State(s) => {
                     let odd = s == PortState::Filtered
                         && !matches!(
                             e.raw_os_error(),
                             Some(libc::EHOSTUNREACH | libc::ENETUNREACH)
                         );
-                    return (s, odd);
+                    (s, odd)
                 }
             },
-            Err(_) => return (PortState::Filtered, false),
-        }
+            Err(_) => (PortState::Filtered, false),
+        };
+        return Some(outcome);
     }
 }
 
@@ -116,19 +144,41 @@ pub(crate) async fn scan_ports_ip(
     hosts: &[IpAddr],
     ports: &[u16],
     limits: &Limits,
+    bind: IpAddr,
     cancel: &CancellationToken,
     on_result: impl FnMut(IpAddr, u16, PortState),
 ) -> Result<(), ScanError> {
     let t = limits.connect_timeout;
-    scan_with(
+    // A failed bind stops the whole scan through this child token.
+    let stop = cancel.child_token();
+    let gone = Arc::new(AtomicBool::new(false));
+    let (stop2, gone2) = (stop.clone(), Arc::clone(&gone));
+    let r = scan_with(
         hosts,
         ports,
         limits,
-        cancel,
-        move |ip, port| probe(SocketAddr::new(ip, port), t),
+        &stop,
+        move |ip, port| {
+            let (stop, gone) = (stop2.clone(), Arc::clone(&gone2));
+            async move {
+                match probe(SocketAddr::new(ip, port), bind, t).await {
+                    Some(o) => o,
+                    None => {
+                        gone.store(true, Ordering::SeqCst);
+                        stop.cancel();
+                        (PortState::Filtered, false)
+                    }
+                }
+            }
+        },
         on_result,
     )
-    .await
+    .await;
+    if gone.load(Ordering::SeqCst) {
+        tracing::warn!(%bind, "connect scan: source address is gone; scan stopped");
+        return Err(ScanError::NetworkChanged);
+    }
+    r
 }
 
 /// Scheduler. Work is interleaved round-robin across hosts; a host whose per-host slots are
@@ -299,6 +349,7 @@ mod tests {
             &[LO],
             &[pa, pb, pc],
             &Limits::default(),
+            LO,
             &CancellationToken::new(),
             |_, p, s| got.push((p, s)),
         )
@@ -322,12 +373,51 @@ mod tests {
             &[Ipv4Addr::LOCALHOST],
             &[pc],
             &Limits::default(),
+            Ipv4Addr::LOCALHOST,
             &CancellationToken::new(),
             |h, p, s| got.push((h, p, s)),
         )
         .await
         .unwrap();
         assert_eq!(got, vec![(Ipv4Addr::LOCALHOST, pc, PortState::Closed)]);
+    }
+
+    #[tokio::test]
+    async fn vanished_source_address_fails_closed() {
+        let open = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = open.local_addr().unwrap().port();
+        let mut got = Vec::new();
+        // 192.0.2.1 (TEST-NET-1) is on no interface of this Mac: binding to it fails, so no
+        // probe may go out from another address.
+        let r = scan_ports_ip(
+            &[LO],
+            &[port, port, port],
+            &Limits::default(),
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+            &CancellationToken::new(),
+            |_, p, s| got.push((p, s)),
+        )
+        .await;
+        assert_eq!(r, Err(ScanError::NetworkChanged));
+        assert!(!got.contains(&(port, PortState::Open)), "{got:?}");
+    }
+
+    #[tokio::test]
+    async fn probes_come_from_the_bound_address() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let peer = tokio::spawn(async move { l.accept().await.unwrap().1 });
+        scan_ports_ip(
+            &[LO],
+            &[port],
+            &Limits::default(),
+            LO,
+            &CancellationToken::new(),
+            |_, _, _| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(peer.await.unwrap().ip(), LO);
     }
 
     #[tokio::test]
@@ -344,6 +434,7 @@ mod tests {
             &[LO],
             &ports,
             &limits,
+            LO,
             &CancellationToken::new(),
             |_, _, _| n += 1,
         )
@@ -397,7 +488,7 @@ mod tests {
             ..Limits::default()
         };
         let t = Instant::now();
-        let r = scan_ports_ip(&[LO], &[pc; 50], &limits, &cancel, |_, _, _| {}).await;
+        let r = scan_ports_ip(&[LO], &[pc; 50], &limits, LO, &cancel, |_, _, _| {}).await;
         assert_eq!(r, Err(ScanError::Cancelled));
         assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
     }

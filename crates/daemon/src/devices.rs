@@ -758,6 +758,7 @@ mod tests {
                 Vec::new()
             },
             answers_all_ports: false,
+            shared_mac: false,
         }
     }
 

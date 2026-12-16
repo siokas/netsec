@@ -1,7 +1,10 @@
 //! The scan job: discovery, port scan and inspection, one phase after another.
 //!
-//! The target is re-validated before every phase, so a laptop that moves to another network
-//! mid-scan stops with `failed: network changed` instead of scanning the new network.
+//! The target is re-validated before every phase and about once a second during each one,
+//! so a laptop that moves to another network mid-scan stops with `failed: network changed`
+//! instead of scanning the new network. The network is the same only while the target is
+//! still attached on the same interface, this Mac keeps the address it started with and the
+//! default gateway is unchanged. Port probes are bound to that address as well.
 
 use std::collections::{BTreeMap, HashMap};
 use std::net::{IpAddr, Ipv4Addr};
@@ -30,6 +33,10 @@ pub const MAX_HOSTS: usize = 4096;
 const INSPECT_IN_FLIGHT: usize = 32;
 /// Most open ports inspected per host; beyond this the host "answers all ports".
 const INSPECT_PORTS_MAX: usize = 256;
+/// Open ports out of [`TOP_100`] from which a quick scan treats a host as answering every port.
+const TARPIT_TOP100: usize = 90;
+/// How often the network is checked again while a phase runs.
+const RECHECK_EVERY: Duration = Duration::from_secs(1);
 /// At most 4 progress events per second.
 const PROGRESS_EVERY: Duration = Duration::from_millis(250);
 const NETWORK_CHANGED: &str = "network changed";
@@ -199,8 +206,22 @@ pub struct HostResult {
     pub names: Names,
     pub os: Option<(String, Vec<String>)>,
     pub risks: Vec<Risk>,
-    /// More than 256 ports were open; only the lowest 256 were inspected.
+    /// The host answers (nearly) every port: more than 256 open ports, or 90 or more of the
+    /// top 100 on a quick scan. Only the lowest 256 open ports are inspected, port-only risks
+    /// need a banner or a recognised service, and new ports are no signal. The one definition
+    /// is [`answers_all_ports`].
     pub answers_all_ports: bool,
+    /// This host's MAC answered at more than one address in this scan (a proxy-ARP router, a
+    /// bridge or a host with several addresses), so the MAC does not identify it.
+    pub shared_mac: bool,
+}
+
+/// Whether a host whose open ports are `open` (deduplicated) answers every port: more than
+/// 256 open ports, or on a quick scan 90 or more of the top 100. A SYN proxy or tarpit.
+pub fn answers_all_ports(open: &[u16], profile: Profile) -> bool {
+    open.len() > INSPECT_PORTS_MAX
+        || (profile == Profile::Quick
+            && open.iter().filter(|p| TOP_100.contains(p)).count() >= TARPIT_TOP100)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -331,30 +352,46 @@ fn ticker() -> tokio::time::Interval {
     t
 }
 
-/// Drive `fut` to completion, reporting throttled progress meanwhile. `None` when the job
-/// was cancelled (the future is dropped).
+/// The network check of a running job (see [`phases`]).
+type Check<'a> = &'a (dyn Fn() -> Result<Attached, JobStatus> + Send + Sync);
+
+/// Runs `check` when [`RECHECK_EVERY`] has passed since `last`.
+fn recheck(check: Check<'_>, last: &mut Instant) -> Result<(), JobStatus> {
+    if last.elapsed() >= RECHECK_EVERY {
+        *last = Instant::now();
+        check()?;
+    }
+    Ok(())
+}
+
+/// Drive `fut` to completion, reporting throttled progress and checking the network about
+/// once a second meanwhile. `Err` when the job was cancelled or the network changed (the
+/// future is dropped).
 async fn drive<F: Future>(
     fut: F,
     phase: Phase,
     c: &Counters,
     rep: &mut Reporter<'_>,
-) -> Option<F::Output> {
+    check: Check<'_>,
+) -> Result<F::Output, JobStatus> {
     let cancel = rep.cancel.clone();
     let tx = rep.tx;
     tokio::pin!(fut);
     let mut tick = ticker();
+    let mut last_check = Instant::now();
     loop {
         tokio::select! {
             biased;
-            () = cancel.cancelled() => return None,
+            () = cancel.cancelled() => return Err(JobStatus::Cancelled),
             () = tx.closed() => {
                 cancel.cancel();
-                return None;
+                return Err(JobStatus::Cancelled);
             }
-            out = &mut fut => return Some(out),
+            out = &mut fut => return Ok(out),
             _ = tick.tick() => {
+                recheck(check, &mut last_check)?;
                 if !rep.progress(phase, c, false).await {
-                    return None;
+                    return Err(JobStatus::Cancelled);
                 }
             }
         }
@@ -432,21 +469,34 @@ async fn phases(
             "a full scan covers a single host (/32)".into(),
         ));
     }
-    let check = || {
-        cfg.validate(target, iface, &env.attached())
-            .ok_or_else(network_changed)
-    };
     if cancel.is_cancelled() {
         return Err(JobStatus::Cancelled);
     }
+    // The network as it was at the start: the target attached on `iface`, this Mac's address
+    // and the default gateway. Any difference later means the Mac is on another network.
+    let first = cfg
+        .validate(target, iface, &env.attached())
+        .ok_or_else(network_changed)?;
+    let start_gateway = env.gateway(iface);
+    let start_addr = first.addr;
+    let check = move || -> Result<Attached, JobStatus> {
+        let att = cfg
+            .validate(target, iface, &env.attached())
+            .ok_or_else(network_changed)?;
+        if att.addr != start_addr || env.gateway(iface) != start_gateway {
+            return Err(network_changed());
+        }
+        Ok(att)
+    };
+    let check: Check<'_> = &check;
 
     // Discovery.
-    let att = check()?;
+    let att = first;
     let mut targets: Vec<Ipv4Addr> = target.hosts().collect();
     let n = targets.len();
     // Always ask the default gateway too (ARP only), so its MAC (the network key) is known
     // for /32 and sub-range scans. It is never port-scanned or reported unless in the target.
-    let gateway = env.gateway(iface).filter(|g| att.net.contains(*g));
+    let gateway = start_gateway.filter(|g| att.net.contains(*g));
     if let Some(g) = gateway.filter(|g| !target.contains(*g)) {
         targets.push(g);
     }
@@ -462,13 +512,18 @@ async fn phases(
         Phase::Discovery,
         counters,
         rep,
+        check,
     )
-    .await
-    .ok_or(JobStatus::Cancelled)?
+    .await?
     .map_err(scan_error)?;
     out.gateway_mac = gateway
         .and_then(|g| found.iter().find(|f| f.ip == g))
         .map(|f| f.mac);
+    // A MAC that answered at several addresses does not identify a device.
+    let mut mac_count: HashMap<[u8; 6], usize> = HashMap::new();
+    for f in &found {
+        *mac_count.entry(f.mac).or_default() += 1;
+    }
     let live: BTreeMap<Ipv4Addr, Found> = found
         .into_iter()
         .filter(|f| target.contains(f.ip))
@@ -487,7 +542,7 @@ async fn phases(
     }
 
     // Ports.
-    check()?;
+    let att = check()?;
     let ports = cfg.ports(profile);
     let mut limits = cfg.limits.clone();
     if profile == Profile::Full {
@@ -497,16 +552,22 @@ async fn phases(
     let hosts: Vec<Ipv4Addr> = live.keys().copied().collect();
     counters.start_phase(hosts.len() * ports.len());
     let mut open: HashMap<Ipv4Addr, Vec<u16>> = HashMap::new();
-    let scan = scan_ports(&hosts, &ports, &limits, cancel, |ip, port, state| {
-        counters.add_done();
-        if state == PortState::Open {
-            counters.open_ports.fetch_add(1, Ordering::Relaxed);
-            open.entry(ip).or_default().push(port);
-        }
-    });
-    drive(scan, Phase::Ports, counters, rep)
-        .await
-        .ok_or(JobStatus::Cancelled)?
+    let scan = scan_ports(
+        &hosts,
+        &ports,
+        &limits,
+        att.addr,
+        cancel,
+        |ip, port, state| {
+            counters.add_done();
+            if state == PortState::Open {
+                counters.open_ports.fetch_add(1, Ordering::Relaxed);
+                open.entry(ip).or_default().push(port);
+            }
+        },
+    );
+    drive(scan, Phase::Ports, counters, rep, check)
+        .await?
         .map_err(scan_error)?;
     out.open_ports = open.values().map(Vec::len).sum();
     if !rep.progress(Phase::Ports, counters, true).await {
@@ -529,9 +590,10 @@ async fn phases(
         let mut p = open.remove(ip).unwrap_or_default();
         p.sort_unstable();
         p.dedup();
-        let answers_all_ports = p.len() > INSPECT_PORTS_MAX;
+        let answers_all = answers_all_ports(&p, profile);
         p.truncate(INSPECT_PORTS_MAX);
-        work.push((*ip, f.mac, p, answers_all_ports));
+        let shared_mac = mac_count.get(&f.mac).is_some_and(|n| *n > 1);
+        work.push((*ip, f.mac, p, answers_all, shared_mac));
     }
     // One unit per inspected port plus one name lookup per host.
     counters.start_phase(work.iter().map(|w| w.2.len() + 1).sum());
@@ -539,7 +601,7 @@ async fn phases(
     let mut set = JoinSet::new();
     // A bare result per task, sent if the task panics, so every live host gets one event.
     let mut bare: HashMap<tokio::task::Id, HostResult> = HashMap::new();
-    for (ip, mac, ports, answers_all_ports) in work {
+    for (ip, mac, ports, answers_all_ports, shared_mac) in work {
         let host = HostResult {
             ip,
             mac: Some(mac),
@@ -550,6 +612,7 @@ async fn phases(
             os: None,
             risks: Vec::new(),
             answers_all_ports,
+            shared_mac,
         };
         let handle = set.spawn(inspect_host(
             host.clone(),
@@ -564,6 +627,7 @@ async fn phases(
     }
     let tx = rep.tx;
     let mut tick = ticker();
+    let mut last_check = Instant::now();
     loop {
         tokio::select! {
             biased;
@@ -592,6 +656,7 @@ async fn phases(
                 }
             }
             _ = tick.tick() => {
+                recheck(check, &mut last_check)?;
                 if !rep.progress(Phase::Inspection, counters, false).await {
                     return Err(JobStatus::Cancelled);
                 }
@@ -648,7 +713,7 @@ async fn inspect_host(
     };
     let (names, open) = tokio::join!(names, probes);
     host.os = os_guess(&names, &open);
-    host.risks = risks(&open, now_ms());
+    host.risks = risks(&open, now_ms(), host.answers_all_ports);
     host.names = names;
     host.open = open;
     host
@@ -684,6 +749,10 @@ mod tests {
         seen: std::sync::Mutex<Vec<Vec<Ipv4Addr>>>,
         /// `discover` fails with an I/O error.
         fail_discovery: bool,
+        /// From this `attached()` call on (1-based), this Mac has another address.
+        moved_from_call: Option<usize>,
+        /// Once `attached()` has been called this often, the default gateway is another one.
+        new_gateway_after_calls: Option<usize>,
     }
 
     impl TestEnv {
@@ -703,6 +772,8 @@ mod tests {
                 answer: vec![(LO, LO_MAC)],
                 seen: std::sync::Mutex::new(Vec::new()),
                 fail_discovery: false,
+                moved_from_call: None,
+                new_gateway_after_calls: None,
             }
         }
     }
@@ -714,6 +785,11 @@ mod tests {
                 || (self.vanish_after_discovery && self.discovered.load(Ordering::SeqCst))
             {
                 Vec::new()
+            } else if self.moved_from_call.is_some_and(|n| call >= n) {
+                vec![Attached {
+                    addr: Ipv4Addr::new(127, 0, 0, 2),
+                    ..self.att.clone()
+                }]
             } else {
                 vec![self.att.clone()]
             }
@@ -744,6 +820,10 @@ mod tests {
         }
 
         fn gateway(&self, _iface: &str) -> Option<Ipv4Addr> {
+            let calls = self.attached_calls.load(Ordering::SeqCst);
+            if self.new_gateway_after_calls.is_some_and(|n| calls >= n) {
+                return Some(Ipv4Addr::new(127, 0, 0, 253));
+            }
             self.gateway
         }
     }
@@ -1298,6 +1378,136 @@ mod tests {
         assert_eq!(out.status, JobStatus::Cancelled);
         let took = ended_at.duration_since(dropped_at.expect("inspection never started"));
         assert!(took < Duration::from_millis(1500), "{took:?}");
+    }
+
+    /// Closed ports, connect-scanned 5 a second: the ports phase lasts about 4 s.
+    async fn slow_ports_cfg() -> JobConfig {
+        let mut ports = Vec::new();
+        for _ in 0..20 {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            ports.push(l.local_addr().unwrap().port());
+        }
+        let mut cfg = JobConfig::loopback_for_tests();
+        cfg.limits.rate_per_sec = 5;
+        cfg.test.ports = Some(ports);
+        cfg.test.resolver = Some(quiet_names());
+        cfg
+    }
+
+    #[tokio::test]
+    async fn network_change_during_ports_phase_stops_within_a_second_or_so() {
+        let cfg = slow_ports_cfg().await;
+        let mut env = TestEnv::new();
+        // Calls 1 and 2 come before discovery and ports; call 3 is a check during ports.
+        env.vanish_from_call = Some(3);
+        let t = Instant::now();
+        let (out, events) = run_collect(&env, "127.0.0.1/32", Profile::Quick, &cfg).await;
+        assert_eq!(out.status, JobStatus::Failed("network changed".into()));
+        assert!(
+            t.elapsed() < Duration::from_millis(2500),
+            "{:?}",
+            t.elapsed()
+        );
+        assert!(env.attached_calls.load(Ordering::SeqCst) >= 3);
+        assert!(hosts(&events).is_empty(), "{events:?}");
+        assert!(!phases(&events).contains(&Phase::Inspection), "{events:?}");
+    }
+
+    #[tokio::test]
+    async fn network_change_during_inspection_stops_it() {
+        let open = listen(|_s| async {}).await;
+        let mut cfg = JobConfig::loopback_for_tests();
+        cfg.test.ports = Some(vec![open]);
+        cfg.test.resolver = Some(quiet_names());
+        cfg.test.inspector = Some(Arc::new(|_, port| {
+            Box::pin(async move {
+                sleep(Duration::from_secs(10)).await;
+                PortInfo {
+                    port,
+                    service: Service::Unknown,
+                    version: None,
+                    banner: None,
+                    http: None,
+                    tls: None,
+                    smb: None,
+                    rdp: None,
+                    redis: None,
+                }
+            })
+        }));
+        let mut env = TestEnv::new();
+        // Calls 1-3 at the phase starts; call 4 is a check during inspection.
+        env.vanish_from_call = Some(4);
+        let t = Instant::now();
+        let (out, events) = run_collect(&env, "127.0.0.1/32", Profile::Quick, &cfg).await;
+        assert_eq!(out.status, JobStatus::Failed("network changed".into()));
+        assert!(
+            t.elapsed() < Duration::from_millis(2500),
+            "{:?}",
+            t.elapsed()
+        );
+        assert!(hosts(&events).is_empty(), "{events:?}");
+    }
+
+    #[tokio::test]
+    async fn new_address_of_this_mac_is_a_network_change() {
+        let open = listen(|_s| async {}).await;
+        let mut cfg = JobConfig::loopback_for_tests();
+        cfg.test.ports = Some(vec![open]);
+        cfg.test.resolver = Some(quiet_names());
+        let mut env = TestEnv::new();
+        // Same network and interface, but this Mac's address differs before the ports phase.
+        env.moved_from_call = Some(2);
+        let (out, events) = run_collect(&env, "127.0.0.1/32", Profile::Quick, &cfg).await;
+        assert_eq!(out.status, JobStatus::Failed("network changed".into()));
+        assert!(!phases(&events).contains(&Phase::Ports), "{events:?}");
+    }
+
+    #[tokio::test]
+    async fn new_default_gateway_is_a_network_change() {
+        let open = listen(|_s| async {}).await;
+        let mut cfg = JobConfig::loopback_for_tests();
+        cfg.test.ports = Some(vec![open]);
+        cfg.test.resolver = Some(quiet_names());
+        let mut env = TestEnv::new();
+        env.new_gateway_after_calls = Some(2);
+        let (out, events) = run_collect(&env, "127.0.0.1/32", Profile::Quick, &cfg).await;
+        assert_eq!(out.status, JobStatus::Failed("network changed".into()));
+        assert!(!phases(&events).contains(&Phase::Ports), "{events:?}");
+    }
+
+    #[tokio::test]
+    async fn mac_seen_at_several_addresses_is_marked_shared() {
+        let mut cfg = JobConfig::loopback_for_tests();
+        cfg.test.ports = Some(Vec::new());
+        cfg.test.resolver = Some(quiet_names());
+        let mut env = TestEnv::new();
+        let two = Ipv4Addr::new(127, 0, 0, 2);
+        let three = Ipv4Addr::new(127, 0, 0, 3);
+        let other = [2, 0, 0, 0, 0, 3];
+        env.answer = vec![(LO, LO_MAC), (two, LO_MAC), (three, other)];
+        let (out, events) = run_collect(&env, "127.0.0.0/29", Profile::Quick, &cfg).await;
+        assert_eq!(out.status, JobStatus::Completed);
+        let mut got: Vec<_> = hosts(&events)
+            .iter()
+            .map(|h| (h.ip, h.shared_mac))
+            .collect();
+        got.sort_unstable();
+        assert_eq!(got, vec![(LO, true), (two, true), (three, false)]);
+    }
+
+    #[test]
+    fn answers_all_ports_has_one_definition() {
+        let top: Vec<u16> = TOP_100.to_vec();
+        // Quick scan: 90 or more of the top 100 open.
+        assert!(answers_all_ports(&top[..90], Profile::Quick));
+        assert!(!answers_all_ports(&top[..89], Profile::Quick));
+        // A full scan needs more than 256 open ports; the top-100 rule does not apply.
+        assert!(!answers_all_ports(&top, Profile::Full));
+        let many: Vec<u16> = (1000..1257).collect();
+        assert!(answers_all_ports(&many, Profile::Full));
+        assert!(!answers_all_ports(&many[..256], Profile::Full));
+        assert!(answers_all_ports(&many, Profile::Quick));
     }
 
     /// The daemon spawns the job, so its future must be `Send`.
