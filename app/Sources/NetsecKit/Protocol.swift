@@ -15,7 +15,7 @@ public enum FlowState: String, Codable, Sendable { case active, closed }
 public enum NameSource: String, Codable, Sendable { case sni, dns, none }
 public enum SigningStatus: String, Codable, Sendable { case valid, adhoc, unsigned, invalid, unknown }
 public enum CaptureMode: String, Codable, Sendable { case pktap, bpf, replay }
-public enum Topic: String, Codable, Sendable { case flows, apps, dns, status, findings, rules }
+public enum Topic: String, Codable, Sendable { case flows, apps, dns, status, findings, rules, devices }
 public enum Severity: String, Codable, Sendable, CaseIterable, Comparable, Hashable {
     case info, low, medium, high, critical
 
@@ -142,7 +142,31 @@ public struct FlowsDelta: Codable, Sendable { public var seq: UInt64; public var
 public struct AppsSnapshot: Codable, Sendable { public var id: UInt64?; public var apps: [AppStats] }
 public struct AppsDelta: Codable, Sendable { public var seq: UInt64; public var apps: [AppStats] }
 public struct DnsEvents: Codable, Sendable { public var id: UInt64?; public var events: [DnsEvent] }
-public struct ErrorMsg: Codable, Sendable { public var id: UInt64?; public var code: String; public var message: String }
+public struct ErrorMsg: Codable, Sendable {
+    public var id: UInt64?
+    public var code: String
+    public var message: String
+
+    /// `code` as a known value; codes from a newer daemon map to `.other`.
+    public var errorCode: ErrorCode { ErrorCode(rawValue: code) ?? .other }
+}
+
+public enum ErrorCode: String, Sendable, Hashable {
+    case unsupportedProtocol = "unsupported_protocol"
+    case unsupportedEncoding = "unsupported_encoding"
+    case handshakeRequired = "handshake_required"
+    case invalidRequest = "invalid_request"
+    case rateLimited = "rate_limited"
+    case notFound = "not_found"
+    case limitReached = "limit_reached"
+    case `internal`
+    /// Another operation (a scan) is already running.
+    case busy
+    /// The feature is off or cannot run in this mode.
+    case unavailable
+    /// A code this app does not know.
+    case other
+}
 public struct Pong: Codable, Sendable { public var id: UInt64? }
 
 /// Any JSON value (tool-specific finding data).
@@ -319,6 +343,229 @@ public struct FindingsChanged: Codable, Sendable { public var acknowledged: [UIn
 public struct Rules: Codable, Sendable { public var id: UInt64?; public var rules: [Rule]; public var enforcement: Enforcement }
 public struct RuleSaved: Codable, Sendable { public var id: UInt64?; public var rule: Rule }
 
+// MARK: Devices
+
+/// Decodes an optional enum, treating a value this app does not know as absent
+/// (a newer daemon must not make the whole message undecodable).
+private func lenient<T: Decodable, K: CodingKey>(_ c: KeyedDecodingContainer<K>, _ key: K) -> T? {
+    (try? c.decodeIfPresent(T.self, forKey: key)) ?? nil
+}
+
+public struct ScanSummary: Codable, Sendable, Hashable, Identifiable {
+    public var scanId: UInt64
+    public var target: String
+    /// "quick" or "full".
+    public var profile: String
+    public var startedMs: Int64
+    public var finishedMs: Int64?
+    /// "running", "completed", "cancelled" or "failed".
+    public var status: String
+    /// Why a scan failed ("network changed", ...).
+    public var message: String?
+    public var hostsUp: UInt32
+    public var openPorts: UInt32
+
+    public var id: UInt64 { scanId }
+    public var isRunning: Bool { status == "running" }
+}
+
+/// A network the Devices tool knows: attached now, or remembered.
+public struct ScanNetwork: Codable, Sendable, Hashable, Identifiable {
+    /// "<cidr>@<gateway mac>", or "<cidr>@<interface>" without a gateway.
+    public var key: String
+    public var name: String
+    public var iface: String
+    /// "wifi" or "ethernet".
+    public var kind: String
+    public var cidr: String
+    public var address: String
+    public var hosts: UInt32
+    public var attached: Bool
+    public var devices: UInt32
+    public var openRisks: UInt32
+    public var lastScan: ScanSummary?
+
+    public var id: String { key }
+}
+
+public struct ScanProgress: Codable, Sendable, Hashable {
+    public var scanId: UInt64
+    /// "discovery", "ports" or "inspection".
+    public var phase: String
+    public var done: UInt64
+    public var total: UInt64
+    public var hostsUp: UInt64
+    public var openPorts: UInt64
+}
+
+/// One row of the device table. `mac` is an opaque id: a lowercase MAC or `ip:<IPv4>`.
+public struct DeviceSummary: Codable, Sendable, Hashable, Identifiable {
+    public var mac: String
+    public var ip: String
+    public var name: String?
+    public var osGuess: String?
+    public var openPorts: [UInt16]
+    public var topRisk: Severity?
+    public var online: Bool
+    public var firstSeenMs: Int64
+    public var lastSeenMs: Int64
+    public var isSelf: Bool
+
+    public var id: String { mac }
+}
+
+extension DeviceSummary {
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        mac = try c.decode(String.self, forKey: .mac)
+        ip = try c.decode(String.self, forKey: .ip)
+        name = try c.decodeIfPresent(String.self, forKey: .name)
+        osGuess = try c.decodeIfPresent(String.self, forKey: .osGuess)
+        openPorts = try c.decode([UInt16].self, forKey: .openPorts)
+        topRisk = lenient(c, .topRisk)
+        online = try c.decode(Bool.self, forKey: .online)
+        firstSeenMs = try c.decode(Int64.self, forKey: .firstSeenMs)
+        lastSeenMs = try c.decode(Int64.self, forKey: .lastSeenMs)
+        isSelf = try c.decodeIfPresent(Bool.self, forKey: .isSelf) ?? false
+    }
+}
+
+public struct DeviceNames: Codable, Sendable, Hashable {
+    public var mdns: String?
+    public var netbios: String?
+    public var workgroup: String?
+    public var rdns: String?
+    public var services: [String]
+    public var model: String?
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        mdns = try c.decodeIfPresent(String.self, forKey: .mdns)
+        netbios = try c.decodeIfPresent(String.self, forKey: .netbios)
+        workgroup = try c.decodeIfPresent(String.self, forKey: .workgroup)
+        rdns = try c.decodeIfPresent(String.self, forKey: .rdns)
+        services = try c.decodeIfPresent([String].self, forKey: .services) ?? []
+        model = try c.decodeIfPresent(String.self, forKey: .model)
+    }
+}
+
+public struct PortHttp: Codable, Sendable, Hashable {
+    public var status: UInt16
+    public var server: String?
+    public var title: String?
+    public var authScheme: String?
+    public var location: String?
+    public var passwordForm: Bool
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        status = try c.decode(UInt16.self, forKey: .status)
+        server = try c.decodeIfPresent(String.self, forKey: .server)
+        title = try c.decodeIfPresent(String.self, forKey: .title)
+        authScheme = try c.decodeIfPresent(String.self, forKey: .authScheme)
+        location = try c.decodeIfPresent(String.self, forKey: .location)
+        passwordForm = try c.decodeIfPresent(Bool.self, forKey: .passwordForm) ?? false
+    }
+}
+
+public struct PortTls: Codable, Sendable, Hashable {
+    public var version: String
+    public var cipher: String
+    public var subject: String
+    public var sans: [String]
+    public var issuer: String
+    public var notBeforeMs: Int64
+    public var notAfterMs: Int64
+    public var selfSigned: Bool
+    public var key: String
+    public var rsaBits: UInt32?
+    public var sha256: String
+}
+
+public struct PortSmb: Codable, Sendable, Hashable {
+    /// SMB2 dialect codes offered (0x0311 = 3.1.1).
+    public var dialects: [UInt16]
+    public var smb1: Bool
+    public var signingRequired: Bool
+    public var guid: String?
+}
+
+/// An open port and what read-only inspection found on it.
+public struct PortDetail: Codable, Sendable, Hashable, Identifiable {
+    public var port: UInt16
+    public var service: String
+    public var version: String?
+    public var banner: String?
+    public var http: PortHttp?
+    public var tls: PortTls?
+    public var smb: PortSmb?
+    /// "standard", "tls" or "nla".
+    public var rdp: String?
+    /// "open" (no auth) or "required".
+    public var redis: String?
+
+    public var id: UInt16 { port }
+}
+
+/// A risk found on a device, with its persistent state.
+public struct DeviceRisk: Codable, Sendable, Hashable, Identifiable {
+    public var checkId: String
+    public var port: UInt16?
+    public var severity: Severity
+    public var title: String
+    public var evidence: String
+    public var remediation: String
+    /// "open", "acknowledged" or "resolved".
+    public var state: String
+    public var firstSeenMs: Int64
+    public var lastSeenMs: Int64
+
+    public var id: String { "\(checkId):\(port.map(String.init) ?? "")" }
+}
+
+extension DeviceRisk {
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        checkId = try c.decode(String.self, forKey: .checkId)
+        port = try c.decodeIfPresent(UInt16.self, forKey: .port)
+        severity = lenient(c, .severity) ?? .info
+        title = try c.decode(String.self, forKey: .title)
+        evidence = try c.decode(String.self, forKey: .evidence)
+        remediation = try c.decode(String.self, forKey: .remediation)
+        state = try c.decode(String.self, forKey: .state)
+        firstSeenMs = try c.decode(Int64.self, forKey: .firstSeenMs)
+        lastSeenMs = try c.decode(Int64.self, forKey: .lastSeenMs)
+    }
+}
+
+/// Full detail of one device. Fetched on demand with `get_device`.
+public struct DeviceDetail: Codable, Sendable, Hashable {
+    public var summary: DeviceSummary
+    public var names: DeviceNames
+    public var osEvidence: [String]
+    public var ports: [PortDetail]
+    public var risks: [DeviceRisk]
+    /// More than 256 ports answered; only the lowest 256 were inspected.
+    public var answersAllPorts: Bool
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        summary = try c.decode(DeviceSummary.self, forKey: .summary)
+        names = try c.decode(DeviceNames.self, forKey: .names)
+        osEvidence = try c.decodeIfPresent([String].self, forKey: .osEvidence) ?? []
+        ports = try c.decode([PortDetail].self, forKey: .ports)
+        risks = try c.decode([DeviceRisk].self, forKey: .risks)
+        answersAllPorts = try c.decodeIfPresent(Bool.self, forKey: .answersAllPorts) ?? false
+    }
+}
+
+public struct NetworksSnapshot: Codable, Sendable { public var id: UInt64?; public var networks: [ScanNetwork]; public var activeScan: ScanSummary? }
+public struct ScanStarted: Codable, Sendable { public var id: UInt64?; public var scan: ScanSummary }
+public struct ScanFinished: Codable, Sendable { public var scan: ScanSummary; public var network: String }
+public struct DevicesSnapshot: Codable, Sendable { public var id: UInt64?; public var network: String; public var devices: [DeviceSummary] }
+public struct DeviceReply: Codable, Sendable { public var id: UInt64?; public var network: String; public var device: DeviceDetail }
+public struct DeviceUpdated: Codable, Sendable { public var network: String; public var device: DeviceSummary }
+
 public enum ServerMessage: Sendable {
     case welcome(Welcome)
     case status(Status)
@@ -332,6 +579,13 @@ public enum ServerMessage: Sendable {
     case findingsChanged(FindingsChanged)
     case rules(Rules)
     case ruleSaved(RuleSaved)
+    case networksSnapshot(NetworksSnapshot)
+    case scanStarted(ScanStarted)
+    case scanProgress(ScanProgress)
+    case scanFinished(ScanFinished)
+    case devicesSnapshot(DevicesSnapshot)
+    case device(DeviceReply)
+    case deviceUpdated(DeviceUpdated)
     case ok(Pong)
     case pong(Pong)
     case error(ErrorMsg)
@@ -343,6 +597,10 @@ public enum ServerMessage: Sendable {
         case .findingsSnapshot(let m): m.id
         case .rules(let m): m.id
         case .ruleSaved(let m): m.id
+        case .networksSnapshot(let m): m.id
+        case .scanStarted(let m): m.id
+        case .devicesSnapshot(let m): m.id
+        case .device(let m): m.id
         case .ok(let m), .pong(let m): m.id
         case .error(let m): m.id
         default: nil
@@ -368,6 +626,13 @@ extension ServerMessage: Decodable {
         case "findings_changed": self = .findingsChanged(try FindingsChanged(from: decoder))
         case "rules": self = .rules(try Rules(from: decoder))
         case "rule_saved": self = .ruleSaved(try RuleSaved(from: decoder))
+        case "networks_snapshot": self = .networksSnapshot(try NetworksSnapshot(from: decoder))
+        case "scan_started": self = .scanStarted(try ScanStarted(from: decoder))
+        case "scan_progress": self = .scanProgress(try ScanProgress(from: decoder))
+        case "scan_finished": self = .scanFinished(try ScanFinished(from: decoder))
+        case "devices_snapshot": self = .devicesSnapshot(try DevicesSnapshot(from: decoder))
+        case "device": self = .device(try DeviceReply(from: decoder))
+        case "device_updated": self = .deviceUpdated(try DeviceUpdated(from: decoder))
         case "ok": self = .ok(try Pong(from: decoder))
         case "pong": self = .pong(try Pong(from: decoder))
         case "error": self = .error(try ErrorMsg(from: decoder))
@@ -396,6 +661,13 @@ public enum ClientMessage: Sendable {
     case getRules(id: UInt64)
     case saveRule(id: UInt64, rule: RuleSpec)
     case deleteRule(id: UInt64, ruleId: UInt64)
+    case getNetworks(id: UInt64)
+    case startScan(id: UInt64, target: String, interface: String, profile: String)
+    case cancelScan(id: UInt64, scanId: UInt64)
+    case getDevices(id: UInt64, network: String)
+    case getDevice(id: UInt64, network: String, mac: String)
+    case forgetDevice(id: UInt64, network: String, mac: String)
+    case renameNetwork(id: UInt64, network: String, name: String)
 
     public static let protocolVersion: UInt32 = 1
 
@@ -423,6 +695,20 @@ public enum ClientMessage: Sendable {
             ["type": "save_rule", "id": id, "rule": rule.jsonObject]
         case .deleteRule(let id, let ruleId):
             ["type": "delete_rule", "id": id, "rule_id": ruleId]
+        case .getNetworks(let id):
+            ["type": "get_networks", "id": id]
+        case .startScan(let id, let target, let interface, let profile):
+            ["type": "start_scan", "id": id, "target": target, "interface": interface, "profile": profile]
+        case .cancelScan(let id, let scanId):
+            ["type": "cancel_scan", "id": id, "scan_id": scanId]
+        case .getDevices(let id, let network):
+            ["type": "get_devices", "id": id, "network": network]
+        case .getDevice(let id, let network, let mac):
+            ["type": "get_device", "id": id, "network": network, "mac": mac]
+        case .forgetDevice(let id, let network, let mac):
+            ["type": "forget_device", "id": id, "network": network, "mac": mac]
+        case .renameNetwork(let id, let network, let name):
+            ["type": "rename_network", "id": id, "network": network, "name": name]
         }
         return try JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys])
     }
