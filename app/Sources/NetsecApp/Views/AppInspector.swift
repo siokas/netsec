@@ -9,7 +9,8 @@ struct AppInspector: View {
 
     var body: some View {
         Form {
-            Section("Process") {
+            // The app's identity comes from its latest process, so are the details.
+            Section("Latest Process (PID \(String(stats.app.pid)))") {
                 ProcessRows(app: stats.app, showPID: false)
             }
             Section("Totals") {
@@ -25,6 +26,7 @@ struct AppInspector: View {
             alerts
         }
         .formStyle(.grouped)
+        .textSelection(.enabled)
     }
 
     @ViewBuilder private var alerts: some View {

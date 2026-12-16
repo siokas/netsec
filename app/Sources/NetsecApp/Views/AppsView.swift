@@ -48,7 +48,8 @@ struct AppsView: View {
                     AppInspector(stats: stats)
                 } else {
                     ContentUnavailableView(
-                        selection.count > 1 ? "\(selection.count) Apps Selected" : "No App Selected",
+                        selection.count > 1 ? "\(selection.count) Apps Selected"
+                            : selection.count == 1 ? "App No Longer Listed" : "No App Selected",
                         systemImage: "square.grid.2x2"
                     )
                 }

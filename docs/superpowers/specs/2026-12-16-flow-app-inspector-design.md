@@ -30,7 +30,9 @@ an odd port, an unexpected host) can be judged at a glance.
 ## Non-goals
 
 - No online lookups (owner, ASN, country). Nothing about the user's traffic
-  leaves the Mac. Can be added later as an explicit "Look up online" button.
+  leaves the Mac without the user asking: the only query that can leave is
+  the reverse DNS lookup of a public address, and only after the user presses
+  "Look Up". Online lookups can be added later as an explicit button.
 - No DNS history per host (the DNS view is a later phase).
 
 ## Constraints
@@ -60,6 +62,12 @@ an odd port, an unexpected host) can be judged at a glance.
   `API_TOKEN=…` or `Authorization: Bearer …`), and the password in URL
   userinfo (`https://user:•••@host`). Other secret shapes may still show.
 - Reverse DNS runs in the app through the system resolver, only for the
-  selected flow, and is cached for the session.
+  selected flow, and is cached for the session. It runs automatically only
+  for private, link-local, CGNAT and default-gateway addresses. For a public
+  address the row shows a "Look Up" button (help: "Asks your DNS server for
+  this address's name. The query leaves this Mac."), and the lookup runs only
+  when it is pressed. Loopback, multicast, broadcast, unspecified and
+  unreadable addresses get no reverse DNS row.
 - Address kinds: loopback, private (RFC 1918 / ULA), link-local, multicast,
-  broadcast, CGNAT, the default gateway when it matches, public.
+  broadcast, CGNAT, the default gateway when it matches, unspecified
+  (0.0.0.0/8 and ::), public.

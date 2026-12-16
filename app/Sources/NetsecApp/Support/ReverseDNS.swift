@@ -9,6 +9,9 @@ final class ReverseDNS {
     /// `.some(nil)` is a cached miss.
     private var cache: [String: String?] = [:]
     private var pending: [String: Task<String?, Never>] = [:]
+    /// Blocking lookups run here, one at a time, so a slow resolver cannot
+    /// tie up the Swift concurrency pool.
+    nonisolated private static let queue = DispatchQueue(label: "netsec.reverse-dns", qos: .utility)
 
     private init() {}
 
@@ -18,7 +21,7 @@ final class ReverseDNS {
     func name(for ip: String) async -> String? {
         if let hit = cache[ip] { return hit }
         if let task = pending[ip] { return await task.value }
-        let task = Task.detached(priority: .utility) { Self.lookup(ip) }
+        let task = Task { await Self.lookupOnQueue(ip) }
         pending[ip] = task
         let name = await task.value
         cache.updateValue(name, forKey: ip)
@@ -26,7 +29,13 @@ final class ReverseDNS {
         return name
     }
 
-    /// Blocking `getnameinfo` with `NI_NAMEREQD`; run off the main actor.
+    nonisolated private static func lookupOnQueue(_ ip: String) async -> String? {
+        await withCheckedContinuation { (cont: CheckedContinuation<String?, Never>) in
+            queue.async { cont.resume(returning: lookup(ip)) }
+        }
+    }
+
+    /// Blocking `getnameinfo` with `NI_NAMEREQD`; run on `queue`.
     nonisolated private static func lookup(_ ip: String) -> String? {
         var host = [CChar](repeating: 0, count: Int(NI_MAXHOST))
         var rc: Int32 = -1

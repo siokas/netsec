@@ -18,6 +18,7 @@ struct FlowInspector: View {
             FlowActionsSection(flow: flow)
         }
         .formStyle(.grouped)
+        .textSelection(.enabled)
     }
 }
 
@@ -30,6 +31,9 @@ private struct FlowProcessSection: View {
         Section("Process") {
             if let app, app.pid != 0 {
                 ProcessRows(app: app, showPID: true)
+            } else if app == nil {
+                // Attribution still running for this flow.
+                Text("Finding the process…").foregroundStyle(.secondary)
             } else {
                 Label {
                     Text("netsec couldn't find which process owns this connection. Usually the connection closed before it could be checked, or it belongs to macOS itself (the kernel).")
@@ -94,21 +98,54 @@ struct ProcessRows: View {
 
 private struct CommandLineRow: View {
     let args: [String]
+    @State private var expanded = false
+    @State private var fullHeight: CGFloat = 0
+    @State private var shownHeight: CGFloat = 0
+
+    private static let collapsedLines = 4
 
     private var hasHidden: Bool {
-        args.contains { $0 == "•••" || $0.contains("=•••") }
+        args.contains { $0.contains("•••") }
     }
 
+    /// The collapsed text is cut off (measured against the full text).
+    private var isLong: Bool { fullHeight > shownHeight + 1 }
+
     var body: some View {
+        let line = args.joined(separator: " ")
         VStack(alignment: .leading, spacing: 4) {
-            Text("Command line")
-            Text(args.joined(separator: " "))
+            HStack {
+                Text("Command line")
+                Spacer()
+                Button("Copy") { FlowActions.copy(ShellQuote.join(args)) }
+                    .buttonStyle(.borderless)
+                    .help("Copy the command line, quoted for a shell")
+            }
+            Text(line)
                 .font(.callout.monospaced())
                 .foregroundStyle(.secondary)
                 .textSelection(.enabled)
+                .lineLimit(expanded ? nil : Self.collapsedLines)
                 .fixedSize(horizontal: false, vertical: true)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { h in
+                    if !expanded { shownHeight = h }
+                }
+                .background(alignment: .topLeading) {
+                    // Full text, hidden, to tell whether the collapsed one is cut off.
+                    Text(line)
+                        .font(.callout.monospaced())
+                        .fixedSize(horizontal: false, vertical: true)
+                        .hidden()
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { fullHeight = $0 }
+                        .accessibilityHidden(true)
+                }
+            if expanded || isLong {
+                Button(expanded ? "Show Less" : "Show All") { expanded.toggle() }
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+            }
             if hasHidden {
-                Text("Values after names like token or password are hidden.")
+                Text("Values that look like passwords, tokens or keys are hidden.")
                     .font(.caption)
                     .foregroundStyle(.tertiary)
             }
@@ -231,8 +268,8 @@ private struct FlowRemoteHostSection: View {
                     Text("Port \(String(servicePort))").foregroundStyle(.secondary)
                 }
             }
-            if ![.loopback, .multicast, .broadcast].contains(kind) {
-                ReverseDNSRow(ip: flow.remote.ip)
+            if kind.reverseDNS != .never {
+                ReverseDNSRow(ip: flow.remote.ip, automatic: kind.reverseDNS == .automatic)
             }
             othersRow
         }
@@ -240,7 +277,7 @@ private struct FlowRemoteHostSection: View {
 
     @ViewBuilder private var othersRow: some View {
         let others = others
-        LabeledContent("Other flows to this IP now") {
+        LabeledContent("Other flows") {
             if others.isEmpty {
                 Text("None").foregroundStyle(.secondary)
             } else {
@@ -257,15 +294,29 @@ private struct FlowRemoteHostSection: View {
     }
 }
 
+/// PTR name of an address. Local addresses are looked up as soon as the
+/// row appears; public ones only when asked, since the query leaves the Mac.
 private struct ReverseDNSRow: View {
     let ip: String
+    let automatic: Bool
     @State private var result: String??
+    /// The address the user asked to look up (public addresses only).
+    @State private var requested: String?
+
+    /// A lookup may run for `ip`.
+    private var allowed: Bool { automatic || requested == ip }
 
     var body: some View {
         LabeledContent("Reverse DNS") {
             switch result {
             case .none:
-                Text("Looking up…").foregroundStyle(.secondary)
+                if allowed {
+                    Text("Looking up…").foregroundStyle(.secondary)
+                } else {
+                    Button("Look Up") { requested = ip }
+                        .buttonStyle(.borderless)
+                        .help("Asks your DNS server for this address's name. The query leaves this Mac.")
+                }
             case .some(.none):
                 Text("No name").foregroundStyle(.secondary)
             case .some(.some(let name)):
@@ -273,13 +324,17 @@ private struct ReverseDNSRow: View {
             }
         }
         .help("Name from the system resolver (PTR record)")
-        .task(id: ip) {
+        .task(id: LookupKey(ip: ip, allowed: allowed)) {
             result = ReverseDNS.shared.cached(ip)
-            if result == nil {
-                let name = await ReverseDNS.shared.name(for: ip)
-                if !Task.isCancelled { result = .some(name) }
-            }
+            guard result == nil, allowed else { return }
+            let name = await ReverseDNS.shared.name(for: ip)
+            if !Task.isCancelled { result = .some(name) }
         }
+    }
+
+    private struct LookupKey: Equatable {
+        let ip: String
+        let allowed: Bool
     }
 }
 
@@ -340,28 +395,15 @@ private struct FlowActionsSection: View {
     let flow: Flow
 
     var body: some View {
-        let actions = FlowActions.list(for: flow, router: router)
-        // Two rows so the buttons fit the narrowest inspector width.
+        // One button per row so every title fits the narrowest inspector width.
         Section("Actions") {
-            HStack(spacing: 8) {
-                ForEach(actions.filter { !$0.isRule }) { a in
-                    Button(action: a.perform) {
-                        Label(a.shortTitle, systemImage: a.symbol)
-                    }
-                    .labelStyle(.iconOnly)
-                    .help(a.title)
-                    .accessibilityLabel(a.title)
+            ForEach(FlowActions.list(for: flow, router: router)) { a in
+                Button(action: a.perform) {
+                    Label(a.title, systemImage: a.symbol)
                 }
-            }
-            HStack(spacing: 8) {
-                ForEach(actions.filter(\.isRule)) { a in
-                    Button(action: a.perform) {
-                        Label(a.shortTitle, systemImage: a.symbol)
-                    }
-                    .help(a.title)
-                }
+                .buttonStyle(.borderless)
+                .help(a.title)
             }
         }
-        .buttonStyle(.bordered)
     }
 }
