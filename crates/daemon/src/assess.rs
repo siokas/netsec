@@ -407,10 +407,34 @@ fn same_network(env: &dyn Env, att: &Attached, gw: Ipv4Addr) -> bool {
         && env.gateway(&att.iface) == Some(gw)
 }
 
+/// One ARP request to the gateway (the `Env` has no ARP-cache reader): a different MAC means a
+/// look-alike network. No answer is not treated as a change (a lost frame must not stop a run).
+async fn gateway_mac_unchanged(
+    env: &Arc<dyn Env>,
+    att: &Attached,
+    gw: Ipv4Addr,
+    expected: [u8; 6],
+) -> bool {
+    let cancel = CancellationToken::new();
+    let found = tokio::time::timeout(
+        Duration::from_millis(500),
+        env.discover(att, vec![gw], &cancel, &|_, _| {}),
+    )
+    .await;
+    match found {
+        Ok(Ok(v)) => v
+            .iter()
+            .find(|f| f.ip == gw)
+            .is_none_or(|f| f.mac == expected),
+        _ => true,
+    }
+}
+
 async fn watch_network(
     env: Arc<dyn Env>,
     att: Attached,
     gw: Ipv4Addr,
+    gw_mac: [u8; 6],
     every: Duration,
     changed: Arc<AtomicBool>,
     cancel: CancellationToken,
@@ -419,7 +443,9 @@ async fn watch_network(
     tick.tick().await;
     loop {
         tick.tick().await;
-        if !same_network(env.as_ref(), &att, gw) {
+        if !same_network(env.as_ref(), &att, gw)
+            || !gateway_mac_unchanged(&env, &att, gw, gw_mac).await
+        {
             changed.store(true, Ordering::SeqCst);
             cancel.cancel();
             // The run notices the cancel and ends; this watcher just stops.
@@ -461,6 +487,7 @@ async fn run_job(i: RunInput) -> RunOutcome {
         Arc::clone(&i.env),
         i.live.att.clone(),
         i.live.gw_ip,
+        parse_mac(&i.live.ctx.gateway_mac).unwrap_or_default(),
         i.net_poll,
         Arc::clone(&changed),
         i.cancel.clone(),
@@ -1095,19 +1122,32 @@ impl Actor {
         let scanned = self.inventory_scanned_ms(eng, asm.started_ms).await;
         let now = (self.seams.now)();
         let version = env!("CARGO_PKG_VERSION");
+        let total = audit.len();
         loop {
-            let html = render_report(eng, asm, &audit, version, scanned, now);
-            let msg = ServerMessage::Report(p::Report {
-                id,
-                html: html.clone(),
-            });
+            let mut html = render_report(eng, asm, &audit, version, scanned, now);
+            let omitted = total - audit.len();
+            if omitted > 0 {
+                // The trimmed appendix says so: the audit trail never loses rows silently.
+                let note = format!(
+                    "<p class=\"muted\"><strong>{omitted} audit entries omitted to fit the size limit</strong> (the oldest are left out; the full log stays on the machine that ran the assessment).</p>"
+                );
+                match html.rfind("</table></section><footer") {
+                    Some(at) => html.insert_str(at + "</table>".len(), &note),
+                    None => html.push_str(&note),
+                }
+            }
+            let msg = ServerMessage::Report(p::Report { id, html });
             if encoded_len(&msg) <= FRAME_BUDGET {
                 return msg;
             }
             // Too big for one frame: the audit appendix is what grows, keep its newest half.
             if audit.is_empty() {
-                tracing::warn!(engagement = %eid, bytes = html.len(), "report too large for one frame");
-                return error(id, ErrorCode::Internal, "the report is too large to send");
+                tracing::warn!(engagement = %eid, "report too large for one frame");
+                return error(
+                    id,
+                    ErrorCode::Unavailable,
+                    "the report is too large to send in one message: acknowledge or resolve findings, or narrow the engagement's scope, and try again",
+                );
             }
             let keep = audit.len() / 2;
             audit.drain(..audit.len() - keep);
@@ -1175,6 +1215,14 @@ impl Actor {
                 id,
                 ErrorCode::Busy,
                 "an assessment or a CVE update is already running",
+            );
+        }
+        // An empty CVE database would give a false-clean report: refuse before anything runs.
+        if db_counts(&self.cve_path).cves == 0 {
+            return error(
+                id,
+                ErrorCode::Unavailable,
+                "Update the CVE database before running an assessment.",
             );
         }
         let Some(eng) = self.engs.get(&s.engagement_id).cloned() else {
@@ -1467,6 +1515,8 @@ mod tests {
         attached: bool,
         /// The default gateway changed.
         moved: AtomicBool,
+        /// The gateway answers with another MAC.
+        mac_moved: AtomicBool,
     }
 
     impl FakeEnv {
@@ -1474,6 +1524,7 @@ mod tests {
             Arc::new(Self {
                 attached: true,
                 moved: AtomicBool::new(false),
+                mac_moved: AtomicBool::new(false),
             })
         }
     }
@@ -1503,7 +1554,11 @@ mod tests {
                     .into_iter()
                     .map(|ip| Found {
                         ip,
-                        mac: GW_MAC,
+                        mac: if self.mac_moved.load(Ordering::SeqCst) {
+                            [2, 0, 0, 0, 0, 9]
+                        } else {
+                            GW_MAC
+                        },
                         rtt_ms: 1,
                     })
                     .collect())
@@ -2003,6 +2058,7 @@ mod tests {
         let env = Arc::new(FakeEnv {
             attached: false,
             moved: AtomicBool::new(false),
+            mac_moved: AtomicBool::new(false),
         });
         let r = rig_with(Ok(()), two_devices(), env, None, "");
         let eid = create(&r, NET, &[]).await;
@@ -2423,6 +2479,86 @@ mod tests {
         assert_eq!(code(&m), ErrorCode::Unavailable);
         // The damaged file is left as it was.
         assert_eq!(std::fs::read(&path).unwrap(), b"{ not json");
+    }
+
+    #[tokio::test]
+    async fn empty_cve_database_refuses_the_run() {
+        let r = rig();
+        for e in std::fs::read_dir(r.dir.path()).unwrap() {
+            let e = e.unwrap();
+            if e.file_name().to_string_lossy().starts_with("cve.db") {
+                std::fs::remove_file(e.path()).unwrap();
+            }
+        }
+        let eid = create(&r, NET, &["verify"]).await;
+        let m = r.handle.call(start_msg(&eid, &[])).await;
+        assert_eq!(code(&m), ErrorCode::Unavailable);
+        let ServerMessage::Error(e) = m else { panic!() };
+        assert_eq!(
+            e.message,
+            "Update the CVE database before running an assessment."
+        );
+        assert!(r.conn.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn gateway_mac_change_stops_the_run() {
+        let hold = Arc::new(Semaphore::new(0));
+        let mut r = rig_with(
+            Ok(()),
+            two_devices(),
+            FakeEnv::new(),
+            Some(hold.clone()),
+            "",
+        );
+        let eid = create(&r, NET, &["verify"]).await;
+        r.handle.call(start_msg(&eid, &[])).await;
+        // Same CIDR, same gateway IP, another gateway MAC.
+        r.env.mac_moved.store(true, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        hold.add_permits(100);
+        push(&mut r.events, |m| match m {
+            ServerMessage::Error(e) if e.code == ErrorCode::NetworkChanged => Some(()),
+            _ => None,
+        })
+        .await;
+        assert_eq!(wait_done(&mut r.events).await.state, "cancelled");
+        assert_eq!(r.conn.calls().len(), 1, "{:?}", r.conn.calls());
+    }
+
+    #[tokio::test]
+    async fn oversized_report_trims_audit_with_a_note_or_errors_clearly() {
+        let mut r = rig();
+        let eid = create(&r, NET, &["verify"]).await;
+        r.handle.call(start_msg(&eid, &[])).await;
+        wait_done(&mut r.events).await;
+        // Pad the audit log until the report cannot fit with every row.
+        let log = AuditLog::new(r.path("audit.log"));
+        for i in 0..4000 {
+            log.append(&netsec_assess::AuditEntry {
+                ts_ms: NOW + i,
+                engagement_id: eid.clone(),
+                target: IN_SCOPE.into(),
+                check_id: "verify.banner".into(),
+                intrusive: true,
+                sent: "x".repeat(300),
+            })
+            .unwrap();
+        }
+        let m = r
+            .handle
+            .call(ClientMessage::GetReport(p::EngagementRef {
+                id: None,
+                engagement_id: eid,
+            }))
+            .await;
+        let ServerMessage::Report(rep) = m else {
+            panic!("{m:?}")
+        };
+        assert!(
+            rep.html
+                .contains("audit entries omitted to fit the size limit")
+        );
     }
 
     #[tokio::test]
