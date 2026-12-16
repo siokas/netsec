@@ -8,6 +8,7 @@ publish.workspace = true
 
 [dependencies]
 libproc.workspace = true
+libc.workspace = true
 core-foundation.workspace = true
 core-foundation-sys.workspace = true
 security-framework-sys.workspace = true

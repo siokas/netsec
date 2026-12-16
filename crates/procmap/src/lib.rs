@@ -6,13 +6,15 @@
 //!   lookup misses.
 //! * [`ProcMap::app_info`] resolves pid → executable, enclosing `.app` bundle
 //!   and code signature, cached by pid (and invalidated when the pid's
-//!   executable changes, i.e. pid reuse) and by path + mtime for signatures.
+//!   executable or start time changes, i.e. pid reuse) and by path + mtime
+//!   for signatures.
 //!
 //! Short-lived connections: a socket may close before we scan. Misses are
 //! retried for a short window, then remembered as unattributable so we do not
 //! rescan for the same flow again.
 
 pub mod codesign;
+pub mod details;
 pub mod sockets;
 
 use lru::LruCache;
@@ -23,6 +25,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 pub use codesign::{SignInfo, SignStatus};
+pub use details::ProcDetails;
 pub use sockets::{SockProto, SocketTable};
 
 /// Everything the UI needs to show for a process.
@@ -33,6 +36,8 @@ pub struct AppInfo {
     pub exe_path: Option<String>,
     pub bundle_path: Option<String>,
     pub signing: SignInfo,
+    /// Parent, user, start time and redacted command line; `None` if unreadable.
+    pub details: Option<ProcDetails>,
 }
 
 /// Result of a socket lookup.
@@ -67,7 +72,22 @@ impl Default for ProcMapConfig {
 
 struct PidEntry {
     info: AppInfo,
+    /// Process start time (seconds, microseconds) when the entry was built.
+    start: Option<(u64, u64)>,
     checked: Instant,
+}
+
+/// A cached pid entry still describes the running process: same executable
+/// and same start time. A reused pid running the same executable has a new
+/// start time; a start time that can no longer be read (while it was known)
+/// also means the entry is rebuilt.
+fn same_process(
+    cached_exe: &Option<String>,
+    cached_start: Option<(u64, u64)>,
+    exe: &Option<String>,
+    start: Option<(u64, u64)>,
+) -> bool {
+    cached_exe == exe && cached_start == start
 }
 
 pub struct ProcMap {
@@ -151,9 +171,10 @@ impl ProcMap {
         let exe = libproc::proc_pid::pidpath(pid)
             .ok()
             .filter(|p| !p.is_empty());
-        // Same executable as before: refresh the timestamp and keep the entry.
+        let start = details::start_time(pid);
+        // Same process as before: refresh the timestamp and keep the entry.
         if let Some(e) = self.pids.get_mut(&pid)
-            && e.info.exe_path == exe
+            && same_process(&e.info.exe_path, e.start, &exe, start)
         {
             e.checked = Instant::now();
             return e.info.clone();
@@ -174,11 +195,13 @@ impl ProcMap {
             exe_path: exe,
             name,
             signing,
+            details: details::details(pid),
         };
         self.pids.put(
             pid,
             PidEntry {
                 info: info.clone(),
+                start,
                 checked: Instant::now(),
             },
         );
@@ -210,6 +233,22 @@ pub fn outermost_bundle(exe: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_entry_kept_only_for_same_exe_and_start() {
+        let exe = Some("/usr/bin/curl".to_owned());
+        let other = Some("/usr/bin/ssh".to_owned());
+        let t = Some((100, 5));
+        assert!(same_process(&exe, t, &exe, t));
+        // Same pid and executable, but a new process (pid reuse).
+        assert!(!same_process(&exe, t, &exe, Some((101, 0))));
+        assert!(!same_process(&exe, t, &exe, Some((100, 6))));
+        assert!(!same_process(&exe, t, &other, t));
+        // Start time no longer readable while the cached one was known.
+        assert!(!same_process(&exe, t, &exe, None));
+        // Never readable: the executable decides.
+        assert!(same_process(&exe, None, &exe, None));
+    }
 
     #[test]
     fn bundle_paths() {

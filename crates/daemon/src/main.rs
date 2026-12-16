@@ -10,6 +10,7 @@ mod convert;
 mod devices;
 mod enforce;
 mod engine;
+mod frames;
 mod hub;
 mod inventory;
 mod ipc;

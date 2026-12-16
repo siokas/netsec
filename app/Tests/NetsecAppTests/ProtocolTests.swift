@@ -30,6 +30,21 @@ struct ProtocolTests {
         }
     }
 
+    @Test func appDetailsDecode() throws {
+        guard case .flowsSnapshot(let s) = try ServerMessage.decode(try fixture("server_flows_snapshot.json")) else {
+            Issue.record("wrong type"); return
+        }
+        let d = try #require(s.flows.first?.app?.details)
+        #expect(d.ppid == 1)
+        #expect(d.parentName == "launchd")
+        #expect(d.user == "alex")
+        #expect(d.args == ["/Applications/Safari.app/Contents/MacOS/Safari"])
+        guard case .status(let st) = try ServerMessage.decode(try fixture("server_status.json")) else {
+            Issue.record("wrong type"); return
+        }
+        #expect(st.interfaces.first?.gateway == "192.168.1.1")
+    }
+
     @Test func flowFieldsMatch() throws {
         guard case .flowsSnapshot(let s) = try ServerMessage.decode(try fixture("server_flows_snapshot.json")) else {
             Issue.record("wrong type"); return

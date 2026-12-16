@@ -22,6 +22,12 @@ final class AppRouter {
         draft = RuleDraft(spec: rule.spec)
     }
 
+    /// A flow to show in Live Flows. RootView switches to the page; the page
+    /// selects the row (if the flow is still listed) and clears it.
+    var focusFlow: FlowID?
+
+    func showFlow(_ id: FlowID) { focusFlow = id }
+
     /// Set by Network > Scan Network. The Devices page shows itself and runs
     /// the scan (with its confirmation), then clears it.
     var scanRequest: UUID?

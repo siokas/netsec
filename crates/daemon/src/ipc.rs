@@ -7,6 +7,7 @@
 //! validated before it reaches the hub.
 
 use crate::devices::DevicesHandle;
+use crate::frames::fit_flows_snapshot;
 use crate::hub::{HubHandle, HubReq};
 use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
@@ -264,7 +265,7 @@ async fn snapshot(
             .await?;
             send_msg(
                 conn,
-                &ServerMessage::FlowsSnapshot(p::FlowsSnapshot { id, flows }),
+                &ServerMessage::FlowsSnapshot(fit_flows_snapshot(p::FlowsSnapshot { id, flows })),
             )
             .await
         }
@@ -404,7 +405,7 @@ async fn handle(
             .await?;
             send_msg(
                 conn,
-                &ServerMessage::FlowsSnapshot(p::FlowsSnapshot { id, flows }),
+                &ServerMessage::FlowsSnapshot(fit_flows_snapshot(p::FlowsSnapshot { id, flows })),
             )
             .await
         }

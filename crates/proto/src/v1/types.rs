@@ -116,6 +116,25 @@ pub struct AppRef {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bundle_path: Option<String>,
     pub signing: Signing,
+    /// Parent, user, start time and redacted command line; absent when the
+    /// process had already exited or could not be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<ProcessDetails>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProcessDetails {
+    pub ppid: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_name: Option<String>,
+    pub uid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    /// Process start time, Unix epoch milliseconds.
+    pub start_ms: i64,
+    /// Command line with secret values redacted, when readable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub args: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -166,6 +185,9 @@ pub enum CaptureMode {
 pub struct InterfaceInfo {
     pub name: String,
     pub up: bool,
+    /// IPv4 default gateway of this interface, when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

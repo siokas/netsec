@@ -8,6 +8,7 @@ use crate::attrib::{AttribReq, AttribRes};
 use crate::convert;
 use crate::enforce::EnforceHandle;
 use crate::engine::CaptureRegistry;
+use crate::frames;
 use crate::rules::{self, RuleSet};
 use bytes::Bytes;
 use netsec_core::flow::{FlowView, L4Kind};
@@ -418,15 +419,18 @@ impl Hub {
             .map(|e| e.flow.clone())
             .collect();
         if !flows.is_empty() || !removed.is_empty() {
-            self.flows_seq += 1;
-            self.publish(
-                Topic::Flows,
-                &ServerMessage::FlowsDelta(p::FlowsDelta {
-                    seq: self.flows_seq,
-                    upserts: flows,
-                    closed: removed,
-                }),
-            );
+            // Split so each frame fits; parts get consecutive seq values.
+            for (upserts, closed) in frames::split_flows_delta(flows, removed) {
+                self.flows_seq += 1;
+                self.publish(
+                    Topic::Flows,
+                    &ServerMessage::FlowsDelta(p::FlowsDelta {
+                        seq: self.flows_seq,
+                        upserts,
+                        closed,
+                    }),
+                );
+            }
         }
         for f in d.findings {
             self.raise(convert::finding(f));

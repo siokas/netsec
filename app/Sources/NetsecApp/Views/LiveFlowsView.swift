@@ -40,6 +40,7 @@ struct LiveFlowsView: View {
     @State private var search = ""
     @SceneStorage("flows.proto") private var protoFilter: ProtoFilter = .all
     @SceneStorage("flows.activeOnly") private var activeOnly = false
+    @SceneStorage("flows.inspector") private var showInspector = true
     @State private var selection: Set<FlowID> = []
     @State private var sortOrder = [KeyPathComparator(\FlowRow.lastSeen, order: .reverse)]
 
@@ -113,35 +114,13 @@ struct LiveFlowsView: View {
         }
         .contextMenu(forSelectionType: FlowID.self) { ids in
             if let id = ids.first, let f = store.flows[id] {
-                Button("Copy Remote Address") { copy("\(f.remote.ip):\(f.remote.port)") }
-                if let name = f.remoteName.name {
-                    Button("Copy Host Name") { copy(name) }
-                }
-                if let path = f.app?.exePath {
-                    Button("Show Process in Finder") {
-                        NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
-                    }
-                }
-                if let ja4 = f.tls?.ja4 {
-                    Button("Copy JA4 Fingerprint") { copy(ja4) }
+                let actions = FlowActions.list(for: f, router: router)
+                ForEach(actions.filter { !$0.isRule }) { a in
+                    Button(a.title, action: a.perform)
                 }
                 Divider()
-                let host = f.tls?.sni ?? f.remoteName.name
-                Button(host.map { "Block \($0)…" } ?? "Block \(f.remote.ip)…") {
-                    router.newRule(RuleSpec(
-                        name: "Block \(host ?? f.remote.ip)",
-                        action: .block,
-                        match: host != nil ? RuleMatch(host: host) : RuleMatch(ip: f.remote.ip)
-                    ))
-                }
-                if let app = f.app, app.pid != 0 {
-                    Button("Alert When \(app.name) Connects Here…") {
-                        router.newRule(RuleSpec(
-                            name: "\(app.name) → \(host ?? f.remote.ip)",
-                            action: .alert,
-                            match: RuleMatch(app: app.name, host: host, ip: host == nil ? f.remote.ip : nil)
-                        ))
-                    }
+                ForEach(actions.filter(\.isRule)) { a in
+                    Button(a.title, action: a.perform)
                 }
             }
         }
@@ -179,6 +158,41 @@ struct LiveFlowsView: View {
                 }
                 .help(store.isPaused ? "Resume live updates (⇧⌘P)" : "Pause live updates (⇧⌘P)")
             }
+            ToolbarSpacer()
+            ToolbarItem {
+                Button {
+                    showInspector.toggle()
+                } label: {
+                    Label("Details", systemImage: "sidebar.trailing")
+                }
+                .help("Show or hide flow details")
+            }
+        }
+        .inspector(isPresented: $showInspector) {
+            inspector
+                .inspectorColumnWidth(min: 260, ideal: 320, max: 460)
+        }
+        // A host clicked in the Apps inspector: select its flow if it is still listed.
+        .onChange(of: router.focusFlow, initial: true) { _, id in
+            guard let id else { return }
+            if store.flows[id] != nil { selection = [id] }
+            router.focusFlow = nil
+        }
+    }
+
+    @ViewBuilder private var inspector: some View {
+        if selection.count == 1, let id = selection.first {
+            if let f = store.flows[id] {
+                FlowInspector(flow: f)
+            } else {
+                ContentUnavailableView("Flow Closed", systemImage: "xmark.circle",
+                                       description: Text("This connection ended and is no longer listed."))
+            }
+        } else {
+            ContentUnavailableView(
+                selection.isEmpty ? "No Flow Selected" : "\(selection.count) Flows Selected",
+                systemImage: "arrow.left.arrow.right"
+            )
         }
     }
 
@@ -203,8 +217,72 @@ struct LiveFlowsView: View {
         case .none: "No name known for this address"
         }
     }
+}
 
-    private func copy(_ s: String) {
+/// One action on a flow, shared by the Live Flows context menu and the flow inspector.
+struct FlowAction: Identifiable {
+    let id: String
+    /// Menu title, e.g. "Block example.com…".
+    let title: String
+    /// Short title for the inspector's buttons.
+    let shortTitle: String
+    let symbol: String
+    /// Creates a rule (shown after a divider in the menu).
+    let isRule: Bool
+    let perform: @MainActor () -> Void
+}
+
+@MainActor
+enum FlowActions {
+    /// The actions that apply to `f`, in menu order.
+    static func list(for f: Flow, router: AppRouter) -> [FlowAction] {
+        var out: [FlowAction] = []
+        let address = endpoint(f.remote)
+        out.append(FlowAction(id: "copyAddress", title: "Copy Remote Address", shortTitle: "Copy Address",
+                              symbol: "doc.on.doc", isRule: false) { copy(address) })
+        if let name = f.remoteName.name {
+            out.append(FlowAction(id: "copyHost", title: "Copy Host Name", shortTitle: "Copy Host Name",
+                                  symbol: "textformat", isRule: false) { copy(name) })
+        }
+        if let path = f.app?.exePath {
+            out.append(FlowAction(id: "finder", title: "Show Process in Finder", shortTitle: "Show in Finder",
+                                  symbol: "folder", isRule: false) {
+                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+            })
+        }
+        if let ja4 = f.tls?.ja4 {
+            out.append(FlowAction(id: "copyJA4", title: "Copy JA4 Fingerprint", shortTitle: "Copy JA4",
+                                  symbol: "touchid", isRule: false) { copy(ja4) })
+        }
+        let host = f.tls?.sni ?? f.remoteName.name
+        let target = host ?? f.remote.ip
+        out.append(FlowAction(id: "block", title: "Block \(target)…", shortTitle: "Block…",
+                              symbol: "hand.raised", isRule: true) {
+            router.newRule(RuleSpec(
+                name: "Block \(target)",
+                action: .block,
+                match: host != nil ? RuleMatch(host: host) : RuleMatch(ip: f.remote.ip)
+            ))
+        })
+        if let app = f.app, app.pid != 0 {
+            out.append(FlowAction(id: "alert", title: "Alert When \(app.name) Connects Here…", shortTitle: "Alert When…",
+                                  symbol: "bell.badge", isRule: true) {
+                router.newRule(RuleSpec(
+                    name: "\(app.name) → \(target)",
+                    action: .alert,
+                    match: RuleMatch(app: app.name, host: host, ip: host == nil ? f.remote.ip : nil)
+                ))
+            })
+        }
+        return out
+    }
+
+    /// "ip:port", with IPv6 in brackets.
+    static func endpoint(_ e: Endpoint) -> String {
+        e.ip.contains(":") ? "[\(e.ip)]:\(e.port)" : "\(e.ip):\(e.port)"
+    }
+
+    static func copy(_ s: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(s, forType: .string)
     }
