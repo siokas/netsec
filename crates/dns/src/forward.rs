@@ -7,6 +7,7 @@ use hickory_proto::rr::RData;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::task::JoinSet;
 use tokio::time::timeout;
 
 use crate::policy::{Decision, Policy};
@@ -17,6 +18,8 @@ const UDP_BUF: usize = 4096;
 const TCP_MAX: usize = 65_535;
 /// Idle time before a TCP client connection is closed.
 const TCP_IDLE: Duration = Duration::from_secs(10);
+/// Pause after an accept error caused by resource exhaustion.
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 /// Most answers kept in a record.
 const MAX_ANSWERS: usize = 64;
 
@@ -86,8 +89,11 @@ impl Forwarder {
             records,
         };
         let mut buf = [0u8; UDP_BUF];
+        // Owns every per-query and per-connection task: dropping `run` aborts them all.
+        let mut tasks: JoinSet<()> = JoinSet::new();
         loop {
             tokio::select! {
+                Some(_) = tasks.join_next(), if !tasks.is_empty() => {}
                 r = self.udp.recv_from(&mut buf) => {
                     let (n, peer) = match r {
                         Ok(v) => v,
@@ -102,7 +108,7 @@ impl Forwarder {
                     let ctx = ctx.clone();
                     match limit.clone().try_acquire_owned() {
                         Ok(permit) => {
-                            tokio::spawn(async move {
+                            tasks.spawn(async move {
                                 let _permit = permit;
                                 let reply = resolve(&ctx, &bytes, &q, true).await;
                                 let _ = udp.send_to(&reply, peer).await;
@@ -119,12 +125,17 @@ impl Forwarder {
                     let (stream, _) = match r {
                         Ok(v) => v,
                         Err(e) if is_transient_accept(&e) => continue,
+                        Err(e) if is_exhausted(&e) => {
+                            // out of descriptors or buffers: back off instead of spinning
+                            tokio::time::sleep(ACCEPT_BACKOFF).await;
+                            continue;
+                        }
                         Err(e) => return e,
                     };
                     let Ok(conn) = conns.clone().try_acquire_owned() else { continue };
                     let ctx = ctx.clone();
                     let limit = limit.clone();
-                    tokio::spawn(async move {
+                    tasks.spawn(async move {
                         let _conn = conn;
                         serve_tcp(stream, ctx, limit).await;
                     });
@@ -139,7 +150,15 @@ fn is_transient_accept(e: &std::io::Error) -> bool {
     matches!(
         e.kind(),
         ConnectionAborted | ConnectionReset | Interrupted | WouldBlock
-    ) || matches!(e.raw_os_error(), Some(23 | 24 | 55))
+    )
+}
+
+/// EMFILE, ENFILE, ENOBUFS, ENOMEM: retry after a pause.
+fn is_exhausted(e: &std::io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM)
+    )
 }
 
 /// A parsed client query: only plain queries with a question are served.
@@ -191,6 +210,12 @@ async fn serve_tcp(mut s: TcpStream, ctx: Ctx, limit: Arc<Semaphore>) {
 /// Produces the reply for one query and logs it.
 async fn resolve(ctx: &Ctx, bytes: &[u8], q: &Message, udp: bool) -> Vec<u8> {
     let started = Instant::now();
+    if q.queries.len() != 1 {
+        // a second question could carry a name the policy never saw
+        let reply = error_reply(q, ResponseCode::FormErr);
+        send_record(ctx, q, &reply, None, Decision::Allow, started);
+        return reply;
+    }
     let name = qname(&q.queries[0]);
     let policy = ctx.policy.borrow().clone();
     let decision = policy.decide(&name);
@@ -202,47 +227,35 @@ async fn resolve(ctx: &Ctx, bytes: &[u8], q: &Message, udp: bool) -> Vec<u8> {
     let upstreams = ctx.upstreams.borrow().clone();
     let mut found = None;
     for up in upstreams {
-        if let Some(r) = ask(up, bytes, &q.queries, ctx.cfg.upstream_timeout).await {
+        if let Some(r) = ask(up, bytes, &q.queries, ctx.cfg.upstream_timeout, !udp).await {
             found = Some((up, r));
             break;
         }
     }
-    let Some((up, mut reply)) = found else {
+    let Some((up, reply)) = found else {
         let reply = servfail(q);
         send_record(ctx, q, &reply, None, decision, started);
         return reply;
     };
     send_record(ctx, q, &reply, Some(up), decision, started);
-    if udp {
-        reply = fit_udp(q, reply);
-    }
     reply
 }
 
-/// A UDP client gets at most its advertised size (512 without EDNS); larger
-/// answers (fetched over TCP) become a truncated reply so it retries over TCP.
-fn fit_udp(q: &Message, reply: Vec<u8>) -> Vec<u8> {
-    let limit = usize::from(q.max_payload()).max(512);
-    if reply.len() <= limit {
-        return reply;
-    }
-    match Message::from_vec(&reply)
-        .ok()
-        .and_then(|m| m.truncate().to_vec().ok())
-    {
-        Some(t) => t,
-        None => servfail(q),
-    }
-}
-
-/// Asks one upstream: UDP first, TCP when truncated. `None` on timeout or failure.
-async fn ask(up: SocketAddr, bytes: &[u8], question: &[Query], dur: Duration) -> Option<Vec<u8>> {
+/// Asks one upstream: UDP first, TCP when truncated and `tcp_retry` (the client
+/// came over TCP; a UDP client gets the truncated reply and retries with us). `None` on timeout or failure.
+async fn ask(
+    up: SocketAddr,
+    bytes: &[u8],
+    question: &[Query],
+    dur: Duration,
+    tcp_retry: bool,
+) -> Option<Vec<u8>> {
     let id = u16::from_be_bytes([bytes[0], bytes[1]]);
     let udp = timeout(dur, ask_udp(up, bytes, id, question))
         .await
         .ok()??;
     let truncated = udp.get(2).is_some_and(|b| b & 0x02 != 0);
-    if !truncated {
+    if !truncated || !tcp_retry {
         return Some(udp);
     }
     timeout(dur, ask_tcp(up, bytes, id, question)).await.ok()?

@@ -10,11 +10,8 @@ publish.workspace = true
 hickory-proto.workspace = true
 tokio.workspace = true
 thiserror.workspace = true
+libc.workspace = true
 tracing.workspace = true
 
-[lints.rust]
-# only src/sysdns/ffi.rs: SystemConfiguration FFI
-unsafe_code = "allow"
-
-[lints.clippy]
-all = { level = "warn", priority = -1 }
+[lints]
+workspace = true

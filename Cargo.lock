@@ -1260,6 +1260,7 @@ name = "netsec-dns"
 version = "0.1.0"
 dependencies = [
  "hickory-proto",
+ "libc",
  "thiserror",
  "tokio",
  "tracing",

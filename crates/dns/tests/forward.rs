@@ -203,33 +203,104 @@ async fn fails_over_to_next_upstream() {
     assert_eq!(next_record(&mut h).await.upstream, Some(good));
 }
 
-#[tokio::test]
-async fn truncated_retries_over_tcp() {
+async fn tc_upstream() -> SocketAddr {
     let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
     let up = udp.local_addr().unwrap();
     let tcp = TcpListener::bind(up).await.unwrap();
     tokio::spawn(async move {
         let mut buf = [0u8; 4096];
-        let (n, peer) = udp.recv_from(&mut buf).await.unwrap();
-        let mut m = parse(&answer_to(&buf[..n], [1, 1, 1, 1]));
-        m.metadata.truncation = true;
-        m.answers.clear();
-        udp.send_to(&m.to_vec().unwrap(), peer).await.unwrap();
+        loop {
+            let (n, peer) = udp.recv_from(&mut buf).await.unwrap();
+            let mut m = parse(&answer_to(&buf[..n], [1, 1, 1, 1]));
+            m.metadata.truncation = true;
+            m.answers.clear();
+            udp.send_to(&m.to_vec().unwrap(), peer).await.unwrap();
+        }
     });
     tokio::spawn(async move {
-        let (mut s, _) = tcp.accept().await.unwrap();
-        let mut len = [0u8; 2];
-        s.read_exact(&mut len).await.unwrap();
-        let mut q = vec![0u8; u16::from_be_bytes(len) as usize];
-        s.read_exact(&mut q).await.unwrap();
-        let a = answer_to(&q, [2, 2, 2, 2]);
-        s.write_all(&(a.len() as u16).to_be_bytes()).await.unwrap();
-        s.write_all(&a).await.unwrap();
+        loop {
+            let (mut s, _) = tcp.accept().await.unwrap();
+            let mut len = [0u8; 2];
+            s.read_exact(&mut len).await.unwrap();
+            let mut q = vec![0u8; u16::from_be_bytes(len) as usize];
+            s.read_exact(&mut q).await.unwrap();
+            let a = answer_to(&q, [2, 2, 2, 2]);
+            s.write_all(&(a.len() as u16).to_be_bytes()).await.unwrap();
+            s.write_all(&a).await.unwrap();
+        }
     });
+    up
+}
+
+async fn ask_tcp(to: SocketAddr, q: &[u8]) -> Vec<u8> {
+    let mut s = TcpStream::connect(to).await.unwrap();
+    s.write_all(&(q.len() as u16).to_be_bytes()).await.unwrap();
+    s.write_all(q).await.unwrap();
+    let mut len = [0u8; 2];
+    timeout(Duration::from_secs(2), s.read_exact(&mut len))
+        .await
+        .unwrap()
+        .unwrap();
+    let mut reply = vec![0u8; u16::from_be_bytes(len) as usize];
+    s.read_exact(&mut reply).await.unwrap();
+    reply
+}
+
+#[tokio::test]
+async fn truncated_udp_is_relayed_and_tcp_retries_upstream() {
+    let up = tc_upstream().await;
     let h = start(vec![up], Arc::new(Open), 1000, 64).await;
+    // UDP client: the TC reply is relayed byte for byte
     let q = query("big.example.", 77);
     let reply = ask_udp(h.addr, &q).await;
-    assert_eq!(reply, answer_to(&q, [2, 2, 2, 2]));
+    let mut tc = parse(&answer_to(&q, [1, 1, 1, 1]));
+    tc.metadata.truncation = true;
+    tc.answers.clear();
+    assert_eq!(reply, tc.to_vec().unwrap());
+    assert!(parse(&reply).metadata.truncation);
+    // TCP client: the full answer comes from the upstream's TCP side
+    let q = query("big.example.", 78);
+    assert_eq!(ask_tcp(h.addr, &q).await, answer_to(&q, [2, 2, 2, 2]));
+}
+
+#[tokio::test]
+async fn multi_question_is_formerr() {
+    let (up, seen) = answering([1, 1, 1, 1]).await;
+    let mut h = start(vec![up], Arc::new(Open), 1000, 64).await;
+    let mut m = parse(&query("fine.example.", 0x0777));
+    m.add_query(Query::query(
+        Name::from_ascii("ads.example.").unwrap(),
+        RecordType::A,
+    ));
+    let reply = ask_udp(h.addr, &m.to_vec().unwrap()).await;
+    let r = parse(&reply);
+    assert_eq!(r.metadata.response_code, ResponseCode::FormErr);
+    assert_eq!(r.metadata.id, 0x0777);
+    assert_eq!(seen.load(Ordering::SeqCst), 0);
+    assert_eq!(next_record(&mut h).await.rcode, "FormErr");
+}
+
+#[tokio::test]
+async fn dropping_run_releases_port() {
+    let stuck = silent().await;
+    let mut h = start(vec![stuck], Arc::new(Open), 5000, 64).await;
+    let addr = h.addr;
+    // an idle TCP client and a query in flight
+    let mut client = TcpStream::connect(addr).await.unwrap();
+    let c = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    c.send_to(&query("example.com.", 1), addr).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    h.task.abort();
+    let _ = (&mut h.task).await;
+    // the idle TCP client sees its connection closed
+    let mut b = [0u8; 1];
+    let r = timeout(Duration::from_secs(1), client.read(&mut b))
+        .await
+        .expect("connection still open");
+    assert!(matches!(r, Ok(0) | Err(_)));
+    // both ports can be bound again
+    let _u = UdpSocket::bind(addr).await.unwrap();
+    let _t = TcpListener::bind(addr).await.unwrap();
 }
 
 #[tokio::test]
