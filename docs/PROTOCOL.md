@@ -36,7 +36,7 @@ Every message is a JSON object with a `type`. Requests may carry an `id`, which 
 | `save_rule` `{rule: RuleSpec}` | without `rule.rule_id` creates a rule, with one replaces it; replies `rule_saved` or `error` (`invalid_request`, `not_found`, `limit_reached`) |
 | `delete_rule` `{rule_id}` | replies `ok` or `error` `not_found` |
 | `get_networks` | replies `networks_snapshot` |
-| `start_scan` `{target, interface, profile}` | `target` is an IPv4 CIDR, `interface` an interface name, `profile` is `quick` (top 100 ports of every host) or `full` (all ports; the target must be a /32). Replies `scan_started`, or `error`: `invalid_request` (not private IPv4, not an attached `en*` interface, wider than the limit, bad profile), `busy` (a scan is running) or `unavailable` (scans are off) |
+| `start_scan` `{target, interface, profile, expected_network?}` | `target` is an IPv4 CIDR, `interface` an interface name, `profile` is `quick` (top 100 ports of every host) or `full` (all ports; the target must be a /32). `expected_network` is the key of the remembered network the client means; when discovery finds a network with another key, the scan ends `failed` with the message `different network` before any port is scanned, and nothing is recorded. Omit it for a network never scanned. Replies `scan_started`, or `error`: `invalid_request` (not private IPv4, not an attached `en*` interface, wider than the limit, bad profile), `busy` (a scan is running) or `unavailable` (scans are off) |
 | `cancel_scan` `{scan_id}` | replies `ok`, also when that scan is not running; `error` `unavailable` when scans are off |
 | `get_devices` `{network}` | replies `devices_snapshot`, or `error` `not_found` |
 | `get_device` `{network, mac}` | replies `device`, or `error` `not_found`. `mac` is the device id: a lowercase colon-hex MAC, or `ip:<address>` for a device without one |
@@ -58,7 +58,7 @@ Every message is a JSON object with a `type`. Requests may carry an `id`, which 
 | `scan_started` `{scan}` | reply to `start_scan` |
 | `scan_progress` `{scan_id, phase, done, total, hosts_up, open_ports}` | during a scan, at most 4 times a second. `phase` is `discovery`, `ports` or `inspection` |
 | `device_updated` `{network, device}` | as each host's inspection finishes |
-| `scan_finished` `{scan, network}` | when a scan ends. `scan.status` is `completed`, `cancelled` or `failed`; a failed scan has a `message` such as `network changed` |
+| `scan_finished` `{scan, network}` | when a scan ends. `scan.status` is `completed`, `cancelled` or `failed`; a failed scan has a `message` such as `network changed` or `different network` |
 | `devices_snapshot` `{network, devices}` | reply to `get_devices` |
 | `device` `{network, device}` | reply to `get_device` |
 | `rule_saved`, `ok` | replies |
@@ -66,11 +66,11 @@ Every message is a JSON object with a `type`. Requests may carry an `id`, which 
 
 ### Devices
 
-The `devices` topic carries scan progress and device changes. Subscribing sends `networks_snapshot`; the client then asks `get_devices` for the network it shows. Scan messages are pushed to every client subscribed to `devices`.
+The `devices` topic carries scan progress and device changes. Subscribing sends `networks_snapshot`; the client then asks `get_devices` for the network it shows. Another `networks_snapshot` is pushed right after a scan's discovery, so a network's `<cidr>@<gateway mac>` key is known during its first scan. A device's `mac` is its MAC address, or `ip:<address>` for this Mac, a device without a MAC, or a MAC that answered at several addresses in one scan. Scan messages are pushed to every client subscribed to `devices`.
 
 - `ScanNetwork` (in `networks_snapshot`): `key` (`<cidr>@<gateway mac>`, or `<cidr>@<interface>`), `name`, `iface`, `kind` (`wifi` or `ethernet`), `cidr`, `address`, `hosts`, `attached`, `devices`, `open_risks` and `last_scan`.
 - `ScanSummary`: `scan_id`, `target`, `profile`, `started_ms`, `finished_ms?`, `status` (`running`, `completed`, `cancelled`, `failed`), `message?`, `hosts_up`, `open_ports`.
-- `DeviceSummary` (a table row): `mac`, `ip`, `name?`, `os_guess?`, `open_ports`, `top_risk?`, `online`, `first_seen_ms`, `last_seen_ms`, `is_self` and `answers_all_ports`. `answers_all_ports` is true when more than 256 ports answered (a firewall or trap that answers every port); only the lowest 256 were inspected. It is omitted when false.
+- `DeviceSummary` (a table row): `mac`, `ip`, `name?`, `os_guess?`, `open_ports`, `top_risk?`, `online`, `first_seen_ms`, `last_seen_ms`, `is_self` and `answers_all_ports`. `answers_all_ports` is true when the host answers (nearly) every port, a firewall or trap: more than 256 open ports, or 90 or more of the top 100 on a quick scan. At most the lowest 256 open ports are inspected. It is omitted when false.
 - `DeviceDetail` (in `device`): `summary`, `names` (`mdns`, `netbios`, `workgroup`, `rdns`, `services`, `model`), `os_evidence`, `ports`, `risks` and `answers_all_ports`. Each `PortDetail` has `port`, `service`, `version?`, `banner?` and, when found, `http`, `tls`, `smb`, `rdp` and `redis` results. Each `DeviceRisk` has `check_id`, `port?`, `severity`, `title`, `evidence`, `remediation`, `state` (`open`, `acknowledged`, `resolved`) and first and last seen times.
 - Large replies are shortened to fit in one frame. A `device` loses banners first, then certificate names, then its highest ports and risks. A `devices_snapshot` shortens long `open_ports` lists, then drops devices from the end.
 

@@ -60,7 +60,7 @@ The Devices page scans the network this Mac is on, when you ask it to. Nothing i
 
 **What it sends.**
 1. **Discovery:** ARP requests for each address in the target, at most 200 per second, in 2 rounds. The default gateway is always asked too, so the network can be identified.
-2. **Ports:** a plain TCP connect to each port. A *quick* scan checks the top 100 ports of every host. A *full* scan checks all 65,535 ports of one host. At most 256 connects are in flight, 16 per host, 500 new connects per second, with a 1.5 s connect timeout.
+2. **Ports:** a plain TCP connect to each port. A *quick* scan checks the top 100 ports of every host. A *full* scan checks all 65,535 ports of one host. By default at most 256 connects are in flight (`devices.max_in_flight`), 16 per host, 500 new connects per second (`devices.rate_per_sec`), with a 1.5 s connect timeout (`devices.connect_timeout_ms`). Every connect leaves from this Mac's own address on the scanned network.
 3. **Inspection** of each open port, with at most 32 probes in flight, a 3 s deadline and 64 KB read per probe:
    - a banner read (SSH, FTP, SMTP and similar);
    - an HTTP `GET` (status, `Server`, page title, `WWW-Authenticate`, redirects, whether there is a password form);
@@ -68,25 +68,29 @@ The Devices page scans the network this Mac is on, when you ask it to. Nothing i
    - an SMB2 negotiate (dialects, signing, SMB1);
    - an RDP negotiation (which security the server selects);
    - a Redis `PING`, the only command ever sent to a service.
-4. **Names:** per host, an mDNS query to the host (UDP 5353), a NetBIOS name query (UDP 137), and a reverse DNS query to this Mac's first DNS server (UDP 53).
+
+   Printer ports 9100-9107 (raw printing) and 515 (LPD) are only connect-scanned: nothing is sent to them and nothing is read, because a printer prints whatever arrives there.
+4. **Names:** per host, an mDNS query to the host (UDP 5353), a NetBIOS name query (UDP 137), and a reverse DNS query (UDP 53), only to a DNS server inside the scanned network (normally the router). If this Mac's DNS servers are elsewhere (a public resolver, IPv6, a VPN), reverse DNS is skipped.
 
 No logins are attempted and nothing is written to a service. Stored text is reduced to printable ASCII and capped (banner 1 KB, HTTP title 256 bytes, 32 certificate names, 16 mDNS services). No external program is run.
 
 **Limits and refusals.** The daemon refuses a scan unless the target:
 - is IPv4 inside `10.0.0.0/8`, `172.16.0.0/12` or `192.168.0.0/16`;
 - lies in a network attached to an `en*` interface (Wi-Fi or Ethernet) that is up and running. Public, link-local, loopback and VPN, bridge, virtual machine, AWDL and other interfaces are refused;
-- has at most 4096 addresses (a /20), or less if `devices.max_hosts` is lower;
+- has at most 4096 addresses (a /20) by default; `devices.max_hosts` can lower this, never raise it;
 - for a full scan, is a single host (/32).
 
-One scan runs at a time; a second request gets `busy`. Cancel takes effect within a second. The target is checked again before each phase: if you change network mid-scan, the scan stops with `failed` and the message `network changed`, and it does not continue on the new network. A host that answers on nearly every port (a firewall or tarpit) is marked "answers all ports" and only its lowest 256 open ports are inspected.
+One scan runs at a time; a second request gets `busy`. Cancel takes effect within a second. The network is checked again before each phase and about once a second during it: the target must still be attached on the same interface, with the same address for this Mac and the same default gateway. If you change network mid-scan, the scan stops with `failed` and the message `network changed`, and it does not continue on the new network. When you scan a network the app remembers and discovery finds a different one (another gateway), the scan stops right after discovery with `failed` and `different network`: no port is scanned and nothing is recorded.
+
+A host with more than 256 open ports, or 90 or more of the top 100 on a quick scan, is marked "answers all ports" (a firewall or tarpit). Only its lowest 256 open ports are inspected, it raises no new-port alerts, and an open Telnet or database port counts as a risk only when a banner or a recognised service confirms it.
 
 When the daemon runs with `--no-scan`, in replay mode, or with `devices.enabled = false`, scans are refused with `unavailable` ("scanning is off"), but the saved inventory stays readable.
 
 **What it looks for.** Per open port, the scanner records the service and version, and may add a risk with a severity and a suggested fix: Telnet, FTP, VNC or a database port reachable on the network, SMB1 or SMB signing not required, RDP open or without NLA, Redis without authentication, a login form over plain HTTP, and TLS certificates that are expired, self-signed or have a weak key. It also guesses the operating system from names, banners and ports, and shows the evidence for the guess.
 
-**Inventory.** The daemon remembers networks and devices in `/usr/local/etc/netsec/inventory.json` (root, mode 0600, written atomically). A corrupt file is moved aside as `inventory.bad-<timestamp>`. It keeps at most 8 networks, 4096 devices per network and the last 20 scan summaries per network. A network is identified by `<cidr>@<gateway MAC>`, or `<cidr>@<interface>` when there is no gateway, so the same office network is recognised again. Each risk is `open`, `acknowledged` or `resolved`. You can rename a network or forget a device in the app. For development, `--inventory <path>` overrides the file, and `--no-scan` refuses scans.
+**Inventory.** The daemon remembers networks and devices in `/usr/local/etc/netsec/inventory.json` (root, mode 0600, written atomically). A corrupt file is moved aside as `inventory.bad-<timestamp>`. It keeps at most 8 networks, 4096 devices per network and the last 20 scan summaries per network. Scanning a ninth network forgets the network scanned longest ago, with its devices and alerts. A network is identified by `<cidr>@<gateway MAC>`, or `<cidr>@<interface>` when there is no gateway, so the same office network is recognised again. A device is identified by its MAC address; a MAC that answers at several addresses in one scan (a proxy-ARP router or bridge) identifies none of them, so those hosts are listed by address. This Mac is always one device, whatever address it has. Each risk is `open`, `acknowledged` or `resolved`. You can rename a network or forget a device in the app. For development, `--inventory <path>` overrides the file, and `--no-scan` refuses scans.
 
-**Alerts.** Alerts use the tool `devices.scan` and appear on the Alerts page. They are raised for risks found on a device, for a new device on a network that was scanned before (never on the first scan of a network), and for a new open port on a known device. An alert is removed when its risk is resolved by a later scan or its device is forgotten. Acknowledging the alert acknowledges the risk.
+**Alerts.** Alerts use the tool `devices.scan` and appear on the Alerts page. They are raised for risks found on a device, for a new device on a network that was scanned before (never on the first scan of a network), and for a new open port on a known device. An alert is removed when its risk is resolved by a later scan or its device is forgotten. Acknowledging or deleting the alert acknowledges the risk, so it is not raised again after a restart.
 
 ## Requirements
 
