@@ -21,6 +21,10 @@ const ROUNDS: usize = 2;
 const TAIL: Duration = Duration::from_secs(2);
 /// pcap read timeout; also bounds how fast cancellation is noticed.
 const READ_TIMEOUT_MS: i32 = 20;
+/// Longest idle sleep while waiting for the next send slot or the deadline.
+const IDLE_STEP: Duration = Duration::from_millis(2);
+/// Pause before retrying a send that failed with a transient error.
+const SEND_RETRY_PAUSE: Duration = Duration::from_millis(20);
 const FRAME_LEN: usize = 42;
 const BPF: &str = "arp and arp[6:2] = 2";
 
@@ -50,30 +54,41 @@ pub fn arp_request(src_mac: [u8; 6], src_ip: Ipv4Addr, target: Ipv4Addr) -> [u8;
 /// Sender (ip, mac) of an Ethernet/IPv4 ARP reply. Requests, gratuitous replies (sender ip
 /// equals target ip), a 0.0.0.0 sender and malformed frames give `None`.
 pub fn parse_arp_reply(frame: &[u8]) -> Option<(Ipv4Addr, [u8; 6])> {
+    parse_reply_full(frame).map(|(ip, mac, _)| (ip, mac))
+}
+
+/// Like [`parse_arp_reply`], also returning the target ip. The Ethernet source must equal
+/// the ARP sender MAC, and that MAC must be unicast and non-zero.
+fn parse_reply_full(frame: &[u8]) -> Option<(Ipv4Addr, [u8; 6], Ipv4Addr)> {
     let f = frame.get(..FRAME_LEN)?;
     if f[12..14] != [0x08, 0x06] || f[14..20] != [0, 1, 8, 0, 6, 4] || f[20..22] != [0, 2] {
         return None;
     }
     let mac: [u8; 6] = f[22..28].try_into().ok()?;
+    if f[6..12] != mac || mac == [0; 6] || mac[0] & 1 == 1 {
+        return None;
+    }
     let sip = Ipv4Addr::new(f[28], f[29], f[30], f[31]);
     let tip = Ipv4Addr::new(f[38], f[39], f[40], f[41]);
     if sip == tip || sip.is_unspecified() {
         return None;
     }
-    Some((sip, mac))
+    Some((sip, mac, tip))
 }
 
 /// Matches replies to requests: first reply per requested host wins, and its round trip is
 /// measured from the first request sent to that host.
-pub struct Collector {
+pub(crate) struct Collector {
+    own_ip: Ipv4Addr,
     wanted: HashSet<Ipv4Addr>,
     first_sent: HashMap<Ipv4Addr, Instant>,
     found: HashMap<Ipv4Addr, Found>,
 }
 
 impl Collector {
-    pub fn new(wanted: impl IntoIterator<Item = Ipv4Addr>) -> Self {
+    pub fn new(own_ip: Ipv4Addr, wanted: impl IntoIterator<Item = Ipv4Addr>) -> Self {
         Self {
+            own_ip,
             wanted: wanted.into_iter().collect(),
             first_sent: HashMap::new(),
             found: HashMap::new(),
@@ -85,10 +100,11 @@ impl Collector {
     }
 
     pub fn on_frame(&mut self, frame: &[u8], now: Instant) {
-        let Some((ip, mac)) = parse_arp_reply(frame) else {
+        let Some((ip, mac, tip)) = parse_reply_full(frame) else {
             return;
         };
-        if !self.wanted.contains(&ip) || self.found.contains_key(&ip) {
+        // Only replies addressed to us.
+        if tip != self.own_ip || !self.wanted.contains(&ip) || self.found.contains_key(&ip) {
             return;
         }
         let Some(sent) = self.first_sent.get(&ip) else {
@@ -105,6 +121,60 @@ impl Collector {
         v.sort_by_key(|f| f.ip);
         v
     }
+}
+
+/// What to do next while waiting for a deadline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Action {
+    /// The deadline has passed.
+    Proceed,
+    /// Keep reading; if idle, sleep at most this long.
+    Wait(Duration),
+}
+
+fn next_action(now: Instant, deadline: Instant) -> Action {
+    match deadline.checked_duration_since(now) {
+        Some(left) if !left.is_zero() => Action::Wait(left.min(IDLE_STEP)),
+        _ => Action::Proceed,
+    }
+}
+
+/// What to do after a failed send.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SendStep {
+    Retry,
+    Skip,
+    Abort,
+}
+
+/// Transient send errors (full buffers, momentary resource shortage) retry once, then skip
+/// that request; anything else (device gone, network down) aborts discovery.
+fn send_step(err: &pcap::Error, attempt: u32) -> SendStep {
+    let transient = match err {
+        pcap::Error::PcapError(m) => {
+            let m = m.to_ascii_lowercase();
+            m.contains("no buffer space")
+                || m.contains("resource temporarily unavailable")
+                || m.contains("cannot allocate memory")
+        }
+        pcap::Error::ErrnoError(e) => matches!(e.0, libc::ENOBUFS | libc::EAGAIN | libc::ENOMEM),
+        pcap::Error::IoError(k) => *k == std::io::ErrorKind::WouldBlock,
+        _ => false,
+    };
+    match (transient, attempt) {
+        (true, 0) => SendStep::Retry,
+        (true, _) => SendStep::Skip,
+        (false, _) => SendStep::Abort,
+    }
+}
+
+/// Our own address as a result, only when it is one of the targets.
+fn own_found(targets: &[Ipv4Addr], own_ip: Ipv4Addr, own_mac: [u8; 6]) -> Option<Found> {
+    targets.contains(&own_ip).then_some(Found {
+        ip: own_ip,
+        mac: own_mac,
+        rtt_ms: 0,
+    })
 }
 
 /// Find hosts among `targets` with ARP on `att.iface`. Needs root (BPF access).
@@ -158,10 +228,12 @@ fn run_capture(
         .open()
         .map_err(io_err)?;
     cap.filter(BPF, true).map_err(io_err)?;
+    // Non-blocking, so reads never delay a send slot.
+    let mut cap = cap.setnonblock().map_err(io_err)?;
 
     let to_ask: Vec<Ipv4Addr> = targets.iter().copied().filter(|t| *t != own_ip).collect();
     let total = to_ask.len() * ROUNDS;
-    let mut collector = Collector::new(to_ask.iter().copied());
+    let mut collector = Collector::new(own_ip, to_ask.iter().copied());
     let interval = Duration::from_secs(1) / MAX_RATE;
     let mut sent = 0usize;
     let mut next_send = Instant::now();
@@ -172,8 +244,23 @@ fn run_capture(
             drain(&mut cap, &mut collector, next_send, cancel)?;
             let frame = arp_request(own_mac, own_ip, *ip);
             let now = Instant::now();
-            cap.sendpacket(&frame[..]).map_err(io_err)?;
-            collector.record_sent(*ip, now);
+            let mut attempt = 0;
+            let delivered = loop {
+                match cap.sendpacket(&frame[..]) {
+                    Ok(()) => break true,
+                    Err(e) => match send_step(&e, attempt) {
+                        SendStep::Retry => {
+                            attempt += 1;
+                            std::thread::sleep(SEND_RETRY_PAUSE);
+                        }
+                        SendStep::Skip => break false,
+                        SendStep::Abort => return Err(io_err(e)),
+                    },
+                }
+            };
+            if delivered {
+                collector.record_sent(*ip, now);
+            }
             sent += 1;
             let _ = progress.send((sent, total));
             next_send = now + interval;
@@ -182,12 +269,8 @@ fn run_capture(
     drain(&mut cap, &mut collector, Instant::now() + TAIL, cancel)?;
 
     let mut found = collector.into_found();
-    if targets.contains(&own_ip) {
-        found.push(Found {
-            ip: own_ip,
-            mac: own_mac,
-            rtt_ms: 0,
-        });
+    if let Some(own) = own_found(targets, own_ip, own_mac) {
+        found.push(own);
         found.sort_by_key(|f| f.ip);
     }
     Ok(found)
@@ -204,12 +287,14 @@ fn drain(
         if cancel.is_cancelled() {
             return Err(ScanError::Cancelled);
         }
-        if Instant::now() >= deadline {
+        let Action::Wait(idle) = next_action(Instant::now(), deadline) else {
             return Ok(());
-        }
+        };
         match cap.next_packet() {
             Ok(p) => collector.on_frame(p.data, Instant::now()),
-            Err(pcap::Error::TimeoutExpired) => {}
+            Err(pcap::Error::TimeoutExpired | pcap::Error::NoMorePackets) => {
+                std::thread::sleep(idle);
+            }
             Err(e) => return Err(io_err(e)),
         }
     }
@@ -220,6 +305,7 @@ mod tests {
     use super::*;
 
     const MAC: [u8; 6] = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee];
+    const OWN: Ipv4Addr = Ipv4Addr::new(192, 168, 1, 10);
     const PEER: [u8; 6] = [0x02, 0x11, 0x22, 0x33, 0x44, 0x55];
 
     fn reply(op: u16, sip: [u8; 4], tip: [u8; 4]) -> Vec<u8> {
@@ -305,7 +391,7 @@ mod tests {
     fn collector_measures_rtt_from_first_request() {
         let t0 = Instant::now();
         let ip = Ipv4Addr::new(192, 168, 1, 20);
-        let mut c = Collector::new([ip, Ipv4Addr::new(192, 168, 1, 21)]);
+        let mut c = Collector::new(OWN, [ip, Ipv4Addr::new(192, 168, 1, 21)]);
         c.record_sent(ip, t0);
         c.record_sent(ip, t0 + Duration::from_millis(900)); // second round: ignored
         let f = reply(2, [192, 168, 1, 20], [192, 168, 1, 10]);
@@ -326,8 +412,83 @@ mod tests {
     #[test]
     fn collector_ignores_unrequested_hosts() {
         let t0 = Instant::now();
-        let mut c = Collector::new([Ipv4Addr::new(192, 168, 1, 21)]);
+        let mut c = Collector::new(OWN, [Ipv4Addr::new(192, 168, 1, 21)]);
         c.on_frame(&reply(2, [192, 168, 1, 99], [192, 168, 1, 10]), t0);
         assert!(c.into_found().is_empty());
+    }
+
+    #[test]
+    fn rejects_spoofed_or_odd_sender_mac() {
+        let ok = reply(2, [192, 168, 1, 20], [192, 168, 1, 10]);
+        // Ethernet source differs from the ARP sender MAC.
+        let mut f = ok.clone();
+        f[6] ^= 0x10;
+        assert_eq!(parse_arp_reply(&f), None);
+        // Multicast / broadcast sender MAC.
+        let mut f = ok.clone();
+        f[6] = 0x03;
+        f[22] = 0x03;
+        assert_eq!(parse_arp_reply(&f), None);
+        // All-zero sender MAC.
+        let mut f = ok.clone();
+        f[6..12].fill(0);
+        f[22..28].fill(0);
+        assert_eq!(parse_arp_reply(&f), None);
+    }
+
+    #[test]
+    fn collector_ignores_replies_for_other_targets() {
+        let t0 = Instant::now();
+        let ip = Ipv4Addr::new(192, 168, 1, 20);
+        let mut c = Collector::new(OWN, [ip]);
+        c.record_sent(ip, t0);
+        // Reply addressed to a different host (.11), not us.
+        c.on_frame(&reply(2, [192, 168, 1, 20], [192, 168, 1, 11]), t0);
+        assert!(c.into_found().is_empty());
+    }
+
+    #[test]
+    fn next_action_paces_by_deadline() {
+        let t = Instant::now();
+        assert_eq!(next_action(t, t), Action::Proceed);
+        assert_eq!(
+            next_action(t + Duration::from_millis(5), t),
+            Action::Proceed
+        );
+        // 5 ms left: wait at most the idle step, never the 20 ms read timeout.
+        assert_eq!(
+            next_action(t, t + Duration::from_millis(5)),
+            Action::Wait(IDLE_STEP)
+        );
+        // 1 ms left: wait exactly that.
+        assert_eq!(
+            next_action(t, t + Duration::from_millis(1)),
+            Action::Wait(Duration::from_millis(1))
+        );
+    }
+
+    #[test]
+    fn send_errors_retry_once_then_skip_or_abort() {
+        let full = pcap::Error::PcapError("send: No buffer space available".into());
+        assert_eq!(send_step(&full, 0), SendStep::Retry);
+        assert_eq!(send_step(&full, 1), SendStep::Skip);
+        let gone = pcap::Error::PcapError("send: Device not configured".into());
+        assert_eq!(send_step(&gone, 0), SendStep::Abort);
+        assert_eq!(send_step(&gone, 1), SendStep::Abort);
+        assert_eq!(send_step(&pcap::Error::InvalidLinktype, 0), SendStep::Abort);
+    }
+
+    #[test]
+    fn own_address_only_when_targeted() {
+        let t = [Ipv4Addr::new(192, 168, 1, 9), OWN];
+        assert_eq!(
+            own_found(&t, OWN, MAC),
+            Some(Found {
+                ip: OWN,
+                mac: MAC,
+                rtt_ms: 0
+            })
+        );
+        assert_eq!(own_found(&t[..1], OWN, MAC), None);
     }
 }

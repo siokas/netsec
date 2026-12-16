@@ -8,7 +8,7 @@ pub mod arp;
 pub mod attached;
 pub mod error;
 pub mod ports;
-// The only module with `unsafe` (sysctl / if_nametoindex FFI); each block has a SAFETY comment.
+// The only module with `unsafe` (sysctl / if_nametoindex / getifaddrs FFI); each block has a SAFETY comment.
 #[allow(unsafe_code)]
 pub mod route;
 pub mod target;

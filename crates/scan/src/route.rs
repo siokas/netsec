@@ -1,7 +1,7 @@
 //! Default gateway lookup from the kernel routing table (one `sysctl`, no external programs).
 //!
-//! This is the only module in the crate that uses `unsafe`: the `sysctl` and
-//! `if_nametoindex` FFI calls. Parsing is safe code over `&[u8]`.
+//! This is the only module in the crate that uses `unsafe`: the `sysctl`,
+//! `if_nametoindex` and `getifaddrs` (interface MAC) FFI calls. Parsing is safe code over `&[u8]`.
 
 use std::ffi::CString;
 use std::net::Ipv4Addr;
@@ -126,7 +126,7 @@ pub fn iface_mac(iface: &str) -> Option<[u8; 6]> {
 /// MAC address (`LLADDR`, i.e. `sdl_data + sdl_nlen`) from raw `sockaddr_dl` bytes.
 /// Requires family `AF_LINK`, `sdl_alen == 6` and everything within both `sdl_len` and the
 /// buffer; anything else is `None`.
-pub fn parse_sockaddr_dl(b: &[u8]) -> Option<[u8; 6]> {
+pub(crate) fn parse_sockaddr_dl(b: &[u8]) -> Option<[u8; 6]> {
     let len = usize::from(*b.first()?);
     if i32::from(*b.get(1)?) != libc::AF_LINK {
         return None;

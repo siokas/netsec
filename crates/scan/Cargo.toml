@@ -26,7 +26,7 @@ libc.workspace = true
 tempfile.workspace = true
 
 [lints.rust]
-# only route.rs: sysctl routing-table dump
+# only route.rs: sysctl routing-table dump, if_nametoindex, getifaddrs (interface MAC)
 unsafe_code = "allow"
 
 [lints.clippy]
