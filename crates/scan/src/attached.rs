@@ -45,6 +45,11 @@ pub fn from_devices(devs: &[pcap::Device]) -> Vec<Attached> {
             let Ok(net) = Ipv4Net::new(addr, prefix) else {
                 continue;
             };
+            // A strange mask must not widen the network beyond private space.
+            let last = Ipv4Addr::from(u32::from(net.addr()) | !u32::from(mask));
+            if !is_private(net.addr()) || !is_private(last) {
+                continue;
+            }
             out.push(Attached {
                 iface: d.name.clone(),
                 kind,
@@ -130,6 +135,15 @@ mod tests {
             [203, 0, 113, 5],
             [255, 255, 255, 0],
         )];
+        assert!(from_devices(&devs).is_empty());
+    }
+
+    #[test]
+    fn widening_mask_is_dropped() {
+        let devs = [
+            dev("en0", UPR, [10, 0, 0, 5], [0, 0, 0, 0]),
+            dev("en1", UPR, [172, 16, 0, 5], [255, 0, 0, 0]),
+        ];
         assert!(from_devices(&devs).is_empty());
     }
 

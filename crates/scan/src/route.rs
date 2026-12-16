@@ -9,10 +9,10 @@ use std::net::Ipv4Addr;
 /// Size of `rt_msghdr` on macOS (`libc::rt_msghdr`), the fixed header before the sockaddrs.
 const RT_MSGHDR_LEN: usize = std::mem::size_of::<libc::rt_msghdr>();
 // Field offsets inside `rt_msghdr` (see <net/route.h>).
-const OFF_MSGLEN: usize = 0;
-const OFF_INDEX: usize = 4;
-const OFF_FLAGS: usize = 8;
-const OFF_ADDRS: usize = 12;
+const OFF_MSGLEN: usize = std::mem::offset_of!(libc::rt_msghdr, rtm_msglen);
+const OFF_INDEX: usize = std::mem::offset_of!(libc::rt_msghdr, rtm_index);
+const OFF_FLAGS: usize = std::mem::offset_of!(libc::rt_msghdr, rtm_flags);
+const OFF_ADDRS: usize = std::mem::offset_of!(libc::rt_msghdr, rtm_addrs);
 
 /// Gateway of the default route (destination 0.0.0.0) that leaves through `iface`.
 pub fn default_gateway(iface: &str) -> Option<Ipv4Addr> {
@@ -85,7 +85,18 @@ fn sa_step(len: usize) -> usize {
     if len == 0 { 4 } else { (len + 3) & !3 }
 }
 
-/// Walk `rt_msghdr` records and return the gateway of the default route on `ifindex`.
+/// Address bytes of a (possibly shortened) sockaddr_in: bytes 4..8, missing ones read as zero.
+fn sa_addr(sa: &[u8]) -> [u8; 4] {
+    let mut out = [0u8; 4];
+    if let Some(have) = sa.get(4..) {
+        let n = have.len().min(4);
+        out[..n].copy_from_slice(&have[..n]);
+    }
+    out
+}
+
+/// Walk `rt_msghdr` records and return the gateway of the default route (0.0.0.0/0, not a
+/// split default such as 0.0.0.0/1) on `ifindex`.
 /// Truncated or malformed input yields `None`.
 pub fn parse_route_dump(buf: &[u8], ifindex: u16) -> Option<Ipv4Addr> {
     let mut pos = 0usize;
@@ -100,40 +111,35 @@ pub fn parse_route_dump(buf: &[u8], ifindex: u16) -> Option<Ipv4Addr> {
             continue;
         }
         let flags = i32_at(rec, OFF_FLAGS)?;
-        if flags & libc::RTF_GATEWAY == 0 {
+        if flags & libc::RTF_GATEWAY == 0 || flags & libc::RTF_HOST != 0 {
             continue;
         }
         let addrs = i32_at(rec, OFF_ADDRS)?;
         let mut off = RT_MSGHDR_LEN;
-        let mut dst: Option<Ipv4Addr> = None;
+        let mut dst: Option<[u8; 4]> = None;
         let mut gw: Option<Ipv4Addr> = None;
-        for bit in 0..libc::RTAX_MAX {
+        // No netmask sockaddr means a host-wide default, so it counts as all zero.
+        let mut mask_zero = true;
+        for bit in 0..=libc::RTAX_NETMASK {
             if addrs & (1 << bit) == 0 {
                 continue;
             }
             let Some(&len) = rec.get(off) else { break };
             let len = usize::from(len);
             let sa = rec.get(off..(off + len).min(rec.len())).unwrap_or(&[]);
-            // sockaddr_in: len, family, port(2), addr(4). A default route may be shortened to
-            // fewer than 8 bytes, which means 0.0.0.0.
-            let ip = if sa.get(1) == Some(&(libc::AF_INET as u8)) && sa.len() >= 8 {
-                Some(Ipv4Addr::new(sa[4], sa[5], sa[6], sa[7]))
-            } else if bit == libc::RTAX_DST && len < 8 {
-                Some(Ipv4Addr::UNSPECIFIED)
-            } else {
-                None
-            };
+            let inet = len < 2 || sa.get(1) == Some(&(libc::AF_INET as u8));
             if bit == libc::RTAX_DST {
-                dst = ip;
+                dst = inet.then(|| sa_addr(sa));
             } else if bit == libc::RTAX_GATEWAY {
-                gw = ip;
+                // An AF_LINK gateway (directly attached route) is not a router address.
+                gw = (len >= 8 && inet).then(|| Ipv4Addr::from(sa_addr(sa)));
+            } else if bit == libc::RTAX_NETMASK {
+                // Masks often carry no family, so only the address bytes are read.
+                mask_zero = sa_addr(sa) == [0; 4];
             }
             off += sa_step(len);
-            if bit >= libc::RTAX_GATEWAY {
-                break;
-            }
         }
-        if let (Some(Ipv4Addr::UNSPECIFIED), Some(g)) = (dst, gw) {
+        if let (Some([0, 0, 0, 0]), Some(g), true) = (dst, gw, mask_zero) {
             return Some(g);
         }
     }
@@ -151,10 +157,15 @@ mod tests {
         v
     }
 
-    /// Hand-built route message: header, then dst and gateway sockaddrs.
-    fn record(ifindex: u16, flags: i32, dst: [u8; 4], gw: [u8; 4]) -> Vec<u8> {
-        let mut body = sockaddr_in(dst);
-        body.extend(sockaddr_in(gw));
+    fn sockaddr_link() -> Vec<u8> {
+        // sockaddr_dl, 20 bytes: len, AF_LINK, index, then name/addr lengths and data.
+        let mut v = vec![20, libc::AF_LINK as u8, 4, 0, 3, 0, 0, 0];
+        v.extend_from_slice(b"en0\0\0\0\0\0\0\0\0\0");
+        v
+    }
+
+    /// Hand-built route message: header, then the sockaddrs selected by `addrs`.
+    fn record(ifindex: u16, flags: i32, addrs: i32, body: Vec<u8>) -> Vec<u8> {
         let total = RT_MSGHDR_LEN + body.len();
         let mut r = vec![0u8; RT_MSGHDR_LEN];
         r[OFF_MSGLEN..OFF_MSGLEN + 2].copy_from_slice(&(total as u16).to_ne_bytes());
@@ -162,16 +173,40 @@ mod tests {
         r[3] = 4; // RTM_GET
         r[OFF_INDEX..OFF_INDEX + 2].copy_from_slice(&ifindex.to_ne_bytes());
         r[OFF_FLAGS..OFF_FLAGS + 4].copy_from_slice(&flags.to_ne_bytes());
-        let addrs = libc::RTA_DST | libc::RTA_GATEWAY;
         r[OFF_ADDRS..OFF_ADDRS + 4].copy_from_slice(&addrs.to_ne_bytes());
         r.extend(body);
         r
     }
 
+    const GW: i32 = libc::RTF_UP | libc::RTF_GATEWAY;
+    const DST_GW: i32 = libc::RTA_DST | libc::RTA_GATEWAY;
+    const FULL: i32 = DST_GW | libc::RTA_NETMASK | libc::RTA_IFP;
+
+    /// dst, gateway, then a netmask and an AF_LINK interface sockaddr.
+    fn route(ifindex: u16, flags: i32, dst: [u8; 4], gw: [u8; 4], mask: Vec<u8>) -> Vec<u8> {
+        let mut body = sockaddr_in(dst);
+        body.extend(sockaddr_in(gw));
+        body.extend(mask);
+        body.extend(sockaddr_link());
+        record(ifindex, flags, FULL, body)
+    }
+
     fn dump() -> Vec<u8> {
-        let flags = libc::RTF_UP | libc::RTF_GATEWAY;
-        let mut b = record(4, flags, [10, 9, 9, 9], [192, 168, 1, 7]); // not default
-        b.extend(record(4, flags, [0, 0, 0, 0], [192, 168, 1, 1]));
+        // A real host route (RTF_HOST), then the default with a len-0 netmask and AF_LINK IFP.
+        let mut b = route(
+            4,
+            GW | libc::RTF_HOST,
+            [10, 9, 9, 9],
+            [192, 168, 1, 7],
+            sockaddr_in([255, 255, 255, 255]),
+        );
+        b.extend(route(
+            4,
+            GW,
+            [0, 0, 0, 0],
+            [192, 168, 1, 1],
+            vec![0, 0, 0, 0],
+        ));
         b
     }
 
@@ -187,11 +222,57 @@ mod tests {
     #[test]
     fn parse_route_dump_truncated_is_none() {
         let d = dump();
-        for cut in [0, 10, RT_MSGHDR_LEN, d.len() / 2, d.len() - 1] {
-            // Cutting inside the second record must not find it, and must not panic.
+        let first = usize::from(u16_at(&d, 0).unwrap()); // length of the first record
+        for cut in [0, 10, RT_MSGHDR_LEN, first + 10, d.len() - 1] {
+            // Cuts end inside or before the second record (the only default), so nothing is
+            // found, and nothing panics.
             let r = parse_route_dump(&d[..cut], 4);
             assert_eq!(r, None, "cut {cut}");
         }
+    }
+
+    #[test]
+    fn split_default_is_skipped() {
+        let flags = GW;
+        let mut b = route(
+            4,
+            flags,
+            [0, 0, 0, 0],
+            [10, 8, 0, 1],
+            sockaddr_in([128, 0, 0, 0]), // 0.0.0.0/1
+        );
+        b.extend(route(
+            4,
+            flags,
+            [0, 0, 0, 0],
+            [192, 168, 1, 1],
+            vec![0, 0, 0, 0],
+        ));
+        assert_eq!(parse_route_dump(&b, 4), Some(Ipv4Addr::new(192, 168, 1, 1)));
+        let only_split = route(
+            4,
+            flags,
+            [0, 0, 0, 0],
+            [10, 8, 0, 1],
+            sockaddr_in([128, 0, 0, 0]),
+        );
+        assert_eq!(parse_route_dump(&only_split, 4), None);
+    }
+
+    #[test]
+    fn short_sockaddrs() {
+        assert_eq!(sa_addr(&[5, 2, 0, 0, 7]), [7, 0, 0, 0]);
+        assert_eq!(sa_addr(&[7, 2, 0, 0, 1, 2, 3]), [1, 2, 3, 0]);
+        assert_eq!(sa_addr(&[0]), [0; 4]);
+        // Non-zero shortened mask (/8) is not a default.
+        let r = route(
+            4,
+            GW,
+            [0, 0, 0, 0],
+            [192, 168, 1, 1],
+            vec![5, 0, 0, 0, 255, 0, 0, 0],
+        );
+        assert_eq!(parse_route_dump(&r, 4), None);
     }
 
     #[test]
