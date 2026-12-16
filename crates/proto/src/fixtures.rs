@@ -361,6 +361,17 @@ pub fn client_messages() -> Vec<(&'static str, ClientMessage)> {
                 target: "192.168.1.0/24".into(),
                 interface: "en0".into(),
                 profile: "quick".into(),
+                expected_network: None,
+            }),
+        ),
+        (
+            "client_start_scan_expected",
+            ClientMessage::StartScan(StartScan {
+                id: Some(21),
+                target: "192.168.1.0/24".into(),
+                interface: "en0".into(),
+                profile: "quick".into(),
+                expected_network: Some(NET_KEY.into()),
             }),
         ),
         (

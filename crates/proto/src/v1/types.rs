@@ -404,9 +404,12 @@ pub struct DeviceSummary {
     pub last_seen_ms: i64,
     #[serde(default)]
     pub is_self: bool,
-    /// More than 256 ports answered (a firewall or trap answering every port);
-    /// only the lowest 256 were inspected. Same as `DeviceDetail::answers_all_ports`.
-    /// Omitted when false, so a 4,096-row snapshot still fits in one frame.
+    /// The host answers (nearly) every port, a firewall or trap: more than 256
+    /// open ports, or 90 or more of the top 100 on a quick scan. At most the
+    /// lowest 256 open ports are inspected, and checks that go by port number
+    /// alone need a banner or a recognised service. Same as
+    /// `DeviceDetail::answers_all_ports`. Omitted when false, so a 4,096-row
+    /// snapshot still fits in one frame.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub answers_all_ports: bool,
 }
@@ -438,7 +441,8 @@ pub struct DeviceDetail {
     pub os_evidence: Vec<String>,
     pub ports: Vec<PortDetail>,
     pub risks: Vec<DeviceRisk>,
-    /// More than 256 ports answered; only the lowest 256 were inspected.
+    /// The host answers (nearly) every port: more than 256 open ports, or 90
+    /// or more of the top 100 on a quick scan. See `DeviceSummary`.
     #[serde(default)]
     pub answers_all_ports: bool,
 }

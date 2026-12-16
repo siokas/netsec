@@ -604,6 +604,13 @@
           "description": "Scans a network the Mac is on (or a part of it).",
           "type": "object",
           "properties": {
+            "expected_network": {
+              "description": "Key of the remembered network the client means to scan. When the\nnetwork found by discovery has another key, the scan stops right\nafter discovery (`failed`, message `\"different network\"`): no ports\nare scanned and nothing is recorded. Omit for a network never\nscanned (its `<cidr>@<iface>` placeholder).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "id": {
               "type": [
                 "integer",
@@ -836,7 +843,7 @@
       "type": "object",
       "properties": {
         "answers_all_ports": {
-          "description": "More than 256 ports answered; only the lowest 256 were inspected.",
+          "description": "The host answers (nearly) every port: more than 256 open ports, or 90\nor more of the top 100 on a quick scan. See `DeviceSummary`.",
           "type": "boolean",
           "default": false
         },
@@ -999,7 +1006,7 @@
       "type": "object",
       "properties": {
         "answers_all_ports": {
-          "description": "More than 256 ports answered (a firewall or trap answering every port);\nonly the lowest 256 were inspected. Same as `DeviceDetail::answers_all_ports`.\nOmitted when false, so a 4,096-row snapshot still fits in one frame.",
+          "description": "The host answers (nearly) every port, a firewall or trap: more than 256\nopen ports, or 90 or more of the top 100 on a quick scan. At most the\nlowest 256 open ports are inspected, and checks that go by port number\nalone need a banner or a recognised service. Same as\n`DeviceDetail::answers_all_ports`. Omitted when false, so a 4,096-row\nsnapshot still fits in one frame.",
           "type": "boolean"
         },
         "first_seen_ms": {

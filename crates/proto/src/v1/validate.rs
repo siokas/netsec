@@ -110,6 +110,14 @@ impl ClientMessage {
                     "full" => return Err(err("target", "a full scan needs one host (/32)")),
                     _ => return Err(err("profile", "must be quick or full")),
                 }
+                if let Some(k) = &s.expected_network {
+                    valid_network_key(k).map_err(|_| {
+                        err(
+                            "expected_network",
+                            "not a network key (<cidr>@<mac|interface>)",
+                        )
+                    })?;
+                }
             }
             Self::GetDevices(g) => valid_network_key(&g.network)?,
             Self::GetDevice(d) | Self::ForgetDevice(d) => {

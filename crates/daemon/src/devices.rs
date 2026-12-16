@@ -5,7 +5,8 @@
 //!
 //! Safety: every target is checked with `netsec_scan::validate_target`
 //! against the live attached networks before a job starts (and the job checks
-//! again before each phase), so a client can never scan a public range or a
+//! again, with this Mac's address and the gateway, before and during each
+//! phase), so a client can never scan a public range or a
 //! network behind anything but an `en*` interface. Scan data never reaches a
 //! command, path or format string.
 
@@ -82,6 +83,9 @@ pub struct ScanJob {
     pub profile: Profile,
     pub cancel: CancellationToken,
     pub events: mpsc::Sender<JobEvent>,
+    /// The network the client expects (`StartScan::expected_network`): the
+    /// job stops right after discovery when the gateway says otherwise.
+    pub accept: Option<job::Accept>,
 }
 
 /// Runs a scan job to its end. Production runs `netsec_scan::job::run`;
@@ -93,7 +97,7 @@ pub fn job_starter(env: Arc<dyn Env>, cfg: job::JobConfig) -> Starter {
         let env = Arc::clone(&env);
         let cfg = cfg.clone();
         Box::pin(async move {
-            job::run(
+            job::run_expecting(
                 env.as_ref(),
                 j.target,
                 &j.iface,
@@ -101,6 +105,7 @@ pub fn job_starter(env: Arc<dyn Env>, cfg: job::JobConfig) -> Starter {
                 &cfg,
                 j.cancel,
                 j.events,
+                j.accept,
             )
             .await
         })
@@ -165,8 +170,10 @@ struct Active {
     cancel: CancellationToken,
     events: mpsc::Receiver<JobEvent>,
     job: JoinHandle<JobOutcome>,
-    /// Why the actor stopped the job itself (inventory full).
+    /// Why the actor stopped the job itself (another network than expected).
     failed: Option<String>,
+    /// `StartScan::expected_network`.
+    expected: Option<String>,
 }
 
 struct Actor {
@@ -522,12 +529,20 @@ impl Actor {
         };
         let cancel = CancellationToken::new();
         let (tx, rx) = mpsc::channel(256);
+        // The job itself stops before probing any port when the gateway shows
+        // another network than the client chose; `on_event` checks again.
+        let accept = s.expected_network.clone().map(|want| {
+            let (net, iface) = (att.net, att.iface.clone());
+            Arc::new(move |gw: Option<[u8; 6]>| inventory::network_key(net, gw, &iface) == want)
+                as job::Accept
+        });
         let job = tokio::spawn((self.starter)(ScanJob {
             target,
             iface: att.iface.clone(),
             profile,
             cancel: cancel.clone(),
             events: tx,
+            accept,
         }));
         tracing::info!(scan_id = scan.scan_id, target = %target, iface = %att.iface, profile = %s.profile, "scan started");
         self.active = Some(Active {
@@ -540,6 +555,7 @@ impl Actor {
             events: rx,
             job,
             failed: None,
+            expected: s.expected_network.clone(),
         });
         ServerMessage::ScanStarted(p::ScanStarted { id, scan })
     }
@@ -568,7 +584,14 @@ impl Actor {
             }
             JobEvent::Discovered { gateway_mac } => {
                 let key = inventory::network_key(a.att.net, gateway_mac, &a.att.iface);
-                match self.inv.begin_scan_as(
+                if a.expected.as_ref().is_some_and(|want| *want != key) {
+                    // Not the network the client chose: stop, record nothing.
+                    tracing::info!(network = %key, expected = ?a.expected, "scan found a different network; stopped");
+                    a.failed = Some(job::DIFFERENT_NETWORK.into());
+                    a.cancel.cancel();
+                    return;
+                }
+                let evicted = match self.inv.begin_scan_as(
                     &key,
                     &a.att,
                     a.target,
@@ -576,17 +599,28 @@ impl Actor {
                     a.scan.scan_id,
                     a.scan.started_ms,
                 ) {
-                    Ok((s, _evicted)) => {
+                    Ok((s, evicted)) => {
                         a.scan.status = s.status;
                         a.key = Some(key);
                         self.dirty = true;
+                        evicted
                     }
                     Err(e) => {
                         tracing::warn!(error = %e, network = %key, "cannot record scan; stopping it");
                         a.failed = Some(e.to_string());
                         a.cancel.cancel();
+                        return;
                     }
+                };
+                if let Some(old) = evicted {
+                    // The evicted network's alerts go with it.
+                    let prefix = format!("{}{old}:", crate::hub::DEVICE_ALERT_PREFIX);
+                    self.to_hub(HubReq::RemoveAlertPrefix(prefix)).await;
                 }
+                // The app learns the network's key (`@<gateway mac>` on a first
+                // scan) while the scan still runs.
+                let snap = self.networks(None);
+                self.publish(&ServerMessage::NetworksSnapshot(snap));
             }
             JobEvent::Host(h) => {
                 let Some(key) = a.key.clone() else {
@@ -831,6 +865,17 @@ mod tests {
             target: target.into(),
             interface: iface.into(),
             profile: profile.into(),
+            expected_network: None,
+        })
+    }
+
+    fn start_expecting(expected: &str) -> ClientMessage {
+        ClientMessage::StartScan(p::StartScan {
+            id: Some(7),
+            target: NET.into(),
+            interface: "en0".into(),
+            profile: "quick".into(),
+            expected_network: Some(expected.into()),
         })
     }
 
@@ -1350,6 +1395,143 @@ mod tests {
         let want = format!("device:{}:02:00:00:00:00:05:", key());
         assert_eq!(prefixes, vec![want.clone()]);
         assert!(telnet_key().starts_with(&want));
+    }
+
+    #[tokio::test]
+    async fn different_network_stops_after_discovery() {
+        let mut r = rig(
+            Inventory::empty(None),
+            Ok(()),
+            FakeEnv { hold: false },
+            Some(telnet_starter(true)),
+        );
+        // The client picked a remembered network with another gateway.
+        let other = format!("{NET}@a4:91:b1:0c:22:99");
+        let ServerMessage::ScanStarted(_) = r.dev.call(start_expecting(&other)).await else {
+            panic!("scan_started expected")
+        };
+        let f = finished(&mut r.events).await;
+        assert_eq!(f.scan.status, "failed");
+        assert_eq!(f.scan.message.as_deref(), Some("different network"));
+        // Nothing recorded: no history, no devices, no alerts.
+        let (raised, _, _) = drain_hub(&mut r.hub_rx);
+        assert!(raised.is_empty(), "{} alerts raised", raised.len());
+        let ServerMessage::NetworksSnapshot(n) = r.dev.call(get_networks()).await else {
+            panic!()
+        };
+        assert!(n.networks.iter().all(|x| x.key != key()), "{n:?}");
+        assert!(n.networks.iter().all(|x| x.last_scan.is_none()), "{n:?}");
+        let m = r
+            .dev
+            .call(ClientMessage::GetDevices(p::GetDevices {
+                id: None,
+                network: key(),
+            }))
+            .await;
+        assert_eq!(err_of(m).code, ErrorCode::NotFound);
+
+        // The same network as expected scans normally.
+        let ServerMessage::ScanStarted(_) = r.dev.call(start_expecting(&key())).await else {
+            panic!("scan_started expected")
+        };
+        let f = finished(&mut r.events).await;
+        assert_eq!(f.scan.status, "completed");
+        assert_eq!(f.network, key());
+    }
+
+    #[tokio::test]
+    async fn real_job_stops_on_a_different_network_before_ports() {
+        // The real job: FakeEnv has no gateway, so the network found is
+        // `<cidr>@en0`, not the remembered `@<mac>` one the client chose.
+        let mut r = rig(
+            Inventory::empty(None),
+            Ok(()),
+            FakeEnv { hold: false },
+            None,
+        );
+        let ServerMessage::ScanStarted(_) = r.dev.call(start_expecting(&key())).await else {
+            panic!("scan_started expected")
+        };
+        let f = finished(&mut r.events).await;
+        assert_eq!(f.scan.status, "failed");
+        assert_eq!(f.scan.message.as_deref(), Some("different network"));
+        let ServerMessage::NetworksSnapshot(n) = r.dev.call(get_networks()).await else {
+            panic!()
+        };
+        assert!(n.networks.iter().all(|x| x.last_scan.is_none()), "{n:?}");
+    }
+
+    #[tokio::test]
+    async fn networks_snapshot_is_pushed_after_discovery() {
+        let mut r = rig(
+            Inventory::empty(None),
+            Ok(()),
+            FakeEnv { hold: false },
+            Some(scripted(
+                vec![JobEvent::Discovered {
+                    gateway_mac: Some(GW),
+                }],
+                true,
+            )),
+        );
+        let ServerMessage::ScanStarted(s) = r.dev.call(start_msg(NET, "en0", "quick")).await else {
+            panic!()
+        };
+        // A first scan: the app learns the `@mac` key while the scan still runs.
+        let snap = timeout(Duration::from_secs(5), async {
+            loop {
+                let ev = r.events.recv().await.unwrap();
+                if let Ok(ServerMessage::NetworksSnapshot(n)) = serde_json::from_slice(&ev.payload)
+                {
+                    return n;
+                }
+            }
+        })
+        .await
+        .expect("networks_snapshot after discovery");
+        assert!(snap.networks.iter().any(|n| n.key == key()), "{snap:?}");
+        assert_eq!(snap.active_scan.map(|a| a.scan_id), Some(s.scan.scan_id));
+    }
+
+    #[tokio::test]
+    async fn ninth_network_evicts_oldest_and_its_alerts() {
+        let mut inv = Inventory::empty(None);
+        let a = att();
+        for i in 0..inventory::MAX_NETWORKS {
+            let k = format!("192.168.{i}.0/24@en0");
+            let t = 1_000 * i64::try_from(i).unwrap();
+            inv.begin_scan(&k, &a, a.net, Profile::Quick, t).unwrap();
+            inv.finish_scan(
+                &k,
+                &JobOutcome {
+                    status: JobStatus::Completed,
+                    gateway_mac: None,
+                    hosts_up: 0,
+                    open_ports: 0,
+                },
+                t + 1,
+            );
+        }
+        let mut r = rig(
+            inv,
+            Ok(()),
+            FakeEnv { hold: false },
+            Some(telnet_starter(true)),
+        );
+        let f = scan_telnet(&mut r).await;
+        assert_eq!(f.scan.status, "completed");
+        let mut prefixes = Vec::new();
+        while let Ok(req) = r.hub_rx.try_recv() {
+            if let HubReq::RemoveAlertPrefix(pfx) = req {
+                prefixes.push(pfx);
+            }
+        }
+        assert_eq!(prefixes, vec!["device:192.168.0.0/24@en0:".to_string()]);
+        let ServerMessage::NetworksSnapshot(n) = r.dev.call(get_networks()).await else {
+            panic!()
+        };
+        assert!(n.networks.iter().any(|x| x.key == key()));
+        assert!(n.networks.iter().all(|x| x.key != "192.168.0.0/24@en0"));
     }
 
     fn big_port(port: u16) -> p::PortDetail {

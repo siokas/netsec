@@ -177,6 +177,13 @@ pub struct StartScan {
     /// `"quick"` (top 100 ports of every host) or `"full"` (all ports of one
     /// host; the target must be a `/32`).
     pub profile: String,
+    /// Key of the remembered network the client means to scan. When the
+    /// network found by discovery has another key, the scan stops right
+    /// after discovery (`failed`, message `"different network"`): no ports
+    /// are scanned and nothing is recorded. Omit for a network never
+    /// scanned (its `<cidr>@<iface>` placeholder).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_network: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]

@@ -83,6 +83,18 @@ fn acknowledge_alerts(alerts: &mut AlertStore, ids: &[u64], all: bool) -> (Vec<u
     (ids, keys)
 }
 
+/// Deletes alerts; returns the ids removed and, of those, the device alert
+/// keys to forward to the devices actor as acknowledged, so a deleted risk
+/// alert is not raised again after a restart.
+fn delete_alerts(alerts: &mut AlertStore, ids: &[u64], all: bool) -> (Vec<u64>, Vec<String>) {
+    let keys = if all {
+        alerts.keys_starting_with(DEVICE_ALERT_PREFIX)
+    } else {
+        alerts.keys_with_prefix(ids, DEVICE_ALERT_PREFIX)
+    };
+    (alerts.delete(ids, all), keys)
+}
+
 /// Key prefix of the devices actor's alerts.
 pub const DEVICE_ALERT_PREFIX: &str = "device:";
 
@@ -750,7 +762,10 @@ impl Hub {
                 ServerMessage::Ok(p::Simple { id })
             }
             ClientMessage::DeleteFindings(s) => {
-                let ids = self.alerts.delete(&s.finding_ids, s.all);
+                let (ids, keys) = delete_alerts(&mut self.alerts, &s.finding_ids, s.all);
+                if !keys.is_empty() && self.device_acks.try_send(keys).is_err() {
+                    tracing::warn!("devices actor busy; deletion not recorded in the inventory");
+                }
                 if !ids.is_empty() {
                     self.publish(
                         Topic::Findings,
@@ -936,6 +951,23 @@ mod tests {
             rule_id: None,
             data: serde_json::Value::Null,
         }
+    }
+
+    #[test]
+    fn deleting_device_alerts_forwards_them_as_acknowledged() {
+        let mut store = AlertStore::new(10);
+        let d1 = store.record(alert("device:n@en0:02:00:00:00:00:01:telnet.open:23"));
+        let d2 = store.record(alert("device:n@en0:02:00:00:00:00:02:telnet.open:23"));
+        let rule = store.record(alert("rule:1:app:host"));
+        let (ids, keys) = delete_alerts(&mut store, &[d1.finding_id, rule.finding_id], false);
+        assert_eq!(ids, vec![d1.finding_id, rule.finding_id]);
+        // Only device alerts go to the inventory, so they do not come back on restart.
+        assert_eq!(keys, vec!["device:n@en0:02:00:00:00:00:01:telnet.open:23"]);
+        let (ids, keys) = delete_alerts(&mut store, &[], true);
+        assert_eq!(ids, vec![d2.finding_id]);
+        assert_eq!(keys, vec!["device:n@en0:02:00:00:00:00:02:telnet.open:23"]);
+        let (ids, keys) = delete_alerts(&mut store, &[d1.finding_id], false);
+        assert!(ids.is_empty() && keys.is_empty());
     }
 
     #[test]

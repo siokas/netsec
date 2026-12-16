@@ -1,0 +1,8 @@
+{
+  "type": "start_scan",
+  "id": 21,
+  "target": "192.168.1.0/24",
+  "interface": "en0",
+  "profile": "quick",
+  "expected_network": "192.168.1.0/24@a4:91:b1:0c:22:01"
+}

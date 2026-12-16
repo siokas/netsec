@@ -103,6 +103,8 @@ fn device_messages_validate() {
         format!(r#"{{"type":"forget_device","id":7,"network":"{key}","mac":"0a:1b:2c:3d:4e:5f"}}"#),
         format!(r#"{{"type":"rename_network","id":8,"network":"{key}","name":"Office"}}"#),
         r#"{"type":"subscribe","topics":["devices"]}"#.to_string(),
+        format!(r#"{{"type":"start_scan","target":"192.168.1.0/24","interface":"en0","profile":"quick","expected_network":"{key}"}}"#),
+        r#"{"type":"start_scan","target":"192.168.1.0/24","interface":"en0","profile":"quick","expected_network":"192.168.1.0/24@en0"}"#.to_string(),
     ];
     for s in &ok {
         let m = parse(s).unwrap_or_else(|e| panic!("{s}: {e}"));
@@ -113,6 +115,10 @@ fn device_messages_validate() {
 
     let long_key = "k".repeat(65);
     let bad = [
+        // expected_network must be a network key
+        r#"{"type":"start_scan","target":"192.168.1.0/24","interface":"en0","profile":"quick","expected_network":"home"}"#.to_string(),
+        r#"{"type":"start_scan","target":"192.168.1.0/24","interface":"en0","profile":"quick","expected_network":""}"#.to_string(),
+        format!(r#"{{"type":"start_scan","target":"192.168.1.0/24","interface":"en0","profile":"quick","expected_network":"{long_key}"}}"#),
         // CIDR
         r#"{"type":"start_scan","target":"192.168.1.0","interface":"en0","profile":"quick"}"#.to_string(),
         r#"{"type":"start_scan","target":"192.168.1.0/33","interface":"en0","profile":"quick"}"#.to_string(),

@@ -40,6 +40,12 @@ const RECHECK_EVERY: Duration = Duration::from_secs(1);
 /// At most 4 progress events per second.
 const PROGRESS_EVERY: Duration = Duration::from_millis(250);
 const NETWORK_CHANGED: &str = "network changed";
+/// Failure message when discovery finds another network than the caller expected.
+pub const DIFFERENT_NETWORK: &str = "different network";
+
+/// Decides right after discovery, from the default gateway's MAC, whether this is the network
+/// the caller meant. `false` stops the job before any port is probed.
+pub type Accept = Arc<dyn Fn(Option<[u8; 6]>) -> bool + Send + Sync>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Profile {
@@ -426,6 +432,22 @@ pub async fn run(
     cancel: CancellationToken,
     events: mpsc::Sender<JobEvent>,
 ) -> JobOutcome {
+    run_expecting(env, target, iface, profile, cfg, cancel, events, None).await
+}
+
+/// [`run`], stopping with `failed: different network` right after discovery when `accept`
+/// rejects the network found (no `Discovered` event, no port probe).
+#[allow(clippy::too_many_arguments)]
+pub async fn run_expecting(
+    env: &dyn Env,
+    target: Ipv4Net,
+    iface: &str,
+    profile: Profile,
+    cfg: &JobConfig,
+    cancel: CancellationToken,
+    events: mpsc::Sender<JobEvent>,
+    accept: Option<Accept>,
+) -> JobOutcome {
     // A child token, so a dropped receiver stops this job without touching the caller's token.
     let cancel = cancel.child_token();
     let counters = Arc::new(Counters::default());
@@ -442,7 +464,16 @@ pub async fn run(
         open_ports: 0,
     };
     let r = phases(
-        env, target, iface, profile, cfg, &cancel, &counters, &mut rep, &mut out,
+        env,
+        target,
+        iface,
+        profile,
+        cfg,
+        &cancel,
+        &counters,
+        &mut rep,
+        &mut out,
+        accept.as_deref(),
     )
     .await;
     out.status = match r {
@@ -463,6 +494,7 @@ async fn phases(
     counters: &Arc<Counters>,
     rep: &mut Reporter<'_>,
     out: &mut JobOutcome,
+    accept: Option<&(dyn Fn(Option<[u8; 6]>) -> bool + Send + Sync)>,
 ) -> Result<(), JobStatus> {
     if profile == Profile::Full && target.prefix() != 32 {
         return Err(JobStatus::Failed(
@@ -531,6 +563,9 @@ async fn phases(
         .collect();
     out.hosts_up = live.len();
     counters.hosts_up.store(live.len(), Ordering::Relaxed);
+    if accept.is_some_and(|ok| !ok(out.gateway_mac)) {
+        return Err(JobStatus::Failed(DIFFERENT_NETWORK.into()));
+    }
     if !rep.progress(Phase::Discovery, counters, true).await
         || !rep
             .send(JobEvent::Discovered {
@@ -1494,6 +1529,51 @@ mod tests {
             .collect();
         got.sort_unstable();
         assert_eq!(got, vec![(LO, true), (two, true), (three, false)]);
+    }
+
+    #[tokio::test]
+    async fn unexpected_network_stops_before_any_port_is_probed() {
+        let open = listen(|_s| async {}).await;
+        let mut cfg = JobConfig::loopback_for_tests();
+        cfg.test.ports = Some(vec![open]);
+        cfg.test.resolver = Some(quiet_names());
+        let mut env = TestEnv::new();
+        env.gateway = Some(GW);
+        env.answer = vec![(LO, LO_MAC), (GW, GW_MAC)];
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let s2 = Arc::clone(&seen);
+        let accept: Accept = Arc::new(move |gw| {
+            *s2.lock().unwrap() = Some(gw);
+            false
+        });
+        let (tx, rx) = mpsc::channel(1024);
+        let (out, events) = tokio::join!(
+            run_expecting(
+                &env,
+                lo32(),
+                "en0",
+                Profile::Quick,
+                &cfg,
+                CancellationToken::new(),
+                tx,
+                Some(accept)
+            ),
+            collect(rx)
+        );
+        assert_eq!(out.status, JobStatus::Failed(DIFFERENT_NETWORK.into()));
+        assert_eq!(*seen.lock().unwrap(), Some(Some(GW_MAC)));
+        assert!(env.discovered.load(Ordering::SeqCst));
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, JobEvent::Discovered { .. })),
+            "{events:?}"
+        );
+        assert!(
+            phases(&events).iter().all(|p| *p == Phase::Discovery),
+            "{events:?}"
+        );
+        assert!(hosts(&events).is_empty());
     }
 
     #[test]
