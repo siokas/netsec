@@ -18,9 +18,29 @@ public enum CaptureMode: String, Codable, Sendable { case pktap, bpf, replay }
 public enum Topic: String, Codable, Sendable { case flows, apps, dns, status, findings, rules, devices }
 public enum Severity: String, Codable, Sendable, CaseIterable, Comparable, Hashable {
     case info, low, medium, high, critical
+    /// A severity this app does not know (a newer daemon). Shown as a risk, never as clean.
+    case unknown
 
-    private var rank: Int { Self.allCases.firstIndex(of: self) ?? 0 }
+    /// The levels a user can choose (everything except `.unknown`).
+    public static var allCases: [Severity] { [.info, .low, .medium, .high, .critical] }
+
+    /// `.unknown` sorts above `.high` (and below `.critical`).
+    private var rank: Int {
+        switch self {
+        case .info: 0
+        case .low: 1
+        case .medium: 2
+        case .high: 3
+        case .unknown: 4
+        case .critical: 5
+        }
+    }
     public static func < (a: Self, b: Self) -> Bool { a.rank < b.rank }
+
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = Severity(rawValue: raw) ?? .unknown
+    }
 }
 
 public struct Endpoint: Codable, Sendable, Hashable {
@@ -345,12 +365,6 @@ public struct RuleSaved: Codable, Sendable { public var id: UInt64?; public var 
 
 // MARK: Devices
 
-/// Decodes an optional enum, treating a value this app does not know as absent
-/// (a newer daemon must not make the whole message undecodable).
-private func lenient<T: Decodable, K: CodingKey>(_ c: KeyedDecodingContainer<K>, _ key: K) -> T? {
-    (try? c.decodeIfPresent(T.self, forKey: key)) ?? nil
-}
-
 public struct ScanSummary: Codable, Sendable, Hashable, Identifiable {
     public var scanId: UInt64
     public var target: String
@@ -422,7 +436,7 @@ extension DeviceSummary {
         name = try c.decodeIfPresent(String.self, forKey: .name)
         osGuess = try c.decodeIfPresent(String.self, forKey: .osGuess)
         openPorts = try c.decode([UInt16].self, forKey: .openPorts)
-        topRisk = lenient(c, .topRisk)
+        topRisk = try c.decodeIfPresent(Severity.self, forKey: .topRisk)
         online = try c.decode(Bool.self, forKey: .online)
         firstSeenMs = try c.decode(Int64.self, forKey: .firstSeenMs)
         lastSeenMs = try c.decode(Int64.self, forKey: .lastSeenMs)
@@ -528,7 +542,7 @@ extension DeviceRisk {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         checkId = try c.decode(String.self, forKey: .checkId)
         port = try c.decodeIfPresent(UInt16.self, forKey: .port)
-        severity = lenient(c, .severity) ?? .info
+        severity = try c.decode(Severity.self, forKey: .severity)
         title = try c.decode(String.self, forKey: .title)
         evidence = try c.decode(String.self, forKey: .evidence)
         remediation = try c.decode(String.self, forKey: .remediation)

@@ -19,6 +19,10 @@ public final class NetworkStore {
     public private(set) var devices: [String: [DeviceSummary]] = [:]
     /// Device detail by `"\(networkKey)/\(mac)"`, loaded on demand.
     public private(set) var deviceDetail: [String: DeviceDetail] = [:]
+    /// Why the last `loadDevices` for a network failed; cleared on a new request and on success.
+    public private(set) var devicesError: [String: RequestError] = [:]
+    /// Why the last `loadDevice` failed, by `detailKey`; cleared on a new request and on success.
+    public private(set) var deviceDetailError: [String: RequestError] = [:]
     /// Bumped on every change so views can animate or throttle.
     public private(set) var revision: UInt64 = 0
     /// When paused, updates are buffered by the daemon-side snapshot instead.
@@ -47,6 +51,8 @@ public final class NetworkStore {
         scanProgress = nil
         devices = [:]
         deviceDetail = [:]
+        devicesError = [:]
+        deviceDetailError = [:]
         failPending("The connection to the daemon was reset.")
         client.send(.subscribe(id: client.makeID(), topics: [.flows, .apps, .status, .findings, .rules, .devices]))
     }
@@ -117,14 +123,49 @@ public final class NetworkStore {
         request { .getNetworks(id: $0) }
     }
 
-    /// Asks for one network's device rows. The reply lands in `devices`.
+    /// Asks for one network's device rows. The reply lands in `devices`; a failure in `devicesError`.
     public func loadDevices(network: String) {
-        request { .getDevices(id: $0, network: network) }
+        devicesError.removeValue(forKey: network)
+        request({ .getDevices(id: $0, network: network) }) { [weak self] reply in
+            guard let self else { return }
+            switch reply {
+            case .devicesSnapshot: self.devicesError.removeValue(forKey: network)
+            case .error(let e): self.devicesError[network] = RequestError(message: e.message, code: e.errorCode)
+            default: self.devicesError[network] = RequestError(message: "Unexpected reply from the daemon.")
+            }
+            self.revision &+= 1
+        }
     }
 
-    /// Asks for one device's detail. The reply lands in `deviceDetail`.
+    /// Asks for one device's detail. The reply lands in `deviceDetail`; a failure in `deviceDetailError`.
     public func loadDevice(network: String, mac: String) {
-        request { .getDevice(id: $0, network: network, mac: mac) }
+        let key = Self.detailKey(network: network, mac: mac)
+        deviceDetailError.removeValue(forKey: key)
+        request({ .getDevice(id: $0, network: network, mac: mac) }) { [weak self] reply in
+            guard let self else { return }
+            switch reply {
+            case .device: self.deviceDetailError.removeValue(forKey: key)
+            case .error(let e): self.deviceDetailError[key] = RequestError(message: e.message, code: e.errorCode)
+            default: self.deviceDetailError[key] = RequestError(message: "Unexpected reply from the daemon.")
+            }
+            self.revision &+= 1
+        }
+    }
+
+    /// Sends a request whose reply is a plain `ok`, and reports the outcome.
+    private func requestOK(_ make: (UInt64) -> ClientMessage,
+                           completion: @escaping @MainActor (Result<Void, RequestError>) -> Void) {
+        guard client.state.isConnected else {
+            completion(.failure(RequestError(message: "Not connected to the daemon.")))
+            return
+        }
+        request(make) { reply in
+            switch reply {
+            case .ok: completion(.success(()))
+            case .error(let e): completion(.failure(RequestError(message: e.message, code: e.errorCode)))
+            default: completion(.failure(RequestError(message: "Unexpected reply from the daemon.")))
+            }
+        }
     }
 
     /// Starts a scan. The reply is the running scan or the daemon's error (for
@@ -144,23 +185,38 @@ public final class NetworkStore {
         }
     }
 
-    public func cancelScan() {
-        guard let scan = activeScan else { return }
-        request { .cancelScan(id: $0, scanId: scan.scanId) }
+    public func cancelScan(completion: @escaping @MainActor (Result<Void, RequestError>) -> Void = { _ in }) {
+        guard let scan = activeScan else {
+            completion(.failure(RequestError(message: "No scan is running.", code: .notFound)))
+            return
+        }
+        requestOK({ .cancelScan(id: $0, scanId: scan.scanId) }, completion: completion)
     }
 
-    public func forget(network: String, mac: String) {
-        request { .forgetDevice(id: $0, network: network, mac: mac) }
+    /// Removes the row at once; if the daemon refuses, reports the error and reloads the network.
+    public func forget(network: String, mac: String,
+                       completion: @escaping @MainActor (Result<Void, RequestError>) -> Void = { _ in }) {
+        guard client.state.isConnected else {
+            completion(.failure(RequestError(message: "Not connected to the daemon.")))
+            return
+        }
         devices[network]?.removeAll { $0.mac == mac }
         deviceDetail.removeValue(forKey: Self.detailKey(network: network, mac: mac))
+        requestOK({ .forgetDevice(id: $0, network: network, mac: mac) }) { [weak self] result in
+            if case .failure = result { self?.loadDevices(network: network) }
+            completion(result)
+        }
     }
 
-    public func rename(network: String, name: String) {
-        request({ .renameNetwork(id: $0, network: network, name: name) }) { [weak self] reply in
-            guard case .ok = reply, let self,
-                  let i = self.networks.firstIndex(where: { $0.key == network }) else { return }
-            self.networks[i].name = name
-            self.revision &+= 1
+    public func rename(network: String, name: String,
+                       completion: @escaping @MainActor (Result<Void, RequestError>) -> Void = { _ in }) {
+        requestOK({ .renameNetwork(id: $0, network: network, name: name) }) { [weak self] result in
+            if case .success = result, let self,
+               let i = self.networks.firstIndex(where: { $0.key == network }) {
+                self.networks[i].name = name
+                self.revision &+= 1
+            }
+            completion(result)
         }
     }
 
@@ -206,17 +262,17 @@ public final class NetworkStore {
         case .networksSnapshot(let s):
             networks = s.networks
             activeScan = s.activeScan
-            if s.activeScan == nil { scanProgress = nil }
+            if scanProgress?.scanId != s.activeScan?.scanId { scanProgress = nil }
         case .scanStarted(let s):
             activeScan = s.scan
             scanProgress = nil
         case .scanProgress(let p):
             if p.scanId == activeScan?.scanId { scanProgress = p }
         case .scanFinished(let f):
-            if activeScan == nil || activeScan?.scanId == f.scan.scanId {
-                activeScan = nil
-                scanProgress = nil
-            }
+            // A finish for a scan that is not the active one changes nothing.
+            if let active = activeScan, active.scanId != f.scan.scanId { break }
+            activeScan = nil
+            scanProgress = nil
             if let i = networks.firstIndex(where: { $0.key == f.network }) {
                 networks[i].lastScan = f.scan
             }
@@ -227,15 +283,16 @@ public final class NetworkStore {
         case .device(let d):
             deviceDetail[Self.detailKey(network: d.network, mac: d.device.summary.mac)] = d.device
         case .deviceUpdated(let u):
-            var rows = devices[u.network] ?? []
+            // Cached detail is older than this update.
+            deviceDetail.removeValue(forKey: Self.detailKey(network: u.network, mac: u.device.mac))
+            // Without a loaded list there is nothing to update; a partial list must not appear.
+            guard var rows = devices[u.network] else { break }
             if let i = rows.firstIndex(where: { $0.mac == u.device.mac }) {
                 rows[i] = u.device
             } else {
                 rows.append(u.device)
             }
             devices[u.network] = rows
-            // Cached detail is older than this update.
-            deviceDetail.removeValue(forKey: Self.detailKey(network: u.network, mac: u.device.mac))
         default:
             break
         }

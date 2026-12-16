@@ -160,13 +160,24 @@ struct ProtocolTests {
         #expect(e.errorCode == .other)
     }
 
-    @Test func unknownSeverityDoesNotBreakDecoding() throws {
+    @Test func unknownSeverityFailsVisible() throws {
         let json = #"{"type":"device_updated","network":"n","device":{"mac":"aa","ip":"1.2.3.4","open_ports":[],"top_risk":"apocalyptic","online":true,"first_seen_ms":1,"last_seen_ms":2}}"#
         guard case .deviceUpdated(let u) = try ServerMessage.decode(Data(json.utf8)) else {
             Issue.record("wrong type"); return
         }
-        #expect(u.device.topRisk == nil)
+        #expect(u.device.topRisk == .unknown)
         #expect(u.device.isSelf == false)
+        #expect(Severity.unknown > .high)
+        #expect(Severity.unknown < .critical)
+        #expect(!Severity.allCases.contains(.unknown))
+    }
+
+    @Test func unknownSeverityInsideDeviceRisk() throws {
+        let json = #"{"check_id":"x.y","severity":"apocalyptic","title":"t","evidence":"e","remediation":"r","state":"open","first_seen_ms":1,"last_seen_ms":2}"#
+        let d = JSONDecoder()
+        d.keyDecodingStrategy = .convertFromSnakeCase
+        let risk = try d.decode(DeviceRisk.self, from: Data(json.utf8))
+        #expect(risk.severity == .unknown)
     }
 
     @Test func findingDataAndCounters() throws {
@@ -312,5 +323,120 @@ struct DevicesStoreTests {
     @Test func requestErrorKeepsDaemonCode() {
         #expect(RequestError(message: "x").code == nil)
         #expect(RequestError(message: "x", code: .busy).code == .busy)
+    }
+
+    private func store() -> NetworkStore { NetworkStore(client: DaemonClient(socketPath: "/nonexistent")) }
+    private let net = "192.168.1.0/24@a4:91:b1:0c:22:01"
+
+    @Test func deviceDetailErrorSetThenCleared() throws {
+        let store = store()
+        let mac = "00:11:32:aa:bb:cc"
+        let key = NetworkStore.detailKey(network: net, mac: mac)
+        store.loadDevice(network: net, mac: mac)
+        store.apply(.error(ErrorMsg(id: 1, code: "not_found", message: "no such device")))
+        #expect(store.deviceDetailError[key]?.code == .notFound)
+        #expect(store.deviceDetailError[key]?.message == "no such device")
+        // A new request clears it, and a success keeps it clear.
+        store.loadDevice(network: net, mac: mac)
+        #expect(store.deviceDetailError[key] == nil)
+        guard case .device(var d) = try decode("server_device.json") else { Issue.record("wrong type"); return }
+        d.id = 2
+        d.network = net
+        store.apply(.device(d))
+        #expect(store.deviceDetailError[key] == nil)
+        #expect(store.deviceDetail[key] != nil)
+    }
+
+    @Test func devicesErrorSetThenCleared() throws {
+        let store = store()
+        store.loadDevices(network: net)
+        store.apply(.error(ErrorMsg(id: 1, code: "not_found", message: "unknown network")))
+        #expect(store.devicesError[net]?.code == .notFound)
+        store.loadDevices(network: net)
+        guard case .devicesSnapshot(var s) = try decode("server_devices_snapshot.json") else { Issue.record("wrong type"); return }
+        s.id = 2
+        store.apply(.devicesSnapshot(s))
+        #expect(store.devicesError[net] == nil)
+        #expect(store.devices[net]?.count == 2)
+    }
+
+    @Test func deviceUpdatedIgnoredWithoutLoadedList() throws {
+        let store = store()
+        guard case .deviceUpdated(let u) = try decode("server_device_updated.json") else { Issue.record("wrong type"); return }
+        store.apply(.deviceUpdated(u))
+        #expect(store.devices[u.network] == nil)
+    }
+
+    @Test func networksSnapshotClearsMismatchedProgress() throws {
+        let store = store()
+        guard case .scanProgress(let p) = try decode("server_scan_progress.json"),
+              case .scanStarted(let started) = try decode("server_scan_started.json") else {
+            Issue.record("wrong type"); return
+        }
+        store.apply(.scanStarted(started))
+        store.apply(.scanProgress(p))
+        #expect(store.scanProgress != nil)
+        // Snapshot says scan 8 is active, not 7.
+        store.apply(try decode("server_networks_snapshot.json"))
+        #expect(store.activeScan?.scanId == 8)
+        #expect(store.scanProgress == nil)
+        // Matching progress survives a snapshot with the same active scan.
+        var same = p
+        same.scanId = 8
+        store.apply(.scanProgress(same))
+        store.apply(try decode("server_networks_snapshot.json"))
+        #expect(store.scanProgress?.scanId == 8)
+        // No active scan clears it.
+        guard case .networksSnapshot(var none) = try decode("server_networks_snapshot.json") else { Issue.record("wrong type"); return }
+        none.activeScan = nil
+        store.apply(.networksSnapshot(none))
+        #expect(store.scanProgress == nil)
+    }
+
+    @Test func finishForInactiveScanChangesNothing() throws {
+        let store = store()
+        store.apply(try decode("server_networks_snapshot.json"))
+        guard case .scanProgress(var p) = try decode("server_scan_progress.json"),
+              case .scanFinished(let f) = try decode("server_scan_finished.json") else {
+            Issue.record("wrong type"); return
+        }
+        p.scanId = 8
+        store.apply(.scanProgress(p))
+        store.apply(.scanFinished(f))   // scan 7 finishes, scan 8 is active
+        #expect(store.activeScan?.scanId == 8)
+        #expect(store.scanProgress?.scanId == 8)
+        #expect(store.networks.first?.lastScan?.status == "completed")
+    }
+
+    @Test func resubscribeReplacesStaleState() throws {
+        let store = store()
+        store.apply(try decode("server_networks_snapshot.json"))
+        guard case .devicesSnapshot(let s) = try decode("server_devices_snapshot.json"),
+              case .device(let d) = try decode("server_device.json") else {
+            Issue.record("wrong type"); return
+        }
+        store.apply(.devicesSnapshot(s))
+        store.apply(.device(d))
+        store.client.onConnected?()   // reconnect: subscribe resets
+        #expect(store.networks.isEmpty)
+        #expect(store.activeScan == nil)
+        #expect(store.devices.isEmpty)
+        #expect(store.deviceDetail.isEmpty)
+        guard case .networksSnapshot(var fresh) = try decode("server_networks_snapshot.json") else { Issue.record("wrong type"); return }
+        fresh.networks[0].name = "Home"
+        fresh.activeScan = nil
+        store.apply(.networksSnapshot(fresh))
+        #expect(store.networks.map(\.name) == ["Home"])
+        #expect(store.activeScan == nil)
+    }
+
+    @Test func cancelRenameForgetReportNotConnected() {
+        let store = store()
+        var results: [Result<Void, RequestError>] = []
+        store.rename(network: net, name: "x") { results.append($0) }
+        store.forget(network: net, mac: "aa") { results.append($0) }
+        store.cancelScan { results.append($0) }
+        #expect(results.count == 3)
+        #expect(results.allSatisfy { if case .failure = $0 { true } else { false } })
     }
 }

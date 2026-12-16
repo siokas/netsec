@@ -62,7 +62,7 @@ extension Date {
 }
 
 extension Severity {
-    var label: String { rawValue.capitalized }
+    var label: String { self == .unknown ? "Unknown risk" : rawValue.capitalized }
 
     var symbol: String {
         switch self {
@@ -71,6 +71,7 @@ extension Severity {
         case .medium: "exclamationmark.triangle"
         case .high: "exclamationmark.triangle.fill"
         case .critical: "xmark.octagon.fill"
+        case .unknown: "questionmark.diamond.fill"
         }
     }
 
@@ -79,7 +80,7 @@ extension Severity {
         case .info: .secondary
         case .low: .blue
         case .medium: .orange
-        case .high, .critical: .red
+        case .high, .critical, .unknown: .red
         }
     }
 }
