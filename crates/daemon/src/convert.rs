@@ -142,12 +142,37 @@ pub fn dns(r: &DnsRecord) -> p::DnsEvent {
             .collect(),
         server: endpoint(r.server),
         app: None,
-        source: None,
+        source: Some(p::DnsSource::Capture),
         seq: None,
         upstream: None,
         blocked_by: None,
         enforced: None,
         duration_ms: None,
+    }
+}
+
+/// A query answered by the local resolver. `server` is the resolver itself.
+pub fn resolver_dns(r: &netsec_dns::QueryRecord, seq: u64) -> p::DnsEvent {
+    use netsec_dns::Decision;
+    let (blocked_by, enforced) = match r.decision {
+        Decision::Allow => (None, None),
+        Decision::Block { rule_id } => (Some(rule_id), Some(true)),
+        Decision::WouldBlock { rule_id } => (Some(rule_id), Some(false)),
+    };
+    p::DnsEvent {
+        ts_ms: r.ts_ms,
+        query: r.qname.clone(),
+        qtype: r.qtype.clone(),
+        rcode: r.rcode.clone(),
+        answers: r.answers.clone(),
+        server: endpoint((IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 53)),
+        app: None,
+        source: Some(p::DnsSource::Resolver),
+        seq: Some(seq),
+        upstream: r.upstream.map(|u| endpoint((u.ip(), u.port()))),
+        blocked_by,
+        enforced,
+        duration_ms: Some(r.duration_ms),
     }
 }
 

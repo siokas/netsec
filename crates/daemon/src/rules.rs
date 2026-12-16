@@ -365,6 +365,26 @@ impl RuleSet {
             .collect()
     }
 
+    /// Enabled block rules whose only condition is a host, by ascending id:
+    /// the resolver answers NXDOMAIN for them without asking upstream.
+    pub fn dns_host_rules(&self) -> Vec<(u64, String)> {
+        self.entries
+            .values()
+            .filter(|e| {
+                let m = &e.matcher;
+                e.rule.enabled
+                    && e.rule.action == p::RuleAction::Block
+                    && m.app.is_none()
+                    && m.ja4.is_none()
+                    && m.net.is_none()
+                    && m.direction.is_none()
+                    && m.proto.is_none()
+                    && m.port.is_none()
+            })
+            .filter_map(|e| Some((e.rule.rule_id, e.matcher.host.clone()?)))
+            .collect()
+    }
+
     /// The complete, sorted block set of all enabled block rules.
     pub fn targets(&self) -> Vec<Target> {
         let mut all = BTreeSet::new();
@@ -377,6 +397,35 @@ impl RuleSet {
 
     pub fn ids(&self) -> HashSet<u64> {
         self.entries.keys().copied().collect()
+    }
+}
+
+/// The resolver's view of the rules: host-only block rules (from
+/// [`RuleSet::dns_host_rules`]) and whether blocking is enforced.
+pub struct RulePolicy {
+    rules: Vec<(u64, String)>,
+    enforcing: bool,
+}
+
+impl RulePolicy {
+    /// `rules` must be sorted by ascending rule id (the first match wins).
+    pub fn new(rules: Vec<(u64, String)>, enforcing: bool) -> Self {
+        Self { rules, enforcing }
+    }
+}
+
+impl netsec_dns::Policy for RulePolicy {
+    fn decide(&self, qname: &str) -> netsec_dns::Decision {
+        use netsec_dns::Decision;
+        match self
+            .rules
+            .iter()
+            .find(|(_, host)| netsec_core::rules::host_matches(host, qname))
+        {
+            Some(&(rule_id, _)) if self.enforcing => Decision::Block { rule_id },
+            Some(&(rule_id, _)) => Decision::WouldBlock { rule_id },
+            None => Decision::Allow,
+        }
     }
 }
 
@@ -599,5 +648,71 @@ mod tests {
         );
         sp.rule_id = Some(999_999);
         assert_eq!(s.upsert(sp, 0).unwrap_err().0, ErrorCode::NotFound);
+    }
+
+    #[test]
+    fn dns_host_rules_only_host_only_rules() {
+        let mut s = RuleSet::empty(None);
+        let host = |h: &str| p::RuleMatch {
+            host: Some(h.into()),
+            ..Default::default()
+        };
+        let kept = s
+            .upsert(spec("host", p::RuleAction::Block, host("ads.example")), 1)
+            .unwrap();
+        s.upsert(
+            spec(
+                "host+port",
+                p::RuleAction::Block,
+                p::RuleMatch {
+                    port: Some(443),
+                    ..host("port.example")
+                },
+            ),
+            1,
+        )
+        .unwrap();
+        s.upsert(
+            spec(
+                "host+app",
+                p::RuleAction::Block,
+                p::RuleMatch {
+                    app: Some("curl".into()),
+                    ..host("app.example")
+                },
+            ),
+            1,
+        )
+        .unwrap();
+        let mut off = spec("disabled", p::RuleAction::Block, host("off.example"));
+        off.enabled = false;
+        s.upsert(off, 1).unwrap();
+        s.upsert(
+            spec("alert", p::RuleAction::Alert, host("alert.example")),
+            1,
+        )
+        .unwrap();
+        assert_eq!(
+            s.dns_host_rules(),
+            vec![(kept.rule_id, "ads.example".to_string())]
+        );
+    }
+
+    #[test]
+    fn rule_policy_first_rule_wins_and_follows_enforcing() {
+        use netsec_dns::{Decision, Policy};
+        let rules = vec![
+            (2, "example.com".to_string()),
+            (5, "ads.example.com".to_string()),
+        ];
+        let p = RulePolicy::new(rules.clone(), true);
+        assert_eq!(
+            p.decide("x.ads.example.com"),
+            Decision::Block { rule_id: 2 }
+        );
+        assert_eq!(p.decide("example.org"), Decision::Allow);
+        assert_eq!(p.decide("notexample.com"), Decision::Allow);
+        let p = RulePolicy::new(rules, false);
+        assert_eq!(p.decide("example.com"), Decision::WouldBlock { rule_id: 2 });
     }
 }

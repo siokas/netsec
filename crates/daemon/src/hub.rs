@@ -17,20 +17,25 @@ use netsec_core::pipeline::{Delta, PipelineCounters};
 use netsec_core::rules::Subject;
 use netsec_core::source::IfaceNames;
 use netsec_core::verdict::Target;
+use netsec_dns::{Decision, Policy, QueryRecord};
 use netsec_procmap::SockProto;
 use netsec_proto::v1::ClientMessage;
 use netsec_proto::v1::{self as p, ServerMessage, Topic};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 const SERIES_BUCKET_MS: i64 = 10_000;
 /// One hour of 10 s buckets per app.
 const SERIES_LEN: usize = 360;
-const DNS_LOG_LEN: usize = 5000;
+/// Resolver answers and queries are remembered this long, to attribute new
+/// flows to them and to recognise captured copies of resolver traffic.
+const RESOLVER_WINDOW_MS: i64 = 2_000;
+/// Bound on what is remembered within the window.
+const RESOLVER_RECENT_MAX: usize = 8_192;
 /// Closed flows stay visible this long so the UI can show them finishing.
 const CLOSED_VISIBLE: Duration = Duration::from_secs(10);
 
@@ -74,6 +79,55 @@ pub enum HubReq {
     /// Removes every alert whose key starts with this (a forgotten device:
     /// `device:<network>:<id>:`).
     RemoveAlertPrefix(String),
+    /// Queries answered by the local resolver.
+    #[allow(dead_code, reason = "sent by the DNS actor, wired in the next task")]
+    ResolverRecords(Vec<QueryRecord>),
+    /// The resolver started or stopped, or its upstream servers changed.
+    #[allow(dead_code, reason = "sent by the DNS actor, wired in the next task")]
+    ResolverActive {
+        active: bool,
+        upstreams: Vec<SocketAddr>,
+    },
+}
+
+/// Values remembered for [`RESOLVER_WINDOW_MS`]; the newest value per key wins.
+struct Recent<K> {
+    map: HashMap<K, (u64, i64)>,
+    order: VecDeque<(i64, K)>,
+}
+
+impl<K: Hash + Eq + Clone> Recent<K> {
+    fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn insert(&mut self, k: K, v: u64, now: i64) {
+        while self
+            .order
+            .front()
+            .is_some_and(|(t, _)| now - t > RESOLVER_WINDOW_MS)
+            || self.order.len() >= RESOLVER_RECENT_MAX
+        {
+            let Some((t, old)) = self.order.pop_front() else {
+                break;
+            };
+            if self.map.get(&old).is_some_and(|(_, mt)| *mt == t) {
+                self.map.remove(&old);
+            }
+        }
+        self.map.insert(k.clone(), (v, now));
+        self.order.push_back((now, k));
+    }
+
+    fn get(&self, k: &K, now: i64) -> Option<u64> {
+        self.map
+            .get(k)
+            .filter(|(_, t)| (now - t).abs() <= RESOLVER_WINDOW_MS)
+            .map(|(v, _)| *v)
+    }
 }
 
 /// Acknowledges alerts; returns the ids that changed and, of those, the
@@ -117,6 +171,8 @@ struct FlowEntry {
     rule_sig: Option<u64>,
     /// Rules that already matched this flow.
     matched: Vec<u64>,
+    /// `seq` of the resolver answer that led to this flow, until its app is known.
+    dns_seq: Option<u64>,
 }
 
 struct AppAgg {
@@ -194,6 +250,17 @@ pub struct Hub {
     rules_dirty: bool,
     /// Keys of acknowledged device alerts go to the devices actor.
     device_acks: mpsc::Sender<Vec<String>>,
+    /// The resolver's rule decisions, replaced after rule or enforcement changes.
+    dns_policy: watch::Sender<Arc<dyn Policy>>,
+    dns_log_len: usize,
+    /// Last `seq` given to a resolver event.
+    dns_seq: u64,
+    resolver_active: bool,
+    resolver_upstreams: Vec<SocketAddr>,
+    /// (query, qtype) the resolver answered recently → seq.
+    resolver_queries: Recent<(String, String)>,
+    /// Addresses in recent resolver answers → seq.
+    resolver_answers: Recent<IpAddr>,
 }
 
 fn now_ms() -> i64 {
@@ -215,6 +282,8 @@ impl Hub {
         alerts_max: usize,
         enforce: EnforceHandle,
         device_acks: mpsc::Sender<Vec<String>>,
+        dns_policy: watch::Sender<Arc<dyn Policy>>,
+        dns_log_len: usize,
     ) -> (Self, HubHandle, mpsc::Receiver<HubReq>) {
         let (events, _) = broadcast::channel(256);
         let (req_tx, req_rx) = mpsc::channel(64);
@@ -239,7 +308,15 @@ impl Hub {
             enforce,
             rules_dirty: false,
             device_acks,
+            dns_policy,
+            dns_log_len: dns_log_len.max(1),
+            dns_seq: 0,
+            resolver_active: false,
+            resolver_upstreams: Vec::new(),
+            resolver_queries: Recent::new(),
+            resolver_answers: Recent::new(),
         };
+        hub.send_policy();
         (
             hub,
             HubHandle {
@@ -282,6 +359,7 @@ impl Hub {
     }
 
     fn assign_app(&mut self, id: u64, app: Option<p::AppRef>) {
+        let known = app.is_some();
         let app = app.unwrap_or_else(convert::unknown_app);
         let key = convert::app_key(&app);
         let Some(e) = self.flows.get_mut(&id) else {
@@ -292,6 +370,7 @@ impl Hub {
         }
         e.app_key = Some(key.clone());
         e.flow.app = Some(app.clone());
+        let dns_seq = e.dns_seq.take().filter(|_| known);
         let active = e.closed_at.is_none();
         let agg = self.apps.entry(key.clone()).or_insert_with(|| AppAgg {
             app: app.clone(),
@@ -309,6 +388,28 @@ impl Hub {
         self.apps_dirty.insert(key);
         self.reattributed.push(id);
         self.credit(id);
+        if let Some(seq) = dns_seq
+            && let Some(app) = self.flows.get(&id).and_then(|e| e.flow.app.clone())
+        {
+            self.attribute_dns(seq, app);
+        }
+    }
+
+    /// Sets the app of the resolver event `seq` (first flow wins) and
+    /// publishes the event again.
+    fn attribute_dns(&mut self, seq: u64, app: p::AppRef) {
+        let Some(e) = self.dns.iter_mut().rev().find(|e| e.seq == Some(seq)) else {
+            return;
+        };
+        if e.app.is_some() {
+            return;
+        }
+        e.app = Some(app);
+        let events = vec![e.clone()];
+        self.publish(
+            Topic::Dns,
+            &ServerMessage::DnsEvents(p::DnsEvents { id: None, events }),
+        );
     }
 
     fn apply_view(&mut self, v: &FlowView) {
@@ -317,6 +418,7 @@ impl Hub {
         let existing_app = self.flows.get(&id).and_then(|e| e.flow.app.clone());
         let flow = convert::flow(v, &self.names, existing_app);
         if is_new {
+            let dns_seq = self.resolver_answers.get(&v.remote.0, now_ms());
             self.flows.insert(
                 id,
                 FlowEntry {
@@ -327,6 +429,7 @@ impl Hub {
                     closed_at: None,
                     rule_sig: None,
                     matched: Vec::new(),
+                    dns_seq,
                 },
             );
             let proto = match v.kind {
@@ -437,20 +540,132 @@ impl Hub {
         }
         if !d.dns.is_empty() {
             let events: Vec<p::DnsEvent> = d.dns.iter().map(convert::dns).collect();
-            for e in &events {
-                self.dns_preblock(e);
-            }
-            for e in &events {
-                self.dns.push_back(e.clone());
-            }
-            while self.dns.len() > DNS_LOG_LEN {
-                self.dns.pop_front();
-            }
-            self.publish(
-                Topic::Dns,
-                &ServerMessage::DnsEvents(p::DnsEvents { id: None, events }),
-            );
+            self.on_captured_dns(events, now_ms());
         }
+    }
+
+    /// Appends to the DNS log and publishes.
+    fn push_dns(&mut self, events: Vec<p::DnsEvent>) {
+        if events.is_empty() {
+            return;
+        }
+        self.dns.extend(events.iter().cloned());
+        while self.dns.len() > self.dns_log_len {
+            self.dns.pop_front();
+        }
+        self.publish(
+            Topic::Dns,
+            &ServerMessage::DnsEvents(p::DnsEvents { id: None, events }),
+        );
+    }
+
+    /// While the resolver runs, capture also sees its traffic: the stub's
+    /// queries to the resolver (loopback) and the resolver's queries upstream.
+    fn passive_duplicate(&self, e: &p::DnsEvent, now: i64) -> bool {
+        if !self.resolver_active {
+            return false;
+        }
+        let Ok(server) = e.server.ip.parse::<IpAddr>() else {
+            return false;
+        };
+        if server.is_loopback() {
+            return true;
+        }
+        self.resolver_upstreams.iter().any(|u| u.ip() == server)
+            && self
+                .resolver_queries
+                .get(&(e.query.to_ascii_lowercase(), e.qtype.clone()), now)
+                .is_some()
+    }
+
+    /// DNS answers seen by capture.
+    fn on_captured_dns(&mut self, events: Vec<p::DnsEvent>, now: i64) {
+        let events: Vec<p::DnsEvent> = events
+            .into_iter()
+            .filter(|e| !self.passive_duplicate(e, now))
+            .collect();
+        for e in &events {
+            self.dns_preblock(e);
+        }
+        self.push_dns(events);
+    }
+
+    /// Queries answered by the local resolver.
+    fn on_resolver_records(&mut self, records: Vec<QueryRecord>, now: i64) {
+        let mut events = Vec::with_capacity(records.len());
+        for r in records {
+            self.dns_seq += 1;
+            let seq = self.dns_seq;
+            let ev = convert::resolver_dns(&r, seq);
+            match r.decision {
+                Decision::Block { rule_id } => self.resolver_hit(rule_id, &ev, true, now),
+                Decision::WouldBlock { rule_id } => self.resolver_hit(rule_id, &ev, false, now),
+                Decision::Allow => self.dns_preblock(&ev),
+            }
+            self.resolver_queries
+                .insert((ev.query.clone(), ev.qtype.clone()), seq, now);
+            for ip in ev.answers.iter().filter_map(|a| a.parse::<IpAddr>().ok()) {
+                self.resolver_answers.insert(ip, seq, now);
+            }
+            events.push(ev);
+        }
+        self.push_dns(events);
+    }
+
+    /// A resolver query matched a host block rule.
+    fn resolver_hit(&mut self, rule_id: u64, e: &p::DnsEvent, enforced: bool, now: i64) {
+        self.rules.note_hit(rule_id, now);
+        self.rules_dirty = true;
+        let Some(rule) = self.rules.get(rule_id).cloned() else {
+            return; // deleted since the resolver decided
+        };
+        let detail = if enforced {
+            format!(
+                "Rule “{}” blocked {} at the local resolver (answered “no such domain”).",
+                rule.name, e.query
+            )
+        } else {
+            let enforcement = self.enforce.state();
+            format!(
+                "Rule “{}” matched {}. Not enforced: {}; the query was answered normally.",
+                rule.name,
+                e.query,
+                enforcement.message.as_deref().unwrap_or("blocking is off")
+            )
+        };
+        self.raise(NewAlert {
+            key: Some(format!("rule:{rule_id}:dns:{}", e.query)),
+            tool_id: "rules".into(),
+            severity: rule.severity,
+            title: format!("Blocked {}", e.query),
+            detail,
+            ts_ms: now,
+            flow_id: None,
+            app: None,
+            rule_id: Some(rule_id),
+            data: serde_json::json!({
+                "rule_name": rule.name,
+                "action": "block",
+                "enforced": enforced,
+                "host": e.query,
+                "qtype": e.qtype,
+                "source": "resolver",
+            }),
+        });
+    }
+
+    /// Gives the resolver the current host block rules and enforcement state.
+    fn send_policy(&self) {
+        let policy = rules::RulePolicy::new(self.rules.dns_host_rules(), self.enforce.enforcing());
+        self.dns_policy.send_replace(Arc::new(policy));
+    }
+
+    fn on_enforce_changed(&mut self) {
+        self.send_policy();
+        let m = self.rules_msg(None);
+        self.publish(Topic::Rules, &m);
+        let s = self.status(None);
+        self.publish(Topic::Status, &ServerMessage::Status(s));
     }
 
     fn publish_apps(&mut self) {
@@ -737,6 +952,7 @@ impl Hub {
         self.targets_dirty = true;
         self.rules_dirty = true;
         self.flush_rules();
+        self.send_policy();
     }
 
     fn call(&mut self, msg: ClientMessage) -> ServerMessage {
@@ -864,6 +1080,11 @@ impl Hub {
                 let keys = self.alerts.keys_starting_with(&prefix);
                 self.remove_alerts(&keys);
             }
+            HubReq::ResolverRecords(records) => self.on_resolver_records(records, now_ms()),
+            HubReq::ResolverActive { active, upstreams } => {
+                self.resolver_active = active;
+                self.resolver_upstreams = upstreams;
+            }
         }
     }
 
@@ -900,12 +1121,7 @@ impl Hub {
                     self.evaluate(r.flow_id, now_ms());
                 }
                 Some(r) = reqs.recv() => self.on_request(r),
-                Some(()) = enforce_changed.recv() => {
-                    let m = self.rules_msg(None);
-                    self.publish(Topic::Rules, &m);
-                    let s = self.status(None);
-                    self.publish(Topic::Status, &ServerMessage::Status(s));
-                }
+                Some(()) = enforce_changed.recv() => self.on_enforce_changed(),
                 _ = apps_tick.tick() => {
                     self.publish_apps();
                     self.flush_rules();
@@ -989,5 +1205,443 @@ mod tests {
         assert_eq!(keys, vec!["device:n@en0:02:00:00:00:00:02:telnet.open:23"]);
         let (ids, keys) = acknowledge_alerts(&mut store, &[], true);
         assert!(ids.is_empty() && keys.is_empty());
+    }
+
+    // ------------------------------------------------------------ DNS resolver
+
+    use netsec_dns::{Decision, Policy, QueryRecord};
+    use std::net::SocketAddr;
+    use tokio::sync::watch;
+
+    struct TestHub {
+        hub: Hub,
+        policy: watch::Receiver<Arc<dyn Policy>>,
+        events: broadcast::Receiver<Event>,
+        _attrib: std::sync::mpsc::Receiver<AttribReq>,
+        _acks: mpsc::Receiver<Vec<String>>,
+    }
+
+    fn test_hub(state: p::EnforcementState, dns_log_len: usize) -> TestHub {
+        let (attrib_tx, attrib_rx) = std::sync::mpsc::channel();
+        let (ack_tx, ack_rx) = mpsc::channel(8);
+        let enforce = EnforceHandle::for_test(state);
+        let (policy_tx, policy_rx) =
+            watch::channel::<Arc<dyn Policy>>(Arc::new(rules::RulePolicy::new(Vec::new(), false)));
+        let (hub, handle, _reqs) = Hub::new(
+            Arc::new(IfaceNames::default()),
+            Arc::new(CaptureRegistry::default()),
+            p::CaptureMode::Replay,
+            attrib_tx,
+            RuleSet::empty(None),
+            100,
+            enforce,
+            ack_tx,
+            policy_tx,
+            dns_log_len,
+        );
+        TestHub {
+            hub,
+            policy: policy_rx,
+            events: handle.events.subscribe(),
+            _attrib: attrib_rx,
+            _acks: ack_rx,
+        }
+    }
+
+    fn host_rule(h: &str, port: Option<u16>) -> p::RuleSpec {
+        p::RuleSpec {
+            rule_id: None,
+            name: format!("block {h}"),
+            enabled: true,
+            action: p::RuleAction::Block,
+            severity: p::Severity::Medium,
+            matcher: p::RuleMatch {
+                host: Some(h.into()),
+                port,
+                ..Default::default()
+            },
+        }
+    }
+
+    fn save_rule(hub: &mut Hub, spec: p::RuleSpec) -> p::Rule {
+        match hub.call(ClientMessage::SaveRule(p::SaveRule {
+            id: None,
+            rule: spec,
+        })) {
+            ServerMessage::RuleSaved(r) => r.rule,
+            m => panic!("unexpected {m:?}"),
+        }
+    }
+
+    fn record(qname: &str, answers: &[&str], decision: Decision) -> QueryRecord {
+        QueryRecord {
+            ts_ms: now_ms(),
+            qname: qname.into(),
+            qtype: "A".into(),
+            rcode: if matches!(decision, Decision::Block { .. }) {
+                "NXDomain".into()
+            } else {
+                "NoError".into()
+            },
+            answers: answers.iter().map(|a| a.to_string()).collect(),
+            upstream: (!matches!(decision, Decision::Block { .. }))
+                .then(|| "192.168.1.1:53".parse().unwrap()),
+            decision,
+            duration_ms: 7,
+        }
+    }
+
+    fn captured(query: &str, server: &str) -> p::DnsEvent {
+        let server: SocketAddr = server.parse().unwrap();
+        p::DnsEvent {
+            ts_ms: now_ms(),
+            query: query.into(),
+            qtype: "A".into(),
+            rcode: "NoError".into(),
+            answers: vec!["93.184.216.34".into()],
+            server: convert::endpoint((server.ip(), server.port())),
+            app: None,
+            source: Some(p::DnsSource::Capture),
+            seq: None,
+            upstream: None,
+            blocked_by: None,
+            enforced: None,
+            duration_ms: None,
+        }
+    }
+
+    fn dns_pushes(rx: &mut broadcast::Receiver<Event>) -> Vec<p::DnsEvent> {
+        let mut out = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if ev.topic != Topic::Dns {
+                continue;
+            }
+            match serde_json::from_slice::<ServerMessage>(&ev.payload).unwrap() {
+                ServerMessage::DnsEvents(d) => out.extend(d.events),
+                m => panic!("unexpected {m:?}"),
+            }
+        }
+        out
+    }
+
+    fn get_dns(hub: &mut Hub, limit: usize) -> Vec<p::DnsEvent> {
+        let (tx, mut rx) = oneshot::channel();
+        hub.on_request(HubReq::Dns {
+            limit,
+            since_ms: None,
+            reply: tx,
+        });
+        rx.try_recv().unwrap()
+    }
+
+    fn decide(t: &TestHub, name: &str) -> Decision {
+        t.policy.borrow().decide(name)
+    }
+
+    #[test]
+    fn policy_follows_rule_changes() {
+        let mut t = test_hub(p::EnforcementState::Idle, 100);
+        assert_eq!(decide(&t, "x.ads.example"), Decision::Allow);
+        let rule = save_rule(&mut t.hub, host_rule("ads.example", None));
+        assert_eq!(
+            decide(&t, "x.ads.example"),
+            Decision::Block {
+                rule_id: rule.rule_id
+            }
+        );
+        let mut off = host_rule("ads.example", None);
+        off.rule_id = Some(rule.rule_id);
+        off.enabled = false;
+        save_rule(&mut t.hub, off);
+        assert_eq!(decide(&t, "x.ads.example"), Decision::Allow);
+        let mut on = host_rule("ads.example", None);
+        on.rule_id = Some(rule.rule_id);
+        save_rule(&mut t.hub, on);
+        assert!(matches!(
+            decide(&t, "x.ads.example"),
+            Decision::Block { .. }
+        ));
+        t.hub.call(ClientMessage::DeleteRule(p::DeleteRule {
+            id: None,
+            rule_id: rule.rule_id,
+        }));
+        assert_eq!(decide(&t, "x.ads.example"), Decision::Allow);
+    }
+
+    #[test]
+    fn policy_sent_at_startup_and_on_enforcement_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("rules.json");
+        let mut rs = RuleSet::load(&path);
+        let r = rs.upsert(host_rule("ads.example", None), 1).unwrap();
+        rs.save().unwrap();
+        let (attrib_tx, _attrib_rx) = std::sync::mpsc::channel();
+        let (ack_tx, _ack_rx) = mpsc::channel(8);
+        let enforce = EnforceHandle::for_test(p::EnforcementState::Idle);
+        let (policy_tx, policy_rx) =
+            watch::channel::<Arc<dyn Policy>>(Arc::new(rules::RulePolicy::new(Vec::new(), false)));
+        let (mut hub, _h, _r) = Hub::new(
+            Arc::new(IfaceNames::default()),
+            Arc::new(CaptureRegistry::default()),
+            p::CaptureMode::Replay,
+            attrib_tx,
+            RuleSet::load(&path),
+            100,
+            enforce.clone(),
+            ack_tx,
+            policy_tx,
+            100,
+        );
+        assert_eq!(
+            policy_rx.borrow().decide("ads.example"),
+            Decision::Block { rule_id: r.rule_id }
+        );
+        enforce.set_state_for_test(p::EnforcementState::Unavailable);
+        hub.on_enforce_changed();
+        assert_eq!(
+            policy_rx.borrow().decide("ads.example"),
+            Decision::WouldBlock { rule_id: r.rule_id }
+        );
+    }
+
+    #[test]
+    fn policy_is_would_block_when_not_enforcing() {
+        let mut t = test_hub(p::EnforcementState::Disabled, 100);
+        let rule = save_rule(&mut t.hub, host_rule("ads.example", None));
+        assert_eq!(
+            decide(&t, "ads.example"),
+            Decision::WouldBlock {
+                rule_id: rule.rule_id
+            }
+        );
+    }
+
+    #[test]
+    fn resolver_block_counts_hit_and_alerts() {
+        let mut t = test_hub(p::EnforcementState::Idle, 100);
+        let rule = save_rule(&mut t.hub, host_rule("ads.example", None));
+        let id = rule.rule_id;
+        dns_pushes(&mut t.events);
+        let rec = record("ads.example", &[], Decision::Block { rule_id: id });
+        t.hub.on_request(HubReq::ResolverRecords(vec![rec.clone()]));
+        assert_eq!(t.hub.rules.get(id).unwrap().hits, 1);
+        let key = format!("rule:{id}:dns:ads.example");
+        assert!(t.hub.alerts.has_key(&key));
+        let alerts = t.hub.alerts.list(10, None);
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].title, "Blocked ads.example");
+        assert_eq!(alerts[0].data["source"], "resolver");
+        assert_eq!(alerts[0].data["enforced"], true);
+        let ev = dns_pushes(&mut t.events);
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].source, Some(p::DnsSource::Resolver));
+        assert_eq!(ev[0].blocked_by, Some(id));
+        assert_eq!(ev[0].enforced, Some(true));
+        assert_eq!(ev[0].server.ip, "127.0.0.1");
+        assert_eq!(ev[0].server.port, 53);
+        assert_eq!(ev[0].duration_ms, Some(7));
+        assert!(ev[0].seq.is_some());
+        t.hub.on_request(HubReq::ResolverRecords(vec![rec]));
+        assert_eq!(t.hub.rules.get(id).unwrap().hits, 2);
+        let alerts = t.hub.alerts.list(10, None);
+        assert_eq!(alerts.len(), 1, "same alert updated");
+        assert_eq!(alerts[0].count, 2);
+        let ev2 = dns_pushes(&mut t.events);
+        assert_ne!(ev2[0].seq, ev[0].seq);
+    }
+
+    #[test]
+    fn resolver_would_block_is_marked_not_enforced() {
+        let mut t = test_hub(p::EnforcementState::Disabled, 100);
+        let id = save_rule(&mut t.hub, host_rule("ads.example", None)).rule_id;
+        dns_pushes(&mut t.events);
+        t.hub.on_request(HubReq::ResolverRecords(vec![record(
+            "ads.example",
+            &["203.0.113.5"],
+            Decision::WouldBlock { rule_id: id },
+        )]));
+        let ev = dns_pushes(&mut t.events);
+        assert_eq!(ev[0].blocked_by, Some(id));
+        assert_eq!(ev[0].enforced, Some(false));
+        assert_eq!(ev[0].upstream.as_ref().unwrap().ip, "192.168.1.1");
+        let alerts = t.hub.alerts.list(10, None);
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].data["enforced"], false);
+        assert_eq!(t.hub.rules.get(id).unwrap().hits, 1);
+    }
+
+    #[test]
+    fn resolver_answers_still_learn_pf_targets() {
+        let mut t = test_hub(p::EnforcementState::Idle, 100);
+        let rule = save_rule(&mut t.hub, host_rule("example.net", Some(443)));
+        assert_eq!(decide(&t, "cdn.example.net"), Decision::Allow);
+        t.hub.on_request(HubReq::ResolverRecords(vec![record(
+            "cdn.example.net",
+            &["203.0.113.9"],
+            Decision::Allow,
+        )]));
+        let targets: Vec<String> = t
+            .hub
+            .rules
+            .targets()
+            .iter()
+            .map(|t| t.to_string())
+            .collect();
+        assert_eq!(targets, vec!["203.0.113.9 port 443".to_string()]);
+        assert_eq!(t.hub.rules.get(rule.rule_id).unwrap().blocked, 1);
+        assert!(t.hub.targets_dirty);
+    }
+
+    #[test]
+    fn passive_duplicates_dropped_when_active() {
+        let mut t = test_hub(p::EnforcementState::Idle, 100);
+        t.hub.on_request(HubReq::ResolverActive {
+            active: true,
+            upstreams: vec!["192.168.1.1:53".parse().unwrap()],
+        });
+        let now = now_ms();
+        t.hub.on_resolver_records(
+            vec![record("example.com", &["93.184.216.34"], Decision::Allow)],
+            now,
+        );
+        dns_pushes(&mut t.events);
+        t.hub.on_captured_dns(
+            vec![
+                captured("example.com", "127.0.0.1:53"),
+                captured("example.com", "192.168.1.1:53"),
+                captured("example.com", "8.8.8.8:53"),
+            ],
+            now + 1000,
+        );
+        let ev = dns_pushes(&mut t.events);
+        assert_eq!(ev.len(), 1);
+        assert_eq!(ev[0].server.ip, "8.8.8.8");
+        assert_eq!(ev[0].source, Some(p::DnsSource::Capture));
+        // After 2 s, a query to the upstream is no longer a duplicate.
+        t.hub
+            .on_captured_dns(vec![captured("example.com", "192.168.1.1:53")], now + 2500);
+        assert_eq!(dns_pushes(&mut t.events).len(), 1);
+        // A different name to the upstream is kept.
+        t.hub
+            .on_captured_dns(vec![captured("other.example", "192.168.1.1:53")], now + 500);
+        assert_eq!(dns_pushes(&mut t.events).len(), 1);
+        // Not active: nothing is dropped.
+        t.hub.on_request(HubReq::ResolverActive {
+            active: false,
+            upstreams: Vec::new(),
+        });
+        t.hub
+            .on_captured_dns(vec![captured("example.com", "127.0.0.1:53")], now + 600);
+        assert_eq!(dns_pushes(&mut t.events).len(), 1);
+    }
+
+    #[test]
+    fn convert_dns_marks_capture() {
+        use netsec_core::analyzer::DnsRecord;
+        use netsec_core::parse::dns::DnsResponse;
+        let r = DnsRecord {
+            ts: netsec_core::Timestamp(0),
+            response: DnsResponse {
+                query: "example.com".into(),
+                qtype: "A".into(),
+                rcode: "NoError".into(),
+                answers: Vec::new(),
+            },
+            server: ("192.168.1.1".parse().unwrap(), 53),
+            client: ("192.168.1.2".parse().unwrap(), 5353),
+            proc: None,
+        };
+        assert_eq!(convert::dns(&r).source, Some(p::DnsSource::Capture));
+    }
+
+    fn flow_view(id: u64, remote: &str) -> FlowView {
+        FlowView {
+            id,
+            kind: L4Kind::Tcp,
+            local: ("192.168.1.2".parse().unwrap(), 50000 + id as u16),
+            remote: (remote.parse().unwrap(), 443),
+            direction: netsec_core::flow::Direction::Outbound,
+            iface: Default::default(),
+            first_seen: netsec_core::Timestamp(0),
+            last_seen: netsec_core::Timestamp(0),
+            bytes_out: 0,
+            bytes_in: 0,
+            pkts_out: 1,
+            pkts_in: 0,
+            state: netsec_core::flow::FlowState::Active,
+            proc: None,
+            sni: None,
+            alpn: Default::default(),
+            tls_version: None,
+            ja4: None,
+            dns_name: None,
+        }
+    }
+
+    fn safari() -> p::AppRef {
+        p::AppRef {
+            name: "Safari".into(),
+            pid: 42,
+            ..convert::unknown_app()
+        }
+    }
+
+    fn delta(views: Vec<FlowView>) -> Delta {
+        Delta {
+            upserts: views,
+            closed: Vec::new(),
+            dns: Vec::new(),
+            findings: Vec::new(),
+            counters: PipelineCounters::default(),
+            flows_active: 0,
+        }
+    }
+
+    #[test]
+    fn flow_after_answer_sets_app() {
+        let mut t = test_hub(p::EnforcementState::Idle, 100);
+        let now = now_ms();
+        t.hub.on_resolver_records(
+            vec![record("example.com", &["93.184.216.34"], Decision::Allow)],
+            now - 1000,
+        );
+        let first = dns_pushes(&mut t.events);
+        assert_eq!(first.len(), 1);
+        t.hub.on_delta(delta(vec![flow_view(1, "93.184.216.34")]));
+        t.hub.assign_app(1, Some(safari()));
+        let upd = dns_pushes(&mut t.events);
+        assert_eq!(upd.len(), 1);
+        assert_eq!(upd[0].seq, first[0].seq);
+        assert_eq!(upd[0].app.as_ref().unwrap().name, "Safari");
+        assert_eq!(
+            get_dns(&mut t.hub, 10)[0].app.as_ref().unwrap().name,
+            "Safari"
+        );
+
+        // An answer 3 s old is not used.
+        let mut t = test_hub(p::EnforcementState::Idle, 100);
+        t.hub.on_resolver_records(
+            vec![record("example.com", &["93.184.216.34"], Decision::Allow)],
+            now - 3000,
+        );
+        dns_pushes(&mut t.events);
+        t.hub.on_delta(delta(vec![flow_view(2, "93.184.216.34")]));
+        t.hub.assign_app(2, Some(safari()));
+        assert!(dns_pushes(&mut t.events).is_empty());
+        assert!(get_dns(&mut t.hub, 10)[0].app.is_none());
+    }
+
+    #[test]
+    fn log_len_is_configurable() {
+        let mut t = test_hub(p::EnforcementState::Idle, 3);
+        let recs: Vec<QueryRecord> = (0..5)
+            .map(|i| record(&format!("n{i}.example"), &[], Decision::Allow))
+            .collect();
+        t.hub.on_request(HubReq::ResolverRecords(recs));
+        let names: Vec<String> = get_dns(&mut t.hub, 100)
+            .into_iter()
+            .map(|e| e.query)
+            .collect();
+        assert_eq!(names, vec!["n4.example", "n3.example", "n2.example"]);
     }
 }

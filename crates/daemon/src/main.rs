@@ -22,6 +22,8 @@ use config::Config;
 use std::path::PathBuf;
 
 const DEFAULT_CONFIG: &str = "/usr/local/etc/netsec/netsecd.toml";
+/// Resolver and captured DNS events kept in memory.
+const DNS_LOG_LEN: usize = 10_000;
 
 #[derive(Parser, Debug)]
 #[command(version, about = "netsec capture and analysis daemon")]
@@ -139,6 +141,11 @@ async fn run(cfg: Config, args: Args) -> anyhow::Result<()> {
 
     let rules = rules::RuleSet::load(&cfg.rules.path);
     let (ack_tx, ack_rx) = tokio::sync::mpsc::channel(64);
+    // Allow-all until the hub sends the current rules (it does so in `new`).
+    let (dns_policy_tx, _dns_policy_rx) =
+        tokio::sync::watch::channel::<std::sync::Arc<dyn netsec_dns::Policy>>(std::sync::Arc::new(
+            rules::RulePolicy::new(Vec::new(), false),
+        ));
     let (hub, mut handle, hub_reqs) = hub::Hub::new(
         engine.names.clone(),
         engine.registry.clone(),
@@ -148,6 +155,8 @@ async fn run(cfg: Config, args: Args) -> anyhow::Result<()> {
         cfg.alerts.max,
         enforcer.handle.clone(),
         ack_tx,
+        dns_policy_tx,
+        DNS_LOG_LEN,
     );
     handle.scan_enabled = cfg.scan.enabled;
     let hub_task = tokio::spawn(hub.run(delta_rx, attrib_res_rx, hub_reqs, enforce_rx));

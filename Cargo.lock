@@ -1332,6 +1332,7 @@ dependencies = [
  "futures",
  "netsec-capture-bpf",
  "netsec-core",
+ "netsec-dns",
  "netsec-enforce-pf",
  "netsec-procmap",
  "netsec-proto",

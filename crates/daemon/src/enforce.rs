@@ -42,6 +42,28 @@ impl EnforceHandle {
             p::EnforcementState::Active | p::EnforcementState::Idle
         )
     }
+
+    /// A handle with a fixed state and no enforcement thread.
+    #[cfg(test)]
+    pub fn for_test(state: p::EnforcementState) -> Self {
+        let (tx, _rx) = mpsc::channel();
+        Self {
+            tx,
+            state: Arc::new(Mutex::new(p::Enforcement {
+                backend: "test".into(),
+                state,
+                message: None,
+                blocked: 0,
+            })),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn set_state_for_test(&self, state: p::EnforcementState) {
+        if let Ok(mut s) = self.state.lock() {
+            s.state = state;
+        }
+    }
 }
 
 pub struct Enforcer {
