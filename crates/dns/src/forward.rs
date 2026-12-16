@@ -12,8 +12,11 @@ use tokio::time::timeout;
 
 use crate::policy::{Decision, Policy};
 
-/// Receive buffer for UDP datagrams.
+/// Receive buffer for client UDP queries.
 const UDP_BUF: usize = 4096;
+/// Receive buffer for upstream UDP replies: any datagram fits, so a large
+/// EDNS answer is never cut short.
+const UPSTREAM_UDP_BUF: usize = 65_535;
 /// Largest DNS message over TCP.
 const TCP_MAX: usize = 65_535;
 /// Idle time before a TCP client connection is closed.
@@ -283,7 +286,7 @@ async fn ask_udp(up: SocketAddr, bytes: &[u8], id: u16, question: &[Query]) -> O
     let s = UdpSocket::bind(bind).await.ok()?;
     s.connect(up).await.ok()?;
     s.send(bytes).await.ok()?;
-    let mut buf = vec![0u8; UDP_BUF];
+    let mut buf = vec![0u8; UPSTREAM_UDP_BUF];
     loop {
         let n = s.recv(&mut buf).await.ok()?;
         if matches(&buf[..n], id, question) == Some(true) {

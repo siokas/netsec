@@ -3,8 +3,8 @@
 //! [`SysDns`] owns one SystemConfiguration dynamic store session on its own
 //! thread. It adds the override key (a temporary value, so it disappears with
 //! the session if the process dies), polls the network's own per-service DNS
-//! keys and publishes the upstream servers. Only `State:` keys are touched,
-//! and the only one written is [`OVERRIDE_KEY`].
+//! keys (and the `Setup:` keys of servers set by hand, read only) and
+//! publishes the upstream servers. The only key written is [`OVERRIDE_KEY`].
 
 #[allow(unsafe_code)]
 mod ffi;
@@ -27,6 +27,9 @@ pub const OVERRIDE_KEY: &str = "State:/Network/Service/netsec/DNS";
 
 const SERVICE_PREFIX: &str = "State:/Network/Service/";
 const DNS_KEYS: &str = "State:/Network/Service/[^/]+/DNS";
+/// Saved settings: DNS servers set by hand. Read only, never written.
+const SETUP_PREFIX: &str = "Setup:/Network/Service/";
+const SETUP_DNS_KEYS: &str = "Setup:/Network/Service/[^/]+/DNS";
 const GLOBAL_V4: &str = "State:/Network/Global/IPv4";
 const GLOBAL_V6: &str = "State:/Network/Global/IPv6";
 
@@ -52,13 +55,18 @@ pub struct ServiceDns {
     pub is_v6: bool,
     /// `ServerAddresses` as written by configd (`fe80::1%en0` keeps its scope).
     pub servers: Vec<String>,
+    /// `ServerAddresses` of `Setup:/Network/Service/<id>/DNS`: servers set
+    /// by hand in System Settings. When not empty they replace `servers`, as
+    /// configd's IPMonitor does.
+    pub manual_servers: Vec<String>,
 }
 
 /// The network's own DNS servers on the primary interface(s), port 53.
 ///
 /// IPv4 services first, then IPv6 ones; within each family the primary
 /// service (`PrimaryService`) first, then the others in service id order.
-/// Our own service, loopback,
+/// A service's servers set by hand (`manual_servers`) replace its DHCP
+/// ones. Our own service, loopback (also IPv4-mapped),
 /// unspecified and unparsable addresses are dropped, as are link-local
 /// addresses whose interface `scope` does not know. Duplicates are removed,
 /// first occurrence kept.
@@ -84,7 +92,12 @@ pub fn select_upstreams(view: &StoreView, scope: impl Fn(&str) -> Option<u32>) -
 
     let mut out = Vec::new();
     for svc in ordered {
-        for server in &svc.servers {
+        let servers = if svc.manual_servers.is_empty() {
+            &svc.servers
+        } else {
+            &svc.manual_servers
+        };
+        for server in servers {
             if let Some(addr) = parse_server(server, svc.iface.as_deref(), &scope)
                 && !out.contains(&addr)
             {
@@ -104,7 +117,8 @@ fn parse_server(
         Some((a, z)) => (a, Some(z)),
         None => (text, None),
     };
-    let ip: IpAddr = addr.trim().parse().ok()?;
+    // `::ffff:127.0.0.1` is loopback too: judge (and use) the IPv4 form.
+    let ip: IpAddr = addr.trim().parse::<IpAddr>().ok()?.to_canonical();
     if ip.is_loopback() || ip.is_unspecified() {
         return None;
     }
@@ -142,7 +156,8 @@ fn override_dict() -> CFDictionary<CFString, CFType> {
     CFDictionary::from_CFType_pairs(&pairs)
 }
 
-/// Reads the primary interfaces and every service DNS key.
+/// Reads the primary interfaces and every service DNS key, `State:` and
+/// (read only) `Setup:`.
 fn read_view(store: &ffi::Store) -> StoreView {
     let iface_of = |key: &str| {
         store.value(key).and_then(|v| {
@@ -156,29 +171,46 @@ fn read_view(store: &ffi::Store) -> StoreView {
         v.as_ref()
             .and_then(|v| v.get(name).and_then(|n| n.as_str().map(str::to_owned)))
     };
-    let mut keys = store.keys(DNS_KEYS);
-    keys.sort();
-    let services = keys
+    let ids_of = |pattern: &str, prefix: &str| -> Vec<String> {
+        store
+            .keys(pattern)
+            .iter()
+            .filter_map(|k| Some(k.strip_prefix(prefix)?.strip_suffix("/DNS")?.to_owned()))
+            .collect()
+    };
+    let mut ids = ids_of(DNS_KEYS, SERVICE_PREFIX);
+    ids.extend(ids_of(SETUP_DNS_KEYS, SETUP_PREFIX));
+    ids.sort();
+    ids.dedup();
+    let services = ids
         .iter()
-        .filter_map(|key| {
-            let id = key.strip_prefix(SERVICE_PREFIX)?.strip_suffix("/DNS")?;
-            let dns = store.value(key)?;
+        .filter_map(|id| {
+            let dns = store.value(&format!("{SERVICE_PREFIX}{id}/DNS"));
+            // Read only: no `Setup:` key is ever written.
+            let manual = store.value(&format!("{SETUP_PREFIX}{id}/DNS"));
+            if dns.is_none() && manual.is_none() {
+                return None;
+            }
             let v4 = iface_of(&format!("{SERVICE_PREFIX}{id}/IPv4"));
             let v6 = iface_of(&format!("{SERVICE_PREFIX}{id}/IPv6"));
             let is_v6 = v4.is_none() && v6.is_some();
             let iface = v4.or(v6).or_else(|| {
-                dns.get("InterfaceName")
-                    .and_then(|n| n.as_str().map(str::to_owned))
+                dns.as_ref().and_then(|d| {
+                    d.get("InterfaceName")
+                        .and_then(|n| n.as_str().map(str::to_owned))
+                })
             });
-            let servers = dns
-                .get("ServerAddresses")
-                .map(|a| a.strings())
-                .unwrap_or_default();
+            let addresses = |v: &Option<ffi::Plist>| {
+                v.as_ref()
+                    .and_then(|v| v.get("ServerAddresses").map(ffi::Plist::strings))
+                    .unwrap_or_default()
+            };
             Some(ServiceDns {
-                service_id: id.to_owned(),
+                service_id: id.clone(),
                 iface,
                 is_v6,
-                servers,
+                servers: addresses(&dns),
+                manual_servers: addresses(&manual),
             })
         })
         .collect();
@@ -379,6 +411,7 @@ mod tests {
             iface: Some(iface.into()),
             is_v6,
             servers: servers.iter().map(|s| s.to_string()).collect(),
+            manual_servers: Vec::new(),
         }
     }
 
@@ -530,6 +563,56 @@ mod tests {
             "[2001:db8::53]:53".parse().unwrap(),
         ];
         assert_eq!(select_upstreams(&view, en0_scope), want);
+    }
+
+    #[test]
+    fn manual_dns_overrides_dhcp_dns() {
+        let mut view = two_ifaces("en0");
+        // DNS set by hand in System Settings for the Wi-Fi service.
+        view.services[1].manual_servers = vec!["1.1.1.1".into(), "9.9.9.9".into()];
+        let ll: SocketAddr = "[fe80::1%11]:53".parse().unwrap();
+        assert_eq!(
+            select_upstreams(&view, en0_scope),
+            vec![v4([1, 1, 1, 1]), v4([9, 9, 9, 9]), ll]
+        );
+    }
+
+    #[test]
+    fn static_ip_with_manual_dns_only() {
+        // Static address, DNS only in Setup: (no State: DNS servers).
+        let mut manual = svc("Manual-en0", "en0", false, &[]);
+        manual.manual_servers = vec!["192.168.1.53".into()];
+        let view = StoreView {
+            primary_v4_iface: Some("en0".into()),
+            primary_v6_iface: None,
+            primary_v4_service: Some("Manual-en0".into()),
+            primary_v6_service: None,
+            services: vec![manual],
+        };
+        assert_eq!(
+            select_upstreams(&view, en0_scope),
+            vec![v4([192, 168, 1, 53])]
+        );
+    }
+
+    #[test]
+    fn v4_mapped_loopback_is_dropped() {
+        let view = StoreView {
+            primary_v4_iface: Some("en0".into()),
+            primary_v6_iface: Some("en0".into()),
+            primary_v4_service: None,
+            primary_v6_service: None,
+            services: vec![svc(
+                "v6",
+                "en0",
+                true,
+                &["::ffff:127.0.0.1", "::ffff:0.0.0.0", "2001:db8::53"],
+            )],
+        };
+        assert_eq!(
+            select_upstreams(&view, en0_scope),
+            vec!["[2001:db8::53]:53".parse::<SocketAddr>().unwrap()]
+        );
     }
 
     #[test]

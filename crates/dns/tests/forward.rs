@@ -246,6 +246,47 @@ async fn ask_tcp(to: SocketAddr, q: &[u8]) -> Vec<u8> {
     reply
 }
 
+/// A reply with `n` A records (EDNS-sized, larger than 4096 bytes for n = 300).
+fn big_answer_to(q: &[u8], n: u16) -> Vec<u8> {
+    let q = Message::from_vec(q).unwrap();
+    let mut m = Message::response(q.metadata.id, OpCode::Query);
+    m.metadata.recursion_desired = true;
+    m.metadata.recursion_available = true;
+    m.add_queries(q.queries.iter().cloned());
+    for i in 0..n {
+        let [a, b] = i.to_be_bytes();
+        m.add_answer(Record::from_rdata(
+            q.queries[0].name().clone(),
+            60,
+            RData::A(A(Ipv4Addr::new(10, 0, a, b))),
+        ));
+    }
+    m.to_vec().unwrap()
+}
+
+#[tokio::test]
+async fn udp_reply_larger_than_4096_is_relayed() {
+    let s = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let up = s.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut buf = [0u8; 4096];
+        loop {
+            let (n, peer) = s.recv_from(&mut buf).await.unwrap();
+            s.send_to(&big_answer_to(&buf[..n], 300), peer)
+                .await
+                .unwrap();
+        }
+    });
+    let mut h = start(vec![up], Arc::new(Open), 1000, 64).await;
+    let q = query("many.example.", 0x4242);
+    let want = big_answer_to(&q, 300);
+    assert!(want.len() > 4096, "{} bytes", want.len());
+    assert_eq!(ask_udp(h.addr, &q).await, want);
+    let r = next_record(&mut h).await;
+    assert_eq!(r.rcode, "NoError");
+    assert_eq!(r.upstream, Some(up));
+}
+
 #[tokio::test]
 async fn truncated_udp_is_relayed_and_tcp_retries_upstream() {
     let up = tc_upstream().await;
