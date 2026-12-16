@@ -26,7 +26,7 @@ struct RuleEditor: View {
         original = spec
         _name = State(initialValue: spec.name)
         _action = State(initialValue: spec.action)
-        _severity = State(initialValue: spec.severity)
+        _severity = State(initialValue: spec.severity.forRule)
         _enabled = State(initialValue: spec.enabled)
         _app = State(initialValue: spec.match.app ?? "")
         _host = State(initialValue: spec.match.host ?? "")

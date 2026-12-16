@@ -172,6 +172,13 @@ struct ProtocolTests {
         #expect(!Severity.allCases.contains(.unknown))
     }
 
+    @Test func ruleNeverSendsUnknownSeverity() {
+        let spec = RuleSpec(name: "r", action: .alert, severity: .unknown, match: RuleMatch(host: "a.example"))
+        #expect(spec.jsonObject["severity"] as? String == "medium")
+        #expect(Severity.unknown.forRule == .medium)
+        #expect(Severity.high.forRule == .high)
+    }
+
     @Test func unknownSeverityInsideDeviceRisk() throws {
         let json = #"{"check_id":"x.y","severity":"apocalyptic","title":"t","evidence":"e","remediation":"r","state":"open","first_seen_ms":1,"last_seen_ms":2}"#
         let d = JSONDecoder()

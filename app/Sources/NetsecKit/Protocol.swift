@@ -37,6 +37,9 @@ public enum Severity: String, Codable, Sendable, CaseIterable, Comparable, Hasha
     }
     public static func < (a: Self, b: Self) -> Bool { a.rank < b.rank }
 
+    /// The severity to edit or send for a rule: `.unknown` is not a value the daemon accepts.
+    public var forRule: Severity { self == .unknown ? .medium : self }
+
     public init(from decoder: Decoder) throws {
         let raw = try decoder.singleValueContainer().decode(String.self)
         self = Severity(rawValue: raw) ?? .unknown
@@ -322,7 +325,7 @@ public struct RuleSpec: Sendable, Hashable {
     var jsonObject: [String: Any] {
         var o: [String: Any] = [
             "name": name, "enabled": enabled, "action": action.rawValue,
-            "severity": severity.rawValue, "match": match.jsonObject,
+            "severity": severity.forRule.rawValue, "match": match.jsonObject,
         ]
         if let ruleId { o["rule_id"] = ruleId }
         return o
