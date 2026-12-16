@@ -250,7 +250,7 @@ All timestamps are Unix epoch milliseconds (i64). Byte counters are u64.
 - The daemon creates the socket under `umask 077`, then sets owner `allowed_uid` (from config, written by `make install` with `id -u`) and mode `0600`.
 - Every accepted connection is checked with **`getpeereid()`**. A uid other than `allowed_uid` (or 0) is closed right away and logged.
 - Limits: 8 concurrent clients, 1 MiB per frame, 2 s handshake timeout, per-connection request rate limit. Every request field is range-checked (`limit`, `window_secs`, filter string lengths, topic enums).
-- The daemon never runs a shell. Any later `Command` use (Phase 3 `networksetup`) uses a fixed binary path and fixed argv, with values checked against an allowlist. Nothing taken from packets is ever passed to a process.
+- The daemon never runs a shell. Any later `Command` use (Phase 4 `networksetup`) uses a fixed binary path and fixed argv, with values checked against an allowlist. Nothing taken from packets is ever passed to a process.
 
 ---
 
@@ -298,17 +298,17 @@ Each task ends with passing tests. ⚑ marks your decision or action.
 11. **daemon**: config (TOML, validated, `--check-config`), tracing (JSON to a rotating file and stderr), wiring (capture threads → analysis thread → tokio IPC), IPC server with peer-uid check, limits, subscriptions and deltas. Clean shutdown on SIGTERM / SIGINT (stop sources, `VerdictSink::clear`, remove socket). Integration test using an in-process fake `PacketSource` that replays the fixture pcaps.
 12. **SwiftUI app**: `DaemonClient` actor (NWConnection, framing, handshake, reconnect with exponential backoff up to 5 s), `FlowStore` / `AppStore` (`@Observable`, delta merging). Sidebar with all six sections (Alerts, Rules, DNS and Settings show "Coming in Phase 2/3" placeholders). **Live Flows** `Table` (icon, process, remote host, protocol, bytes, duration) with search, a protocol filter, sortable columns and a pause button. **Apps** view with a Swift Charts per-app throughput line and a top-talkers bar chart. Connection badge. Liquid Glass on the toolbar, sidebar, floating filter bar and stat cards (`GlassEffectContainer`, `.glassEffect()`, `.buttonStyle(.glass)`). Swift tests for framing and fixture decoding.
 13. **Makefile**: `build` (universal with lipo for the daemon, universal SwiftPM build for the app), `sign` (`codesign -s - --force --timestamp=none`), `install`, `uninstall`, `logs`, `status`, `test`, `schema`.
-14. **README**: what it does, requirements, build, install, the macOS "Background item added" notice and approving it in System Settings → General → Login Items & Extensions, uninstall, and a **full-removal checklist**: launchctl bootout, binary, plist, config, logs, socket, pf anchor flushed and pf reference released, `networksetup` DNS restored (Phase 3), local CA removal (Phase 4). Each item has a command to verify it is gone.
+14. **README**: what it does, requirements, build, install, the macOS "Background item added" notice and approving it in System Settings → General → Login Items & Extensions, uninstall, and a **full-removal checklist**: launchctl bootout, binary, plist, config, logs, socket, pf anchor flushed and pf reference released, `networksetup` DNS restored (Phase 4), local CA removal (Phase 5). Each item has a command to verify it is gone.
 15. **End-to-end check with you**: install, open the app, browse, confirm that flows, names and apps are correct, then uninstall and run the removal checklist.
 
-Out of Phase 1 (unchanged from your plan): JA4, rule engine, alerts, pf blocking (Phase 2), DNS resolver (Phase 3), TLS proxy (Phase 4). The `enforce-pf` crate exists in Phase 1 but only builds and does nothing at runtime.
+Out of Phase 1 (unchanged from your plan): JA4, rule engine, alerts, pf blocking (Phase 2), DNS resolver (Phase 4), TLS proxy (Phase 5). The `enforce-pf` crate exists in Phase 1 but only builds and does nothing at runtime.
 
 ---
 
 ## 7. Known limitations (stated up front)
 
 - **QUIC / HTTP/3**: the SNI is inside the encrypted Initial packet. It can be decrypted, because the Initial keys come from the public DCID, but that is Phase 2 or later. Until then, QUIC flows are named from DNS only.
-- **Encrypted DNS** (DoH / DoT, iCloud Private Relay, some browsers' secure DNS): passive capture cannot see those names. Phase 3's local resolver partly covers this.
+- **Encrypted DNS** (DoH / DoT, iCloud Private Relay, some browsers' secure DNS): passive capture cannot see those names. Phase 4's local resolver partly covers this.
 - **ECH**: when a site uses Encrypted ClientHello, the visible SNI is the outer, public name.
 - **pf blocks by IP/port, not by app or domain.** App or domain rules in Phase 2 become IP blocks resolved at runtime. That is best-effort, especially for shared CDN IPs.
 - **Ad-hoc signing**: every rebuild changes the code signature, so macOS may show the background-item notice again after each `make install`.
@@ -363,3 +363,29 @@ Goal: alert when someone is scanning this network or this Mac.
   - Alerts page: a list, a detail inspector, acknowledge and delete, and a sidebar badge.
   - Rules page: a table, an on/off toggle, an editor sheet, delete with Undo, and an enforcement status bar.
   - Live Flows context menu: "Block …" and "Alert When … Connects Here…".
+
+---
+
+## 11. Phase 3 as built (2026-12-16)
+
+Phase numbering changed when Devices was added: **Phase 3 Devices, Phase 4 DNS resolver, Phase 5 TLS proxy, Phase 6 vulnerability assessment and reports.** The earlier sections keep their original text, with their phase references updated to this list. The design is in `docs/superpowers/specs/2026-12-16-device-scanner-design.md`.
+
+- **Phase plan now.**
+  1. Phase 1: live flows and apps.
+  2. Phase 2: alerts, scan detection, rules, pf blocking.
+  3. Phase 3: Devices (below).
+  4. Phase 4: local DNS resolver.
+  5. Phase 5: optional TLS proxy.
+  6. Phase 6: vulnerability assessment and reports. Nothing in Phase 3 exploits or assesses vulnerabilities; it records configuration risks it can read safely.
+- **Scanner crate `netsec-scan`.**
+  - Target validation: private IPv4 only, an attached `en*` interface, at most a /20.
+  - ARP discovery over pcap.
+  - A rate-limited tokio TCP connect scanner (top 100 ports, or all ports of one host).
+  - Read-only probes: banner, HTTP `GET`, TLS handshake, SMB2 negotiate, RDP negotiation, Redis `PING`.
+  - Pure risk checks and an OS guess. mDNS, NetBIOS and reverse DNS give names.
+  - `unsafe` is confined to `route.rs` (sysctl and interface FFI).
+- **Daemon.** A `devices` actor owns the persistent inventory (`inventory.json`, root 0600, atomic writes) and runs one scan job at a time. A network is keyed `<cidr>@<gateway mac>`. The actor merges results, tracks each risk as `open`, `acknowledged` or `resolved`, detects new devices and new open ports, and raises alerts (`tool_id = "devices.scan"`) through the hub. If the network changes mid-scan, the scan fails with `network changed`. The daemon stopping mid-scan records the scan as `cancelled` and leaves the inventory parseable. A host that answers every port gets `answers_all_ports`, and only 256 of its ports are inspected.
+- **Configuration and flags.** A `[devices]` section (`enabled`, `max_hosts`, `rate_per_sec`, `max_in_flight`, `connect_timeout_ms`, `path`), and the flags `--no-scan` and `--inventory <path>`. Replay mode refuses scans.
+- **Protocol.** Still protocol 1, because every change is an addition: the `devices` topic, the `devices` capability, 7 client messages (`get_networks`, `start_scan`, `cancel_scan`, `get_devices`, `get_device`, `forget_device`, `rename_network`), the matching server messages, and the error codes `busy` and `unavailable`. See `docs/PROTOCOL.md`.
+- **App.** A Devices page with a network picker, scan controls and progress, a device table and an inspector showing ports, services, names, the OS guess with its evidence, and risks with their state.
+- **Known limits.** IPv6 devices are not discovered; devices behind other routers are not found; connect scans appear in the logs of the devices scanned.

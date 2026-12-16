@@ -4,11 +4,12 @@ A network security monitor for your own Mac. A Rust daemon running as root captu
 
 It needs no paid Apple Developer account: no Network Extension, no Endpoint Security, no special entitlements. Everything is signed ad hoc (`codesign -s -`).
 
-**Status: Phase 2.**
+**Status: Phase 3.**
 - Phase 1: live flows with process attribution, TLS SNI/ALPN, DNS-based names, and per-app traffic.
 - Phase 2: alerts, network scan detection, JA4 TLS fingerprints, rules that alert on or block traffic, and blocking through a pf anchor.
+- Phase 3: Devices. On demand, it finds the devices on your private Wi-Fi or Ethernet network, scans their ports and inspects the services it finds, read-only. It remembers devices and alerts on changes.
 
-The local DNS resolver is Phase 3; the optional TLS proxy is Phase 4. See [docs/PROPOSAL.md](docs/PROPOSAL.md).
+The local DNS resolver is Phase 4; the optional TLS proxy is Phase 5; vulnerability assessment and reports are Phase 6. See [docs/PROPOSAL.md](docs/PROPOSAL.md).
 
 ## How it works
 
@@ -46,11 +47,46 @@ The local DNS resolver is Phase 3; the optional TLS proxy is Phase 4. See [docs/
 | `crates/core` | OS-independent parsing, flow table, analyzers, `PacketSource` / `VerdictSink` traits |
 | `crates/capture-bpf` | `PacketSource` over libpcap (pktap, or per-interface BPF) |
 | `crates/procmap` | socket → pid → executable / bundle / code signature |
+| `crates/scan` | `netsec-scan`: the Devices scanner (target checks, ARP discovery, TCP connect scan, read-only service probes, risk checks, OS guess) |
 | `crates/enforce-pf` | `VerdictSink` over the pf anchor `com.apple/netsec`, with the reference-counted pf enable |
-| `crates/daemon` | `netsecd`: config, logging, threads, hub, rules, alerts, enforcement thread, IPC server |
+| `crates/daemon` | `netsecd`: config, logging, threads, hub, rules, alerts, enforcement thread, Devices actor and inventory, IPC server |
 | `app/` | SwiftUI app (SwiftPM). `NetsecKit` holds the protocol and client code; `NetsecApp` holds the UI |
 | `packaging/` | LaunchDaemon plist template, example config |
 | `scripts/` | app bundling, fixture capture |
+
+## Devices
+
+The Devices page scans the network this Mac is on, when you ask it to. Nothing is scanned in the background and nothing is scanned on a schedule. It is a read-only inventory tool: it finds devices and open ports, reads what the services say about themselves, and flags configurations that deserve a look. It does not try to exploit anything, and it is not a vulnerability assessment (that is Phase 6).
+
+**What it sends.**
+1. **Discovery:** ARP requests for each address in the target, at most 200 per second, in 2 rounds. The default gateway is always asked too, so the network can be identified.
+2. **Ports:** a plain TCP connect to each port. A *quick* scan checks the top 100 ports of every host. A *full* scan checks all 65,535 ports of one host. At most 256 connects are in flight, 16 per host, 500 new connects per second, with a 1.5 s connect timeout.
+3. **Inspection** of each open port, with at most 32 probes in flight, a 3 s deadline and 64 KB read per probe:
+   - a banner read (SSH, FTP, SMTP and similar);
+   - an HTTP `GET` (status, `Server`, page title, `WWW-Authenticate`, redirects, whether there is a password form);
+   - a TLS handshake that reads the version, cipher and the leaf certificate;
+   - an SMB2 negotiate (dialects, signing, SMB1);
+   - an RDP negotiation (which security the server selects);
+   - a Redis `PING`, the only command ever sent to a service.
+4. **Names:** per host, an mDNS query to the host (UDP 5353), a NetBIOS name query (UDP 137), and a reverse DNS query to this Mac's first DNS server (UDP 53).
+
+No logins are attempted and nothing is written to a service. Stored text is reduced to printable ASCII and capped (banner 1 KB, HTTP title 256 bytes, 32 certificate names, 16 mDNS services). No external program is run.
+
+**Limits and refusals.** The daemon refuses a scan unless the target:
+- is IPv4 inside `10.0.0.0/8`, `172.16.0.0/12` or `192.168.0.0/16`;
+- lies in a network attached to an `en*` interface (Wi-Fi or Ethernet) that is up and running. Public, link-local, loopback and VPN, bridge, virtual machine, AWDL and other interfaces are refused;
+- has at most 4096 addresses (a /20), or less if `devices.max_hosts` is lower;
+- for a full scan, is a single host (/32).
+
+One scan runs at a time; a second request gets `busy`. Cancel takes effect within a second. The target is checked again before each phase: if you change network mid-scan, the scan stops with `failed` and the message `network changed`, and it does not continue on the new network. A host that answers on nearly every port (a firewall or tarpit) is marked "answers all ports" and only its lowest 256 open ports are inspected.
+
+When the daemon runs with `--no-scan`, in replay mode, or with `devices.enabled = false`, scans are refused with `unavailable` ("scanning is off"), but the saved inventory stays readable.
+
+**What it looks for.** Per open port, the scanner records the service and version, and may add a risk with a severity and a suggested fix: Telnet, FTP, VNC or a database port reachable on the network, SMB1 or SMB signing not required, RDP open or without NLA, Redis without authentication, a login form over plain HTTP, and TLS certificates that are expired, self-signed or have a weak key. It also guesses the operating system from names, banners and ports, and shows the evidence for the guess.
+
+**Inventory.** The daemon remembers networks and devices in `/usr/local/etc/netsec/inventory.json` (root, mode 0600, written atomically). A corrupt file is moved aside as `inventory.bad-<timestamp>`. It keeps at most 8 networks, 4096 devices per network and the last 20 scan summaries per network. A network is identified by `<cidr>@<gateway MAC>`, or `<cidr>@<interface>` when there is no gateway, so the same office network is recognised again. Each risk is `open`, `acknowledged` or `resolved`. You can rename a network or forget a device in the app. For development, `--inventory <path>` overrides the file, and `--no-scan` refuses scans.
+
+**Alerts.** Alerts use the tool `devices.scan` and appear on the Alerts page. They are raised for risks found on a device, for a new device on a network that was scanned before (never on the first scan of a network), and for a new open port on a known device. An alert is removed when its risk is resolved by a later scan or its device is forgotten. Acknowledging the alert acknowledges the risk.
 
 ## Requirements
 
@@ -115,6 +151,7 @@ make status
 | App | `/Applications/Netsec.app` |
 | Created by the running daemon: IPC socket (owned by you, mode 0600) | `/var/run/netsecd.sock` |
 | Created by the daemon when you add a rule: rules file (root, 0600) | `/usr/local/etc/netsec/rules.json` |
+| Created by the daemon after your first device scan: device inventory (root, 0600) | `/usr/local/etc/netsec/inventory.json` |
 | Created by the daemon while block rules are installed: pf rules | anchor `com.apple/netsec` |
 | Created by the daemon while block rules are installed: pf enable token (root, 0600) | `/var/run/netsecd.pftoken` |
 
@@ -156,7 +193,7 @@ make verify-removed
 1. Stops the daemon (`launchctl bootout system/com.netsec.daemon`). A daemon that stops normally removes its pf rules and releases its pf token itself.
 2. Flushes the pf anchor `com.apple/netsec`.
 3. Releases a leftover pf token from `/var/run/netsecd.pftoken`, if one exists (`pfctl -X <token>`, only when the file holds a plain number).
-4. Deletes every path in the install table above, including the configuration, your rules and the logs.
+4. Deletes every path in the install table above, including the configuration, your rules, the device inventory and the logs.
 
 `verify-removed` checks each one and prints `netsec is fully removed.` when nothing is left.
 
@@ -176,8 +213,8 @@ If pf was off before you installed netsec, `sudo pfctl -s info` shows `Status: D
 
 Later phases make more system changes. Each phase adds them to `make uninstall` and to this checklist:
 
-- Phase 3: DNS servers changed with `networksetup`. The previous values are saved and restored on uninstall.
-- Phase 4: a local CA that you install yourself. The removal steps for it will be listed here.
+- Phase 4: DNS servers changed with `networksetup`. The previous values are saved and restored on uninstall.
+- Phase 5: a local CA that you install yourself. The removal steps for it will be listed here.
 
 One trace stays outside this list. macOS keeps a record of past background items, which you can see under Login Items & Extensions. It disappears on its own once the plist is gone. Do not reset it with `sfltool resetbtm`: that resets the records of every app.
 
@@ -205,4 +242,8 @@ One trace stays outside this list. macOS keeps a record of past background items
 - **Scan thresholds** are a trade-off. A busy router that ARPs for many hosts can look like an ARP sweep: add it to `scan.allow`.
 - **Blocking is by address.** Sites on shared CDNs share addresses with other sites, so a domain block can also block other sites on the same addresses. Learned addresses are kept until the rule is turned off, changed or deleted, up to 1024 per rule, and they are learned again after a restart.
 - **The first connection of a rule without a domain** (app or fingerprint rules) gets through: the rule matches it, then blocks the address for later connections.
+- **Devices: IPv6 is not discovered.** Discovery is ARP, so only IPv4 devices are found.
+- **Devices: other routers' networks.** Devices behind another router or in another subnet do not answer ARP and are not found. Only networks this Mac is attached to can be scanned.
+- **Devices: scans leave traces.** A TCP connect scan shows up in the logs of the devices and firewalls it touches, and a device that detects scans may report this Mac. Scan only networks you are allowed to scan.
+- **Devices: guesses.** The OS guess and the service version come from what the device says about itself and can be wrong. A device that does not answer ARP (for example one that sleeps) is shown offline until a scan finds it again.
 - **Packets pf drops never reach capture**, so blocked connection attempts do not show up as flows.

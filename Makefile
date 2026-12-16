@@ -11,6 +11,7 @@ LABEL      := com.netsec.daemon
 DAEMON_DST := /usr/local/libexec/netsecd
 CONF_DIR   := /usr/local/etc/netsec
 CONF       := $(CONF_DIR)/netsecd.toml
+INVENTORY  := $(CONF_DIR)/inventory.json
 PLIST      := /Library/LaunchDaemons/$(LABEL).plist
 LOG_DIR    := /var/log/netsec
 SOCKET     := /var/run/netsecd.sock
@@ -162,6 +163,8 @@ verify-removed: ## Check that nothing netsec installed is left behind
 status: ## Show whether the daemon is loaded and running
 	@launchctl print system/$(LABEL) 2>/dev/null | grep -E '^\s*(state|pid|last exit code|program)\b' || echo "$(LABEL) is not loaded"
 	@ls -l $(SOCKET) 2>/dev/null || echo "no socket at $(SOCKET)"
+	@if [ -f $(INVENTORY) ]; then echo "devices: inventory present ($(INVENTORY))"; \
+	else echo "devices: no inventory yet ($(INVENTORY))"; fi
 	@if [ -f $(PF_TOKEN) ]; then echo "pf: netsec holds an enable reference (block rules installed)"; \
 	else echo "pf: netsec holds no enable reference"; fi
 	@echo "pf rules in $(PF_ANCHOR):"; sudo -n pfctl -a $(PF_ANCHOR) -s rules 2>/dev/null || echo "  (needs sudo: sudo pfctl -a $(PF_ANCHOR) -s rules)"

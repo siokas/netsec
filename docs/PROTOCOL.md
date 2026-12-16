@@ -14,7 +14,7 @@ The first frame in each direction must be:
 
 ```json
 → {"type":"hello","protocol":1,"encodings":["json"],"client":"NetsecApp/0.1.0"}
-← {"type":"welcome","protocol":1,"encoding":"json","daemon":"0.1.0","capabilities":["flows","apps","dns","tools","findings","rules"]}
+← {"type":"welcome","protocol":1,"encoding":"json","daemon":"0.1.0","capabilities":["flows","apps","dns","tools","findings","rules","devices"]}
 ```
 
 The client has 2 seconds. If the protocol version or encoding is not supported, the daemon sends an `error` (`unsupported_protocol` or `unsupported_encoding`) and closes the connection.
@@ -25,7 +25,7 @@ Every message is a JSON object with a `type`. Requests may carry an `id`, which 
 
 | Client → daemon | Notes |
 |---|---|
-| `subscribe` / `unsubscribe` `{topics}` | topics: `flows`, `apps`, `dns`, `status`, `findings`, `rules`. Subscribing sends a snapshot first, then deltas |
+| `subscribe` / `unsubscribe` `{topics}` | topics: `flows`, `apps`, `dns`, `status`, `findings`, `rules`, `devices`. Subscribing sends a snapshot first, then deltas |
 | `get_flows` `{limit 1..5000, filter?}` | filter: `text` (≤128 chars), `proto`, `active_only` |
 | `get_apps` `{window_secs 60..86400}` | the series covers at most the last hour |
 | `get_dns` `{limit 1..5000, since_ms?}` | |
@@ -35,6 +35,13 @@ Every message is a JSON object with a `type`. Requests may carry an `id`, which 
 | `get_rules` | replies `rules` |
 | `save_rule` `{rule: RuleSpec}` | without `rule.rule_id` creates a rule, with one replaces it; replies `rule_saved` or `error` (`invalid_request`, `not_found`, `limit_reached`) |
 | `delete_rule` `{rule_id}` | replies `ok` or `error` `not_found` |
+| `get_networks` | replies `networks_snapshot` |
+| `start_scan` `{target, interface, profile}` | `target` is an IPv4 CIDR, `interface` an interface name, `profile` is `quick` (top 100 ports of every host) or `full` (all ports; the target must be a /32). Replies `scan_started`, or `error`: `invalid_request` (not private IPv4, not an attached `en*` interface, wider than the limit, bad profile), `busy` (a scan is running) or `unavailable` (scans are off) |
+| `cancel_scan` `{scan_id}` | replies `ok`, also when that scan is not running; `error` `unavailable` when scans are off |
+| `get_devices` `{network}` | replies `devices_snapshot`, or `error` `not_found` |
+| `get_device` `{network, mac}` | replies `device`, or `error` `not_found`. `mac` is the device id: a lowercase colon-hex MAC, or `ip:<address>` for a device without one |
+| `forget_device` `{network, mac}` | removes the device and its alerts; replies `ok` or `error` `not_found` |
+| `rename_network` `{network, name}` | `name` is 1 to 32 printable characters; replies `ok` or `error` `not_found` |
 
 | Daemon → client | When |
 |---|---|
@@ -47,14 +54,34 @@ Every message is a JSON object with a `type`. Requests may carry an `id`, which 
 | `findings_snapshot` | on subscribe to `findings`, on `get_findings` |
 | `findings_changed` `{acknowledged, removed}` | when any client acknowledges or deletes alerts |
 | `rules` `{rules, enforcement}` | on subscribe to `rules`, on `get_rules`, when rules, their counters or the enforcement state change |
+| `networks_snapshot` `{networks, active_scan?}` | on subscribe to `devices`, on `get_networks`. `active_scan` is the scan in progress, so a client that reconnects mid-scan sees it |
+| `scan_started` `{scan}` | reply to `start_scan` |
+| `scan_progress` `{scan_id, phase, done, total, hosts_up, open_ports}` | during a scan, at most 4 times a second. `phase` is `discovery`, `ports` or `inspection` |
+| `device_updated` `{network, device}` | as each host's inspection finishes |
+| `scan_finished` `{scan, network}` | when a scan ends. `scan.status` is `completed`, `cancelled` or `failed`; a failed scan has a `message` such as `network changed` |
+| `devices_snapshot` `{network, devices}` | reply to `get_devices` |
+| `device` `{network, device}` | reply to `get_device` |
 | `rule_saved`, `ok` | replies |
 | `tools`, `pong`, `error {code, message}` | |
 
+### Devices
+
+The `devices` topic carries scan progress and device changes. Subscribing sends `networks_snapshot`; the client then asks `get_devices` for the network it shows. Scan messages are pushed to every client subscribed to `devices`.
+
+- `ScanNetwork` (in `networks_snapshot`): `key` (`<cidr>@<gateway mac>`, or `<cidr>@<interface>`), `name`, `iface`, `kind` (`wifi` or `ethernet`), `cidr`, `address`, `hosts`, `attached`, `devices`, `open_risks` and `last_scan`.
+- `ScanSummary`: `scan_id`, `target`, `profile`, `started_ms`, `finished_ms?`, `status` (`running`, `completed`, `cancelled`, `failed`), `message?`, `hosts_up`, `open_ports`.
+- `DeviceSummary` (a table row): `mac`, `ip`, `name?`, `os_guess?`, `open_ports`, `top_risk?`, `online`, `first_seen_ms`, `last_seen_ms`, `is_self` and `answers_all_ports`. `answers_all_ports` is true when more than 256 ports answered (a firewall or trap that answers every port); only the lowest 256 were inspected. It is omitted when false.
+- `DeviceDetail` (in `device`): `summary`, `names` (`mdns`, `netbios`, `workgroup`, `rdns`, `services`, `model`), `os_evidence`, `ports`, `risks` and `answers_all_ports`. Each `PortDetail` has `port`, `service`, `version?`, `banner?` and, when found, `http`, `tls`, `smb`, `rdp` and `redis` results. Each `DeviceRisk` has `check_id`, `port?`, `severity`, `title`, `evidence`, `remediation`, `state` (`open`, `acknowledged`, `resolved`) and first and last seen times.
+- Large replies are shortened to fit in one frame. A `device` loses banners first, then certificate names, then its highest ports and risks. A `devices_snapshot` shortens long `open_ports` lists, then drops devices from the end.
+
+Error codes added with Devices: `busy` (another scan is running) and `unavailable` (the feature is off: `--no-scan`, replay mode or `devices.enabled = false`; the message is `scanning is off`). Reading the inventory still works then.
+
 ### Alerts (`finding`)
 
-`tool_id` names the source: `scan.detect` or `rules`. `title` and `detail` are ready to show. `data` holds tool-specific fields:
+`tool_id` names the source: `scan.detect`, `rules` or `devices.scan`. `title` and `detail` are ready to show. `data` holds tool-specific fields:
 
 - `scan.detect`: `kind` (`port_scan`, `host_sweep`, `arp_sweep`, `ping_sweep`), `source_ip`, `source_mac`, `count`, `window_secs`, `probe_types` (`syn`, `fin`, `null`, `xmas`, `udp`) and `sample` (`target` and `ports`, or `targets`).
+- `devices.scan`: `network`, `mac`, `ip`, `check_id`, `port`, `evidence` and `remediation`. The alert key is `device:<network>:<mac>:<check_id>[:<port>]`. `check_id` is a risk (for example `telnet.open`, `smb.v1`, `tls.expired`) or a change (`change.new_device`, `change.new_port`).
 - `rules`: `rule_name`, `action`, `enforced`, `host`, `remote_ip`, `remote_port`, `proto` and `target` (the pf target). A block that came from a DNS answer has `addresses` and `source: "dns"` instead.
 
 ### Rules
