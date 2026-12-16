@@ -270,6 +270,21 @@ async fn probe_redis(ip: IpAddr, port: u16) -> Option<RedisAuth> {
     parse_redis(&exchange(ip, port, &redis_request()).await)
 }
 
+/// Read-only re-probe for the assessment checks: send `request` on a fresh connection and
+/// return the (capped, deadline-bounded) reply. Empty on any failure.
+pub async fn reprobe_exchange(ip: IpAddr, port: u16, request: &[u8]) -> Vec<u8> {
+    exchange(ip, port, request).await
+}
+
+/// Read-only re-probe: connect, send nothing, read the server-first banner (same deadlines
+/// and caps as [`inspect_port`]). Empty on any failure.
+pub async fn reprobe_banner(ip: IpAddr, port: u16) -> Vec<u8> {
+    let Some(mut s) = connect(ip, port, PROBE_DEADLINE).await else {
+        return Vec::new();
+    };
+    read_until(&mut s, BANNER_MAX, BANNER_WAIT, Some(IDLE)).await
+}
+
 /// Inspect one open TCP port, read-only (spec 7.3), following [`plan`].
 pub async fn inspect_port(ip: IpAddr, port: u16) -> PortInfo {
     inspect(ip, port, port).await

@@ -1384,6 +1384,7 @@ dependencies = [
 name = "netsec-assess"
 version = "0.1.0"
 dependencies = [
+ "futures",
  "netsec-proto",
  "netsec-scan",
  "reqwest",
