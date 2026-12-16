@@ -188,3 +188,38 @@ fn device_keys_and_names_are_strict() {
         .validate()
         .unwrap();
 }
+
+#[test]
+fn set_resolver_rejects_unknown_fields() {
+    assert!(parse(r#"{"type":"set_resolver","enabled":true,"x":1}"#).is_err());
+    assert!(parse(r#"{"type":"get_resolver","x":1}"#).is_err());
+    let m = parse(r#"{"type":"set_resolver","id":3,"enabled":true}"#).unwrap();
+    assert_eq!(m.id(), Some(3));
+    assert!(m.validate().is_ok());
+    assert!(
+        parse(r#"{"type":"get_resolver"}"#)
+            .unwrap()
+            .validate()
+            .is_ok()
+    );
+}
+
+#[test]
+fn resolver_status_round_trips() {
+    use netsec_proto::v1::{Endpoint, ResolverStatus, ServerMessage};
+    let m = ServerMessage::ResolverStatus(ResolverStatus {
+        id: Some(1),
+        allowed: true,
+        enabled: true,
+        active: false,
+        upstream: vec![Endpoint {
+            ip: "192.168.1.1".into(),
+            port: 53,
+        }],
+        message: Some("no DNS servers on this network".into()),
+        since_ms: Some(5),
+    });
+    let s = serde_json::to_string(&m).unwrap();
+    assert!(s.contains(r#""type":"resolver_status""#));
+    assert_eq!(serde_json::from_str::<ServerMessage>(&s).unwrap(), m);
+}

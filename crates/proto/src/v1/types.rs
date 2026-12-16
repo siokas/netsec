@@ -171,6 +171,31 @@ pub struct DnsEvent {
     pub server: Endpoint,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app: Option<AppRef>,
+    /// Where the event came from; absent on older daemons (capture).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<DnsSource>,
+    /// Resolver events only: a later event with the same `seq` replaces the earlier one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
+    /// The upstream server that answered (resolver events).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream: Option<Endpoint>,
+    /// Id of the block rule that matched (resolver events).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked_by: Option<u64>,
+    /// With `blocked_by`: whether the block was actually enforced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enforced: Option<bool>,
+    /// Time from query to reply (resolver events).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DnsSource {
+    Capture,
+    Resolver,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

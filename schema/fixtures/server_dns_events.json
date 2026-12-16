@@ -13,6 +13,47 @@
         "ip": "192.168.1.1",
         "port": 53
       }
+    },
+    {
+      "ts_ms": 1765823000900,
+      "query": "ads.example.net",
+      "qtype": "A",
+      "rcode": "NXDomain",
+      "answers": [],
+      "server": {
+        "ip": "127.0.0.1",
+        "port": 53
+      },
+      "app": {
+        "pid": 412,
+        "name": "Safari",
+        "exe_path": "/Applications/Safari.app/Contents/MacOS/Safari",
+        "bundle_path": "/Applications/Safari.app",
+        "signing": {
+          "status": "valid",
+          "signing_id": "com.apple.Safari",
+          "platform_binary": true
+        },
+        "details": {
+          "ppid": 1,
+          "parent_name": "launchd",
+          "uid": 501,
+          "user": "alex",
+          "start_ms": 1765800000000,
+          "args": [
+            "/Applications/Safari.app/Contents/MacOS/Safari"
+          ]
+        }
+      },
+      "source": "resolver",
+      "seq": 17,
+      "upstream": {
+        "ip": "192.168.1.1",
+        "port": 53
+      },
+      "blocked_by": 3,
+      "enforced": true,
+      "duration_ms": 2
     }
   ]
 }

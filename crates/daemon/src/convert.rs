@@ -142,6 +142,12 @@ pub fn dns(r: &DnsRecord) -> p::DnsEvent {
             .collect(),
         server: endpoint(r.server),
         app: None,
+        source: None,
+        seq: None,
+        upstream: None,
+        blocked_by: None,
+        enforced: None,
+        duration_ms: None,
     }
 }
 

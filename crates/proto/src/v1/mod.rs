@@ -44,6 +44,8 @@ pub enum ClientMessage {
     GetDevice(DeviceRef),
     ForgetDevice(DeviceRef),
     RenameNetwork(RenameNetwork),
+    SetResolver(SetResolver),
+    GetResolver(Simple),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -60,6 +62,15 @@ pub struct Hello {
 pub struct Simple {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<u64>,
+}
+
+/// Turn the local DNS resolver on or off (the user's choice, saved by the daemon).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetResolver {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub enabled: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -237,6 +248,7 @@ pub enum ServerMessage {
     AppsSnapshot(AppsSnapshot),
     AppsDelta(AppsDelta),
     DnsEvents(DnsEvents),
+    ResolverStatus(ResolverStatus),
     Finding(Finding),
     FindingsSnapshot(FindingsSnapshot),
     FindingsChanged(FindingsChanged),
@@ -344,6 +356,26 @@ pub struct DnsEvents {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<u64>,
     pub events: Vec<DnsEvent>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ResolverStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    /// False when the resolver cannot run at all (`--no-dns`, `allowed = false`, replay).
+    pub allowed: bool,
+    /// The user's choice.
+    pub enabled: bool,
+    /// The override is in place and the resolver is answering.
+    pub active: bool,
+    /// The network's own DNS servers the resolver forwards to.
+    pub upstream: Vec<Endpoint>,
+    /// Why the resolver is off or degraded, when it is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// When `active` last changed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_ms: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -477,6 +509,8 @@ impl ClientMessage {
             Self::GetDevices(m) => m.id,
             Self::GetDevice(m) | Self::ForgetDevice(m) => m.id,
             Self::RenameNetwork(m) => m.id,
+            Self::SetResolver(m) => m.id,
+            Self::GetResolver(m) => m.id,
         }
     }
 }

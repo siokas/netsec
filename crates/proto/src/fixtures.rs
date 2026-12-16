@@ -21,7 +21,9 @@ fn safari() -> AppRef {
             uid: 501,
             user: Some("alex".into()),
             start_ms: 1_765_800_000_000,
-            args: Some(vec!["/Applications/Safari.app/Contents/MacOS/Safari".into()]),
+            args: Some(vec![
+                "/Applications/Safari.app/Contents/MacOS/Safari".into(),
+            ]),
         }),
     }
 }
@@ -413,6 +415,17 @@ pub fn client_messages() -> Vec<(&'static str, ClientMessage)> {
             }),
         ),
         (
+            "client_set_resolver",
+            ClientMessage::SetResolver(SetResolver {
+                id: Some(28),
+                enabled: true,
+            }),
+        ),
+        (
+            "client_get_resolver",
+            ClientMessage::GetResolver(Simple { id: Some(29) }),
+        ),
+        (
             "client_rename_network",
             ClientMessage::RenameNetwork(RenameNetwork {
                 id: Some(26),
@@ -520,18 +533,62 @@ pub fn server_messages() -> Vec<(&'static str, ServerMessage)> {
             "server_dns_events",
             ServerMessage::DnsEvents(DnsEvents {
                 id: None,
-                events: vec![DnsEvent {
-                    ts_ms: 1_765_823_000_001,
-                    query: "www.example.com".into(),
-                    qtype: "A".into(),
-                    rcode: "NoError".into(),
-                    answers: vec!["93.184.215.14".into()],
-                    server: Endpoint {
-                        ip: "192.168.1.1".into(),
-                        port: 53,
+                events: vec![
+                    DnsEvent {
+                        ts_ms: 1_765_823_000_001,
+                        query: "www.example.com".into(),
+                        qtype: "A".into(),
+                        rcode: "NoError".into(),
+                        answers: vec!["93.184.215.14".into()],
+                        server: Endpoint {
+                            ip: "192.168.1.1".into(),
+                            port: 53,
+                        },
+                        app: None,
+                        source: None,
+                        seq: None,
+                        upstream: None,
+                        blocked_by: None,
+                        enforced: None,
+                        duration_ms: None,
                     },
-                    app: None,
+                    DnsEvent {
+                        ts_ms: 1_765_823_000_900,
+                        query: "ads.example.net".into(),
+                        qtype: "A".into(),
+                        rcode: "NXDomain".into(),
+                        answers: vec![],
+                        server: Endpoint {
+                            ip: "127.0.0.1".into(),
+                            port: 53,
+                        },
+                        app: Some(safari()),
+                        source: Some(DnsSource::Resolver),
+                        seq: Some(17),
+                        upstream: Some(Endpoint {
+                            ip: "192.168.1.1".into(),
+                            port: 53,
+                        }),
+                        blocked_by: Some(3),
+                        enforced: Some(true),
+                        duration_ms: Some(2),
+                    },
+                ],
+            }),
+        ),
+        (
+            "server_resolver_status",
+            ServerMessage::ResolverStatus(ResolverStatus {
+                id: Some(30),
+                allowed: true,
+                enabled: true,
+                active: true,
+                upstream: vec![Endpoint {
+                    ip: "192.168.1.1".into(),
+                    port: 53,
                 }],
+                message: None,
+                since_ms: Some(1_765_823_000_000),
             }),
         ),
         (

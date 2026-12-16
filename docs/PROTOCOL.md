@@ -42,13 +42,16 @@ Every message is a JSON object with a `type`. Requests may carry an `id`, which 
 | `get_device` `{network, mac}` | replies `device`, or `error` `not_found`. `mac` is the device id: a lowercase colon-hex MAC, or `ip:<address>` for a device without one |
 | `forget_device` `{network, mac}` | removes the device and its alerts; replies `ok` or `error` `not_found` |
 | `rename_network` `{network, name}` | `name` is 1 to 32 printable characters; replies `ok` or `error` `not_found` |
+| `set_resolver` `{enabled}` | turns the local DNS resolver on or off and saves the choice; replies `resolver_status`, or `error` `unavailable` (see Resolver) |
+| `get_resolver` | replies `resolver_status` |
 
 | Daemon → client | When |
 |---|---|
 | `flows_snapshot` | on subscribe, on `get_flows`, after the client lagged |
 | `flows_delta` `{seq, upserts, closed}` | every 250 ms when something changed. Closed flows stay in `upserts` with `state: "closed"` for 10 s, then their ids appear in `closed` |
 | `apps_snapshot` / `apps_delta` | on subscribe / every 1 s for apps that changed |
-| `dns_events` | with each batch of DNS answers |
+| `dns_events` | with each batch of DNS answers, captured or answered by the resolver |
+| `resolver_status` `{allowed, enabled, active, upstream, message?, since_ms?}` | reply to `set_resolver` and `get_resolver`; pushed on the `status` topic on every change and in its snapshot |
 | `status` | every 2 s |
 | `finding` | an alert, new or updated (same `finding_id`, higher `count` and `last_ts_ms`) |
 | `findings_snapshot` | on subscribe to `findings`, on `get_findings` |
@@ -75,6 +78,29 @@ The `devices` topic carries scan progress and device changes. Subscribing sends 
 - Large replies are shortened to fit in one frame. A `device` loses banners first, then certificate names, then its highest ports and risks. A `devices_snapshot` shortens long `open_ports` lists, then drops devices from the end.
 
 Error codes added with Devices: `busy` (another scan is running) and `unavailable` (the feature is off: `--no-scan`, replay mode or `devices.enabled = false`; the message is `scanning is off`). Reading the inventory still works then.
+
+### Resolver
+
+The daemon can run a local DNS resolver that the Mac uses through a temporary override. It is off until the user turns it on with `set_resolver`. The capability string is `resolver`; clients check `welcome.capabilities` for it.
+
+`resolver_status` fields:
+- `allowed`: false when the resolver cannot run at all.
+- `enabled`: the user's choice.
+- `active`: the override is in place and the resolver is answering. `since_ms` is when `active` last changed.
+- `upstream`: the network's own DNS servers the resolver forwards to (`{ip, port}`); empty when the network has none.
+- `message`: why the resolver is off or degraded, for example `no DNS servers on this network`.
+
+`error` `unavailable` is the reply to `set_resolver` when `allowed` is false: `--no-dns`, `[dns] allowed = false` or replay mode. `get_resolver` still works then and reports `allowed: false`.
+
+`DnsEvent` fields added for the resolver, all optional and omitted when absent:
+- `source`: `capture` or `resolver`. Absent means `capture`.
+- `seq`: resolver events only. A later event with the same `seq` replaces the earlier one; the daemon sends one again when the app that made the query is identified.
+- `upstream`: the server that answered.
+- `blocked_by`: id of the block rule that matched. The answer is `NXDomain` and no upstream was asked.
+- `enforced`: with `blocked_by`, false when blocking is off and the query was forwarded anyway.
+- `duration_ms`: time from query to reply.
+
+For resolver events `server` is `{ip: "127.0.0.1", port: 53}`.
 
 ### Alerts (`finding`)
 

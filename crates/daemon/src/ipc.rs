@@ -483,5 +483,13 @@ async fn handle(
         | ClientMessage::GetDevice(_)
         | ClientMessage::ForgetDevice(_)
         | ClientMessage::RenameNetwork(_)) => send_msg(conn, &devices.call(m).await).await,
+        // Task 5 replaces this with the resolver actor.
+        ClientMessage::SetResolver(_) | ClientMessage::GetResolver(_) => {
+            send_msg(
+                conn,
+                &error(id, ErrorCode::Unavailable, "resolver not built yet"),
+            )
+            .await
+        }
     }
 }

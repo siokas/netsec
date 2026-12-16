@@ -800,6 +800,54 @@
             "network",
             "name"
           ]
+        },
+        {
+          "description": "Turn the local DNS resolver on or off (the user's choice, saved by the daemon).",
+          "type": "object",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "set_resolver"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "enabled"
+          ]
+        },
+        {
+          "description": "A request with no parameters besides the optional correlation id.",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "get_resolver"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
         }
       ]
     },
@@ -1157,6 +1205,31 @@
             }
           ]
         },
+        "blocked_by": {
+          "description": "Id of the block rule that matched (resolver events).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "duration_ms": {
+          "description": "Time from query to reply (resolver events).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "enforced": {
+          "description": "With `blocked_by`: whether the block was actually enforced.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "qtype": {
           "type": "string"
         },
@@ -1166,12 +1239,43 @@
         "rcode": {
           "type": "string"
         },
+        "seq": {
+          "description": "Resolver events only: a later event with the same `seq` replaces the earlier one.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
         "server": {
           "$ref": "#/$defs/Endpoint"
+        },
+        "source": {
+          "description": "Where the event came from; absent on older daemons (capture).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DnsSource"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "ts_ms": {
           "type": "integer",
           "format": "int64"
+        },
+        "upstream": {
+          "description": "The upstream server that answered (resolver events).",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Endpoint"
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
@@ -1203,6 +1307,13 @@
       },
       "required": [
         "events"
+      ]
+    },
+    "DnsSource": {
+      "type": "string",
+      "enum": [
+        "capture",
+        "resolver"
       ]
     },
     "Endpoint": {
@@ -2003,6 +2114,59 @@
         "source"
       ]
     },
+    "ResolverStatus": {
+      "type": "object",
+      "properties": {
+        "active": {
+          "description": "The override is in place and the resolver is answering.",
+          "type": "boolean"
+        },
+        "allowed": {
+          "description": "False when the resolver cannot run at all (`--no-dns`, `allowed = false`, replay).",
+          "type": "boolean"
+        },
+        "enabled": {
+          "description": "The user's choice.",
+          "type": "boolean"
+        },
+        "id": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "message": {
+          "description": "Why the resolver is off or degraded, when it is.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "since_ms": {
+          "description": "When `active` last changed.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "upstream": {
+          "description": "The network's own DNS servers the resolver forwards to.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Endpoint"
+          }
+        }
+      },
+      "required": [
+        "allowed",
+        "enabled",
+        "active",
+        "upstream"
+      ]
+    },
     "Rule": {
       "description": "A stored rule with its runtime counters.",
       "type": "object",
@@ -2551,6 +2715,19 @@
             }
           },
           "$ref": "#/$defs/DnsEvents",
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "resolver_status"
+            }
+          },
+          "$ref": "#/$defs/ResolverStatus",
           "required": [
             "type"
           ]

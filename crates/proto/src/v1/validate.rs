@@ -141,6 +141,8 @@ impl ClientMessage {
             | Self::GetNetworks(_)
             | Self::CancelScan(_)
             | Self::GetRules(_)
+            | Self::SetResolver(_)
+            | Self::GetResolver(_)
             | Self::GetStatus(_)
             | Self::GetTools(_)
             | Self::Ping(_) => {}
