@@ -127,7 +127,7 @@ install: require-root ## Install daemon, LaunchDaemon, config and app; start the
 	install -m 755 -o root -g wheel $(BUILD)/netsecd $(DAEMON_DST)
 	@if [ -f $(CONF) ]; then echo "keeping existing $(CONF)"; else \
 		sed "s/^allowed_uid = .*/allowed_uid = $$SUDO_UID/" packaging/netsecd.toml.example > $(CONF); \
-		chown root:wheel $(CONF); chmod 644 $(CONF); echo "wrote $(CONF) (allowed_uid = $$SUDO_UID)"; fi
+		chown root:wheel $(CONF); chmod 600 $(CONF); echo "wrote $(CONF) (allowed_uid = $$SUDO_UID)"; fi
 	$(DAEMON_DST) --config $(CONF) --check-config
 	sed -e "s|@DAEMON@|$(DAEMON_DST)|" -e "s|@CONFIG@|$(CONF)|" packaging/$(LABEL).plist.in > $(PLIST)
 	chown root:wheel $(PLIST); chmod 644 $(PLIST)

@@ -92,6 +92,8 @@ audit_path = "/usr/local/var/netsec/assess-audit.log"
 rate_per_sec = 20          # re-probes per second (1..=500)
 max_in_flight = 64         # 1..=256
 connect_timeout_ms = 3000  # 200..=10000
-# Optional NVD API key: raises the CVE update rate. A credential: never
-# logged and never shown by the daemon. Leave unset to update without one.
+# Optional NVD API key: raises the CVE update rate. A credential: the daemon
+# does not log or show it, but a key kept here is only as protected as this
+# file. The installed file is root-only (0600). Prefer entering the key on the
+# app's Assessment page (sent once, never stored). Leave unset to update without one.
 # nvd_api_key = ""
