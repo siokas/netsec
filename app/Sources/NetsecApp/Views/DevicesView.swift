@@ -408,6 +408,18 @@ struct DevicesView: View {
                     .disabled(!availability.canScan)
                     .help(availability.help)
             }
+        } else if let n = network, loaded != nil, let s = n.lastScan,
+                  s.status == "failed" || s.status == "cancelled" {
+            // A scan that stopped early records no devices: say so, instead of "no devices".
+            ContentUnavailableView {
+                Label("Scan Didn’t Finish", systemImage: "exclamationmark.triangle")
+            } description: {
+                Text(ScanText.outcome(s) + ". No devices were recorded.")
+            } actions: {
+                Button("Scan Again") { scanNetwork() }
+                    .disabled(!availability.canScan)
+                    .help(availability.help)
+            }
         } else if let n = network, loaded != nil {
             ContentUnavailableView("No Devices", systemImage: "desktopcomputer",
                                    description: Text(n.attached

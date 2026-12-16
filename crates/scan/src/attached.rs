@@ -8,11 +8,18 @@ use crate::target::{Attached, IfaceKind, Ipv4Net, iface_allowed, is_private};
 
 /// Allowed attached networks, from the live pcap device list. Empty when listing fails.
 pub fn attached_networks() -> Vec<Attached> {
+    try_attached_networks().unwrap_or_default()
+}
+
+/// Like [`attached_networks`], but `None` when the list could not be read at all (for
+/// example, the process is briefly out of file descriptors during a scan). That says nothing
+/// about the network, unlike an empty list.
+pub fn try_attached_networks() -> Option<Vec<Attached>> {
     match pcap::Device::list() {
-        Ok(devs) => from_devices(&devs),
+        Ok(devs) => Some(from_devices(&devs)),
         Err(e) => {
             tracing::warn!("listing network devices failed: {e}");
-            Vec::new()
+            None
         }
     }
 }

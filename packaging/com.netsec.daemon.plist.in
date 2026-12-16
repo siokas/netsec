@@ -25,5 +25,12 @@
     <string>/var/log/netsec/netsecd.stderr.log</string>
     <key>ExitTimeOut</key>
     <integer>10</integer>
+    <!-- A device scan keeps up to 256 connections open at once (devices.max_in_flight), on
+         top of captures, clients and files. launchd's default of 256 open files is too few. -->
+    <key>SoftResourceLimits</key>
+    <dict>
+        <key>NumberOfFiles</key>
+        <integer>4096</integer>
+    </dict>
 </dict>
 </plist>

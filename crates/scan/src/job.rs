@@ -37,6 +37,8 @@ const INSPECT_PORTS_MAX: usize = 256;
 const TARPIT_TOP100: usize = 90;
 /// How often the network is checked again while a phase runs.
 const RECHECK_EVERY: Duration = Duration::from_secs(1);
+/// Network checks in a row whose interface list could not be read before the job stops.
+const UNREADABLE_CHECKS: usize = 4;
 /// At most 4 progress events per second.
 const PROGRESS_EVERY: Duration = Duration::from_millis(250);
 const NETWORK_CHANGED: &str = "network changed";
@@ -249,6 +251,11 @@ pub enum JobStatus {
 /// What the job needs from the system. Tests replace it with fixed loopback hosts.
 pub trait Env: Send + Sync {
     fn attached(&self) -> Vec<Attached>;
+    /// The attached networks, or `None` when they could not be read at all. A running job
+    /// treats `None` as "unknown" for a few checks instead of as a network change.
+    fn attached_listing(&self) -> Option<Vec<Attached>> {
+        Some(self.attached())
+    }
     fn discover<'a>(
         &'a self,
         att: &'a Attached,
@@ -265,6 +272,10 @@ pub struct SystemEnv;
 impl Env for SystemEnv {
     fn attached(&self) -> Vec<Attached> {
         crate::attached::attached_networks()
+    }
+
+    fn attached_listing(&self) -> Option<Vec<Attached>> {
+        crate::attached::try_attached_networks()
     }
 
     fn discover<'a>(
@@ -511,12 +522,29 @@ async fn phases(
         .ok_or_else(network_changed)?;
     let start_gateway = env.gateway(iface);
     let start_addr = first.addr;
+    // A listing that cannot be read at all (not an empty one) is "unknown": it is tolerated
+    // for up to UNREADABLE_CHECKS checks in a row, keeping the last known network.
+    let unreadable = AtomicUsize::new(0);
+    let last_good = std::sync::Mutex::new(first.clone());
     let check = move || -> Result<Attached, JobStatus> {
+        let Some(listing) = env.attached_listing() else {
+            if unreadable.fetch_add(1, Ordering::SeqCst) + 1 >= UNREADABLE_CHECKS {
+                return Err(network_changed());
+            }
+            return Ok(last_good
+                .lock()
+                .map(|a| a.clone())
+                .unwrap_or_else(|p| p.into_inner().clone()));
+        };
+        unreadable.store(0, Ordering::SeqCst);
         let att = cfg
-            .validate(target, iface, &env.attached())
+            .validate(target, iface, &listing)
             .ok_or_else(network_changed)?;
         if att.addr != start_addr || env.gateway(iface) != start_gateway {
             return Err(network_changed());
+        }
+        if let Ok(mut g) = last_good.lock() {
+            *g = att.clone();
         }
         Ok(att)
     };
@@ -776,6 +804,8 @@ mod tests {
         vanish_after_discovery: bool,
         /// `attached()` returns nothing from this call on (1-based).
         vanish_from_call: Option<usize>,
+        /// `attached_listing` calls (1-based) whose interface list cannot be read.
+        unreadable: Option<std::ops::Range<usize>>,
         attached_calls: AtomicUsize,
         discovered: AtomicBool,
         /// Addresses that answer ARP, if asked.
@@ -802,6 +832,7 @@ mod tests {
                 gateway: Some(LO),
                 vanish_after_discovery: false,
                 vanish_from_call: None,
+                unreadable: None,
                 attached_calls: AtomicUsize::new(0),
                 discovered: AtomicBool::new(false),
                 answer: vec![(LO, LO_MAC)],
@@ -828,6 +859,15 @@ mod tests {
             } else {
                 vec![self.att.clone()]
             }
+        }
+
+        fn attached_listing(&self) -> Option<Vec<Attached>> {
+            let next = self.attached_calls.load(Ordering::SeqCst) + 1;
+            if self.unreadable.as_ref().is_some_and(|r| r.contains(&next)) {
+                self.attached_calls.fetch_add(1, Ordering::SeqCst);
+                return None;
+            }
+            Some(self.attached())
         }
 
         fn discover<'a>(
@@ -1446,6 +1486,31 @@ mod tests {
         assert!(env.attached_calls.load(Ordering::SeqCst) >= 3);
         assert!(hosts(&events).is_empty(), "{events:?}");
         assert!(!phases(&events).contains(&Phase::Inspection), "{events:?}");
+    }
+
+    #[tokio::test]
+    async fn unreadable_interface_list_for_a_moment_is_not_a_network_change() {
+        // While a scan holds many sockets, listing the interfaces can briefly fail ("Too many
+        // open files"). That says nothing about the network: the scan goes on.
+        let cfg = slow_ports_cfg().await;
+        let mut env = TestEnv::new();
+        // Calls 1 and 2 come before discovery and ports; 3 and 4 are checks during ports.
+        env.unreadable = Some(3..5);
+        let (out, _events) = run_collect(&env, "127.0.0.1/32", Profile::Quick, &cfg).await;
+        assert_eq!(out.status, JobStatus::Completed, "{out:?}");
+        assert!(env.attached_calls.load(Ordering::SeqCst) >= 5);
+    }
+
+    #[tokio::test]
+    async fn interface_list_that_stays_unreadable_stops_the_scan() {
+        let mut cfg = slow_ports_cfg().await;
+        // Long enough (about 10 s) that the ports phase cannot finish first.
+        cfg.limits.rate_per_sec = 2;
+        let mut env = TestEnv::new();
+        env.unreadable = Some(3..usize::MAX);
+        let (out, events) = run_collect(&env, "127.0.0.1/32", Profile::Quick, &cfg).await;
+        assert_eq!(out.status, JobStatus::Failed("network changed".into()));
+        assert!(hosts(&events).is_empty(), "{events:?}");
     }
 
     #[tokio::test]

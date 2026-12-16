@@ -125,6 +125,9 @@ install: require-root ## Install daemon, LaunchDaemon, config and app; start the
 	chown root:wheel $(PLIST); chmod 644 $(PLIST)
 	plutil -lint $(PLIST)
 	-launchctl bootout system/$(LABEL) 2>/dev/null
+	@# bootout returns before the old job is gone; bootstrapping too early fails with error 5.
+	@for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do \
+		launchctl print system/$(LABEL) >/dev/null 2>&1 || break; sleep 0.5; done
 	launchctl bootstrap system $(PLIST)
 	rm -rf $(APP_DST)
 	ditto $(BUILD)/Netsec.app $(APP_DST)
