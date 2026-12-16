@@ -142,7 +142,7 @@ struct DNSView: View {
     private var summary: some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(summaryLine).monospacedDigit()
-            if let m = dns.status?.message {
+            if dns.notRunningText == nil, let m = dns.status?.message {
                 Label(m, systemImage: "exclamationmark.triangle").foregroundStyle(.orange)
             }
         }
@@ -155,7 +155,8 @@ struct DNSView: View {
 
     private var summaryLine: String {
         let servers = (dns.status?.upstream ?? []).map(DnsText.server)
-        let using = servers.isEmpty ? "No DNS servers on this network" : "Using \(servers.joined(separator: ", "))"
+        let using = dns.notRunningText
+            ?? (servers.isEmpty ? "No DNS servers on this network" : "Using \(servers.joined(separator: ", "))")
         return "\(using) · \(dns.queryCount.formatted()) queries · \(dns.blockedCount.formatted()) blocked"
     }
 

@@ -115,6 +115,36 @@ struct DnsModelTests {
         #expect(m.changeError == nil)
     }
 
+    @Test func notRunningText() {
+        let m = DnsModel()
+        #expect(m.notRunningText == nil)
+        m.status = status()
+        #expect(m.notRunningText == nil)
+        m.status = status(active: false, message: "no DNS servers found; DNS goes straight to the network")
+        #expect(m.notRunningText == "no DNS servers found; DNS goes straight to the network")
+        m.status = status(active: false)
+        #expect(m.notRunningText == "Resolver not running")
+        m.status = status(enabled: false, active: false)
+        #expect(m.notRunningText == nil)
+    }
+
+    @Test func dropsResendOlderThanList() {
+        let m = DnsModel()
+        m.load([ev("c", ts: 3, seq: 30), ev("b", ts: 2, seq: 20)])
+        // An attribution re-send of an event older than the snapshot: dropped.
+        m.apply([ev("old", ts: 1, seq: 10), ev("edge", ts: 1, seq: 20)])
+        #expect(m.events.map(\.query) == ["c", "edge"])
+        m.apply([ev("old", ts: 1, seq: 5)])
+        #expect(m.events.map(\.query) == ["c", "edge"])
+        // Newer unknown seqs and events without seq are added.
+        m.apply([ev("d", ts: 4, seq: 40), ev("cap", source: .capture)])
+        #expect(m.events.map(\.query) == ["cap", "d", "c", "edge"])
+        // An empty list drops nothing.
+        m.reset()
+        m.apply([ev("x", seq: 1)])
+        #expect(m.events.map(\.query) == ["x"])
+    }
+
     @Test func summaryCounts() {
         let m = DnsModel()
         m.apply([ev("a"), ev("b", blockedBy: 1, enforced: true), ev("c", blockedBy: 1, enforced: false)])

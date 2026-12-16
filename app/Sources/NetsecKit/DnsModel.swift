@@ -91,6 +91,13 @@ public final class DnsModel {
         return s.enabled ? .on : .off
     }
 
+    /// Why the resolver is not running while it is turned on: the daemon's
+    /// message, else a plain fallback. Nil when it runs or is off.
+    public var notRunningText: String? {
+        guard let s = status, s.allowed, s.enabled, !s.active else { return nil }
+        return s.message ?? "Resolver not running"
+    }
+
     public var queryCount: Int { events.count }
     public var blockedCount: Int { events.count { $0.blockedBy != nil } }
 
@@ -104,20 +111,29 @@ public final class DnsModel {
     }
 
     /// Adds live events (oldest first, as the daemon sends them). An event whose `seq`
-    /// is already listed replaces it in place (the app arrives later).
+    /// is already listed replaces it in place (the app arrives later). One whose `seq`
+    /// is not listed but at or below the lowest listed `seq` is dropped: it is an
+    /// attribution re-send of an event older than the snapshot.
     public func apply(_ batch: [DnsEvent]) {
         guard !batch.isEmpty else { return }
         var fresh: [DnsEvent] = []
         var freshSeq: [UInt64: Int] = [:]
         var listedSeq: [UInt64: Int]?
+        var lowestListed: UInt64?
         for e in batch {
             if let seq = e.seq {
                 if let i = freshSeq[seq] { fresh[i] = e; continue }
                 if listedSeq == nil {
                     listedSeq = [:]
-                    for (i, old) in events.enumerated() { if let s = old.seq { listedSeq?[s] = i } }
+                    for (i, old) in events.enumerated() {
+                        if let s = old.seq {
+                            listedSeq?[s] = i
+                            lowestListed = min(lowestListed ?? s, s)
+                        }
+                    }
                 }
                 if let i = listedSeq?[seq] { events[i] = e; continue }
+                if let low = lowestListed, seq <= low { continue }
                 freshSeq[seq] = fresh.count
             }
             fresh.append(e)
