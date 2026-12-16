@@ -389,3 +389,25 @@ Phase numbering changed when Devices was added: **Phase 3 Devices, Phase 4 DNS r
 - **Protocol.** Still protocol 1, because every change is an addition: the `devices` topic, the `devices` capability, 7 client messages (`get_networks`, `start_scan`, `cancel_scan`, `get_devices`, `get_device`, `forget_device`, `rename_network`), the matching server messages, and the error codes `busy` and `unavailable`. See `docs/PROTOCOL.md`.
 - **App.** A Devices page with a network picker, scan controls and progress, a device table and an inspector showing ports, services, names, the OS guess with its evidence, and risks with their state.
 - **Known limits.** IPv6 devices are not discovered; devices behind other routers are not found; connect scans appear in the logs of the devices scanned.
+
+---
+
+## 12. Phase 4 as built (2026-12-16)
+
+The design is in `docs/superpowers/specs/2026-12-16-dns-resolver-design.md`. Its section 11 (spike results) replaces sections 7.2, 7.4 and 7.6 where they differ.
+
+- **Resolver crate `netsec-dns`.**
+  - A forwarder on `127.0.0.1:53`, UDP and TCP, concurrent, with reply matching by id and question, a per-query upstream timeout and a limit on queries in flight (the excess gets SERVFAIL). It has no OS code and calls a decision trait for every query.
+  - `sysdns` owns the configd session. `unsafe` is confined to `sysdns/ffi.rs`. It reads the network's own servers and adds and removes the override.
+- **Override.** One temporary key, `State:/Network/Service/netsec/DNS`, with `ServerAddresses = [127.0.0.1]`, `SupplementalMatchDomains = [""]`, `SupplementalMatchOrders = [0]` and `SearchOrder = 1`. It is added with `SCDynamicStoreAddTemporaryValue`. No `Setup:` key and no preference is written, and the daemon runs no `networksetup` or `scutil`. Stop removes it first; if the daemon dies, configd drops it. The spike measured DNS recovering within 2 seconds.
+- **Upstreams.** The network's own servers on the primary interface, read from `State:/Network/Service/<id>/DNS`: IPv4 (primary service first), then IPv6 including link-local with scope. Loopback and unspecified addresses are dropped. There is no fallback server. With none, queries get SERVFAIL at once and the status is "no DNS servers on this network". The servers are polled every 2 seconds, so a network change is picked up within one poll. `[::1]` is not bound, because it is not advertised.
+- **Daemon actor** (`daemon/dns.rs`).
+  - It owns the on/off choice (`resolver.json`, off by default) and the lifecycle. A resolver task that stops while the daemon lives has its override removed within a second, and the status says why. A failed bind of port 53 adds no override.
+  - The marker `/usr/local/var/netsec/resolver.marker` is written while the resolver is on, with a heartbeat at most once a minute, and removed on a clean stop. A marker found at start raises the alert `dns:gap` (medium): DNS protection was off.
+  - The daemon raises its open-file soft limit at start, or lowers `max_in_flight` to fit.
+- **Hub.** Resolver records feed the DNS log (memory only, `log_len` = 10,000), the app attribution (a connection within 2 seconds of an answer), pf target learning from answers, and rule decisions. Enabled block rules with only a host get NXDOMAIN without an upstream query. Other rules still go through pf. When enforcement is off, the query is forwarded and logged "Would Block", and the rule alert is marked not enforced. Pf learning continues. Rule hits keep the key `rule:<id>:dns:<name>`. Rules take effect on the next query after a change.
+- **Configuration and flags.** A `[dns]` section (`allowed`, `upstream_timeout_ms`, `max_in_flight`, `log_len`, `state_path`, `marker_path`) and the flag `--no-dns`. Replay mode implies `--no-dns`, and `set_resolver {enabled: true}` then returns `unavailable`.
+- **Protocol.** Still protocol 1, because every change is an addition (`DnsEvent.server` stays required). See `docs/PROTOCOL.md`. The resolver status has no network name; the summary shows the upstream servers only.
+- **App.** The DNS page replaces the placeholder: a resolver toggle with its status, the query log with a name search and a "blocked only" filter, and the blocking state of each query.
+- **Install.** `make install` creates `/usr/local/var/netsec`. `make uninstall` removes it and the resolver choice, and `make verify-removed` also checks that `scutil --dns` lists no `127.0.0.1` resolver.
+- **Known limits.** Apps with their own DNS or DoH, and iCloud Private Relay, bypass the resolver. VPN split DNS uses the same supplemental mechanism but was not tested with it. The Devices scanner's reverse DNS uses the network's own servers directly.

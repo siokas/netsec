@@ -12,6 +12,8 @@ DAEMON_DST := /usr/local/libexec/netsecd
 CONF_DIR   := /usr/local/etc/netsec
 CONF       := $(CONF_DIR)/netsecd.toml
 INVENTORY  := $(CONF_DIR)/inventory.json
+RESOLVER   := $(CONF_DIR)/resolver.json
+VAR_DIR    := /usr/local/var/netsec
 PLIST      := /Library/LaunchDaemons/$(LABEL).plist
 LOG_DIR    := /var/log/netsec
 SOCKET     := /var/run/netsecd.sock
@@ -116,6 +118,7 @@ install: require-root ## Install daemon, LaunchDaemon, config and app; start the
 	@[ -x $(BUILD)/netsecd ] && [ -d $(BUILD)/Netsec.app ] || { echo "Build first: make build (or make build-native)"; exit 1; }
 	install -d -m 755 -o root -g wheel /usr/local/libexec $(CONF_DIR)
 	install -d -m 750 -o root -g wheel $(LOG_DIR)
+	install -d -m 755 -o root -g wheel $(VAR_DIR)
 	install -m 755 -o root -g wheel $(BUILD)/netsecd $(DAEMON_DST)
 	@if [ -f $(CONF) ]; then echo "keeping existing $(CONF)"; else \
 		sed "s/^allowed_uid = .*/allowed_uid = $$SUDO_UID/" packaging/netsecd.toml.example > $(CONF); \
@@ -146,16 +149,17 @@ uninstall: require-root ## Stop the daemon and remove every file and system chan
 	rm -f $(PF_TOKEN)
 	rm -f $(PLIST) $(DAEMON_DST)
 	rm -f $(SOCKET)
-	rm -rf $(CONF_DIR) $(LOG_DIR) $(APP_DST)
+	rm -rf $(CONF_DIR) $(LOG_DIR) $(VAR_DIR) $(APP_DST)
 	@echo "Removed. Verify with: make verify-removed"
 
 .PHONY: verify-removed
 verify-removed: ## Check that nothing netsec installed is left behind
 	@ok=1; \
-	for p in $(DAEMON_DST) $(PLIST) $(CONF_DIR) $(LOG_DIR) $(SOCKET) $(PF_TOKEN) $(APP_DST); do \
+	for p in $(DAEMON_DST) $(PLIST) $(CONF_DIR) $(LOG_DIR) $(VAR_DIR) $(SOCKET) $(PF_TOKEN) $(APP_DST); do \
 		if [ -e $$p ]; then echo "still present: $$p"; ok=0; fi; done; \
 	if launchctl print system/$(LABEL) >/dev/null 2>&1; then echo "still loaded: $(LABEL)"; ok=0; fi; \
 	if pgrep -x netsecd >/dev/null; then echo "still running: netsecd"; ok=0; fi; \
+	if scutil --dns 2>/dev/null | grep -q '127\.0\.0\.1'; then echo "a DNS resolver at 127.0.0.1 is still listed (scutil --dns)"; ok=0; fi; \
 	rules=$$(sudo -n pfctl -a $(PF_ANCHOR) -s rules 2>/dev/null); \
 	if [ -n "$$rules" ]; then echo "pf anchor $(PF_ANCHOR) still has rules"; ok=0; fi; \
 	[ $$ok = 1 ] && echo "netsec is fully removed." || exit 1
@@ -168,6 +172,10 @@ status: ## Show whether the daemon is loaded and running
 	@ls -l $(SOCKET) 2>/dev/null || echo "no socket at $(SOCKET)"
 	@if [ -f $(INVENTORY) ]; then echo "devices: inventory present ($(INVENTORY))"; \
 	else echo "devices: no inventory yet ($(INVENTORY))"; fi
+	@if [ ! -f $(RESOLVER) ]; then echo "dns: resolver is off (no $(RESOLVER) yet)"; \
+	elif [ ! -r $(RESOLVER) ]; then echo "dns: saved choice is root-only (needs sudo: sudo cat $(RESOLVER))"; \
+	elif grep -Eq '"enabled"[[:space:]]*:[[:space:]]*true' $(RESOLVER); then echo "dns: resolver is enabled ($(RESOLVER))"; \
+	else echo "dns: resolver is off ($(RESOLVER))"; fi
 	@if [ -f $(PF_TOKEN) ]; then echo "pf: netsec holds an enable reference (block rules installed)"; \
 	else echo "pf: netsec holds no enable reference"; fi
 	@echo "pf rules in $(PF_ANCHOR):"; sudo -n pfctl -a $(PF_ANCHOR) -s rules 2>/dev/null || echo "  (needs sudo: sudo pfctl -a $(PF_ANCHOR) -s rules)"

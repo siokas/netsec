@@ -4,12 +4,14 @@ A network security monitor for your own Mac. A Rust daemon running as root captu
 
 It needs no paid Apple Developer account: no Network Extension, no Endpoint Security, no special entitlements. Everything is signed ad hoc (`codesign -s -`).
 
-**Status: Phase 3.**
+**Status: Phase 4.**
 - Phase 1: live flows with process attribution, TLS SNI/ALPN, DNS-based names, and per-app traffic.
 - Phase 2: alerts, network scan detection, JA4 TLS fingerprints, rules that alert on or block traffic, and blocking through a pf anchor.
 - Phase 3: Devices. On demand, it finds the devices on your private Wi-Fi or Ethernet network, scans their ports and inspects the services it finds, read-only. It remembers devices and alerts on changes.
 
-The local DNS resolver is Phase 4; the optional TLS proxy is Phase 5; vulnerability assessment and reports are Phase 6. See [docs/PROPOSAL.md](docs/PROPOSAL.md).
+- Phase 4: a local DNS resolver, off until you turn it on. It forwards queries to the network's own DNS servers, keeps a query log in memory, and answers names blocked by your host-only block rules with NXDOMAIN.
+
+The optional TLS proxy is Phase 5; vulnerability assessment and reports are Phase 6. See [docs/PROPOSAL.md](docs/PROPOSAL.md).
 
 ## How it works
 
@@ -48,8 +50,9 @@ The local DNS resolver is Phase 4; the optional TLS proxy is Phase 5; vulnerabil
 | `crates/capture-bpf` | `PacketSource` over libpcap (pktap, or per-interface BPF) |
 | `crates/procmap` | socket → pid → executable / bundle / code signature |
 | `crates/scan` | `netsec-scan`: the Devices scanner (target checks, ARP discovery, TCP connect scan, read-only service probes, risk checks, OS guess) |
+| `crates/dns` | `netsec-dns`: the forwarder (UDP and TCP on loopback, limits, decision trait) and `sysdns`, the configd session that adds and removes the DNS override |
 | `crates/enforce-pf` | `VerdictSink` over the pf anchor `com.apple/netsec`, with the reference-counted pf enable |
-| `crates/daemon` | `netsecd`: config, logging, threads, hub, rules, alerts, enforcement thread, Devices actor and inventory, IPC server |
+| `crates/daemon` | `netsecd`: config, logging, threads, hub, rules, alerts, enforcement thread, Devices actor and inventory, DNS actor, IPC server |
 | `app/` | SwiftUI app (SwiftPM). `NetsecKit` holds the protocol and client code; `NetsecApp` holds the UI |
 | `packaging/` | LaunchDaemon plist template, example config |
 | `scripts/` | app bundling, fixture capture |
@@ -91,6 +94,29 @@ When the daemon runs with `--no-scan`, in replay mode, or with `devices.enabled 
 **Inventory.** The daemon remembers networks and devices in `/usr/local/etc/netsec/inventory.json` (root, mode 0600, written atomically). A corrupt file is moved aside as `inventory.bad-<timestamp>`. It keeps at most 8 networks, 4096 devices per network and the last 20 scan summaries per network. Scanning a ninth network forgets the network scanned longest ago, with its devices and alerts. A network is identified by `<cidr>@<gateway MAC>`, or `<cidr>@<interface>` when there is no gateway, so the same office network is recognised again. A device is identified by its MAC address; a MAC that answers at several addresses in one scan (a proxy-ARP router or bridge) identifies none of them, so those hosts are listed by address. This Mac is always one device, whatever address it has. Each risk is `open`, `acknowledged` or `resolved`. You can rename a network or forget a device in the app. For development, `--inventory <path>` overrides the file, and `--no-scan` refuses scans.
 
 **Alerts.** Alerts use the tool `devices.scan` and appear on the Alerts page. They are raised for risks found on a device, for a new device on a network that was scanned before (never on the first scan of a network), and for a new open port on a known device. An alert is removed when its risk is resolved by a later scan or its device is forgotten. Acknowledging or deleting the alert acknowledges the risk, so it is not raised again after a restart.
+
+## DNS
+
+The DNS page runs a small forwarding resolver inside `netsecd`. It is **off until you turn it on** in the app, and the choice is saved in `/usr/local/etc/netsec/resolver.json`. It does not run in replay mode.
+
+**What turning it on changes.** The daemon adds one temporary entry to the live network state (configd), under the key `State:/Network/Service/netsec/DNS`. It makes macOS send every DNS query to `127.0.0.1`. Nothing is written to your saved network settings, so the DNS servers you see in System Settings stay as they were. Turning it off removes the entry first.
+
+**If netsecd stops.** The daemon removes the entry before it stops anything else. If it crashes or is killed, configd drops the entry together with the daemon's session, and DNS goes back to the network's own servers. In a test this took less than 2 seconds. After a crash or power loss the next start raises the alert "DNS protection was off" (key `dns:gap`, severity medium), based on the marker file `/usr/local/var/netsec/resolver.marker`.
+
+**Where queries go.** The resolver listens on `127.0.0.1:53` (UDP and TCP) only. It forwards to the DNS servers the network gave this Mac on its primary interface: IPv4 first (the primary service first), then IPv6, including link-local addresses. There is no built-in fallback server. If the network offers none, queries get SERVFAIL at once and the page says "no DNS servers on this network". The servers are polled every 2 seconds, so a network change is picked up within a few seconds. If port 53 is already taken by another program, the resolver stays off, says why, and leaves your DNS untouched.
+
+**What is logged.** Every query: time, name, type, answer, which server answered and how long it took. The log lives in memory only, holds the last 10,000 queries (`dns.log_len`) and is gone when the daemon stops. A query is attributed to an app when a connection to one of its answers follows within 2 seconds, so the app is a good guess, not a certainty. The daemon raises its open-file limit at start (or lowers `dns.max_in_flight` to fit) so a burst of queries cannot run it out of file descriptors.
+
+**Blocking.** A block rule that is enabled and has only a host (no app, JA4 fingerprint, network, direction, protocol or port) is applied at the DNS level: the name and its subdomains get NXDOMAIN and no query goes upstream. Other rules keep working through pf as before. When enforcement is off (`--no-enforce`, backend `none`), the query is forwarded, logged as "Would Block", counted, and the alert is marked "Not enforced". Learning of addresses from answers for pf rules continues either way.
+
+**Configuration.** In `[dns]` of `netsecd.toml`: `allowed` (default `true`; `false` means the resolver can never be turned on), `upstream_timeout_ms` (default 1000), `max_in_flight` (default 512, the excess gets SERVFAIL) and `log_len` (default 10000), plus the paths `state_path` and `marker_path`. `--no-dns` has the same effect as `allowed = false`: the daemon never binds port 53 and never touches configd, and turning the resolver on returns `unavailable`.
+
+**Limits.**
+- Apps that use their own DNS or DNS over HTTPS, and iCloud Private Relay, do not use the system resolver, so they bypass it.
+- A VPN with split DNS uses the same kind of configd entry. It was not tested together with the resolver.
+- `[::1]` is not used: macOS does not advertise it for this entry, so only `127.0.0.1` is bound.
+- The Devices scanner's reverse DNS keeps using the network's own servers, not the resolver.
+- The status shows the upstream servers but not the network's name.
 
 ## Requirements
 
@@ -156,6 +182,8 @@ make status
 | Created by the running daemon: IPC socket (owned by you, mode 0600) | `/var/run/netsecd.sock` |
 | Created by the daemon when you add a rule: rules file (root, 0600) | `/usr/local/etc/netsec/rules.json` |
 | Created by the daemon after your first device scan: device inventory (root, 0600) | `/usr/local/etc/netsec/inventory.json` |
+| Created by the daemon when you turn the DNS resolver on or off: the saved choice (root, 0600) | `/usr/local/etc/netsec/resolver.json` |
+| Created by `install`: directory for the resolver marker (root:wheel, 0755). The daemon writes `resolver.marker` there while the resolver is on | `/usr/local/var/netsec/` |
 | Created by the daemon while block rules are installed: pf rules | anchor `com.apple/netsec` |
 | Created by the daemon while block rules are installed: pf enable token (root, 0600) | `/var/run/netsecd.pftoken` |
 
@@ -178,7 +206,7 @@ sudo pfctl -s References                    # pf enable references, including ne
 
 To switch blocking off without uninstalling, set `backend = "none"` under `[enforce]` in `/usr/local/etc/netsec/netsecd.toml` and restart the daemon (`sudo launchctl kickstart -k system/com.netsec.daemon`). Block rules then only raise alerts.
 
-The daemon does **not** touch DNS settings, the keychain or any other network configuration.
+The daemon never changes your saved DNS or network settings, and does not touch the keychain. Only when you turn the DNS resolver on does it add one temporary entry to the live network state (see [DNS](#dns)).
 
 Logs:
 
@@ -197,9 +225,9 @@ make verify-removed
 1. Stops the daemon (`launchctl bootout system/com.netsec.daemon`). A daemon that stops normally removes its pf rules and releases its pf token itself.
 2. Flushes the pf anchor `com.apple/netsec`.
 3. Releases a leftover pf token from `/var/run/netsecd.pftoken`, if one exists (`pfctl -X <token>`, only when the file holds a plain number).
-4. Deletes every path in the install table above, including the configuration, your rules, the device inventory and the logs.
+4. Deletes every path in the install table above, including the configuration, your rules, the device inventory, the resolver choice, `/usr/local/var/netsec` and the logs. The DNS override itself needs no cleanup: it exists only in the memory of the running daemon's configd session.
 
-`verify-removed` checks each one and prints `netsec is fully removed.` when nothing is left.
+`verify-removed` checks each one, checks that `scutil --dns` lists no `127.0.0.1` resolver, and prints `netsec is fully removed.` when nothing is left.
 
 To check by hand:
 
@@ -209,29 +237,33 @@ pgrep -x netsecd                                 # no output
 ls /usr/local/libexec/netsecd /usr/local/etc/netsec /var/log/netsec \
    /Library/LaunchDaemons/com.netsec.daemon.plist /var/run/netsecd.sock \
    /var/run/netsecd.pftoken /Applications/Netsec.app   # "No such file or directory" for each
+ls /usr/local/var/netsec                         # "No such file or directory"
+scutil --dns | grep -c 127.0.0.1                 # 0
 sudo pfctl -a com.apple/netsec -s rules          # no output
 sudo pfctl -s References                         # no token owned by netsecd
 ```
 
 If pf was off before you installed netsec, `sudo pfctl -s info` shows `Status: Disabled` again once the token is released.
 
-Later phases make more system changes. Each phase adds them to `make uninstall` and to this checklist:
+The next phase makes one more system change. It will be added to `make uninstall` and to this checklist:
 
-- Phase 4: DNS servers changed with `networksetup`. The previous values are saved and restored on uninstall.
 - Phase 5: a local CA that you install yourself. The removal steps for it will be listed here.
 
 One trace stays outside this list. macOS keeps a record of past background items, which you can see under Login Items & Extensions. It disappears on its own once the plist is gone. Do not reset it with `sfltool resetbtm`: that resets the records of every app.
 
 ## Security notes
 
+- The DNS resolver binds `127.0.0.1` only, so other machines on the network cannot use it. It sends queries only to the DNS servers the network gave this Mac, and never to a server it picked itself.
 - Only root and the configured user can connect. The socket is mode 0600 and owned by that user, and every connection's peer uid is checked again (`getpeereid`).
 - Frames are limited to 1 MiB. The handshake must finish within 2 s. Requests are rate limited, unknown fields are rejected, every value is range-checked, and a client that sends too many invalid requests is disconnected.
 - The daemon never runs a shell or an external program. Nothing taken from packet data reaches a process, a path or a log format string. Hostnames from packets are checked against a strict character set.
 - Rules are validated twice, by the protocol layer and again when they are compiled: names, domains, addresses, ports and JA4 strings must have the right shape. Block rules for loopback, unspecified addresses or networks wider than /8 (IPv4) or /16 (IPv6) are refused. Addresses learned from DNS answers get the same check.
 - The rules file is written atomically with mode 0600. If the file cannot be parsed, it is moved aside instead of being overwritten.
-- `unsafe` is denied across the workspace with two exceptions:
+- `unsafe` is denied across the workspace with four exceptions:
   - `procmap` needs FFI to libproc unions and Security.framework.
   - `enforce-pf` needs two pf ioctls the `pfctl` crate does not wrap. Their request codes were read from this macOS's `/sbin/pfctl`.
+  - `scan` needs sysctl and interface FFI in `route.rs`.
+  - `dns` needs FFI to SystemConfiguration.framework (`crates/dns/src/sysdns/ffi.rs`) for the configd session.
 
   Each `unsafe` block has a comment explaining why it is safe.
 - Parsers are fuzzed with proptest on random input (no panics), and pcap parsing tolerates truncated packets.
@@ -239,7 +271,7 @@ One trace stays outside this list. macOS keeps a record of past background items
 ## Known limitations
 
 - **QUIC / HTTP/3**: the SNI sits inside the encrypted Initial packet, so QUIC flows are named from DNS only (for now).
-- **Encrypted DNS** (DoH/DoT, iCloud Private Relay): passive capture cannot see those names.
+- **Encrypted DNS** (DoH/DoT, iCloud Private Relay): passive capture cannot see those names, and the local resolver is bypassed by apps that use them.
 - **ECH**: the visible SNI is the public outer name.
 - **VPNs / Private Relay**: traffic appears on `utun*` with the relay or VPN endpoint as the remote address.
 - **Scans between other hosts** on a switched network or Wi-Fi are not visible from this Mac. The scan detector covers scans aimed at this Mac, ARP sweeps and ping sweeps. It would also see scans between other hosts on a mirror port.
