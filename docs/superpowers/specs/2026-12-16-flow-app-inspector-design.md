@@ -53,9 +53,12 @@ an odd port, an unexpected host) can be judged at a glance.
 
 ## Calls left to the builder (stated as my calls)
 
-- The command line is capped at 1 KiB. Values after arguments whose name
-  contains token, password, passwd, secret, key or auth are replaced
-  with `•••` in the daemon, so secrets never reach the socket.
+- The command line is capped at 1 KiB. Common secret shapes are hidden
+  with `•••` in the daemon before it reaches the socket: the value after an
+  option whose name contains token, password, passwd, secret, key or auth,
+  `name=value` and `name: value` arguments with such a name (for example
+  `API_TOKEN=…` or `Authorization: Bearer …`), and the password in URL
+  userinfo (`https://user:•••@host`). Other secret shapes may still show.
 - Reverse DNS runs in the app through the system resolver, only for the
   selected flow, and is cached for the session.
 - Address kinds: loopback, private (RFC 1918 / ULA), link-local, multicast,

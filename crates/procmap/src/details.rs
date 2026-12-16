@@ -112,6 +112,11 @@ fn read_procargs2(pid: i32) -> Option<Vec<u8>> {
 }
 
 /// Parses a `KERN_PROCARGS2` buffer: `argc` (i32), exec path, NUL padding, then `argc` strings.
+///
+/// Ambiguity: an empty `argv[0]` is a lone NUL that cannot be told apart from
+/// the padding after the exec path, so it is skipped and the strings shift by
+/// one: the first environment string (`NAME=value`) is read as the last arg.
+/// [`redact_args`] hides such a string when its name looks secret.
 fn parse_procargs2(buf: &[u8]) -> Option<Vec<String>> {
     let argc = i32::from_ne_bytes(buf.get(..4)?.try_into().ok()?);
     let argc = usize::try_from(argc).ok()?;
@@ -138,30 +143,92 @@ fn is_secret_name(arg: &str) -> bool {
     SECRET_WORDS.iter().any(|w| lower.contains(w))
 }
 
-/// Replaces values of secret-looking options with `•••`. `args[0]` is never touched.
+/// `NAME=value` with a shell variable name: the shape of an environment
+/// string.
+fn is_env_shaped(arg: &str) -> bool {
+    arg.split_once('=').is_some_and(|(name, _)| {
+        !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    })
+}
+
+/// Replaces the password of every `scheme://user:password@` in `arg`.
+fn redact_url_passwords(arg: &str) -> String {
+    let mut out = String::with_capacity(arg.len());
+    let mut rest = arg;
+    while let Some(i) = rest.find("://") {
+        let (head, tail) = rest.split_at(i + 3);
+        out.push_str(head);
+        let auth_end = tail.find(['/', '?', '#']).unwrap_or(tail.len());
+        let auth = &tail[..auth_end];
+        match auth.rfind('@').and_then(|at| {
+            let user_info = &auth[..at];
+            user_info.find(':').map(|c| (c, at))
+        }) {
+            Some((colon, at)) => {
+                out.push_str(&auth[..=colon]);
+                out.push_str(REDACTED);
+                out.push_str(&auth[at..]);
+            }
+            None => out.push_str(auth),
+        }
+        rest = &tail[auth_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// `name=value`, `name: value` or `name:value` where the name contains a
+/// secret word: keeps the name and separator, hides the value. `None` when
+/// the arg has no such shape. A `:` that starts `://` is a URL, not a name.
+fn redact_named_value(arg: &str) -> Option<String> {
+    let sep = arg.find(['=', ':'])?;
+    let (name, rest) = arg.split_at(sep);
+    if name.is_empty() || name.chars().any(char::is_whitespace) || rest.starts_with("://") {
+        return None;
+    }
+    if !is_secret_name(name) {
+        return None;
+    }
+    let value = &rest[1..];
+    let gap = value.len() - value.trim_start().len();
+    let kept = &arg[..sep + 1 + gap];
+    Some(format!("{kept}{REDACTED}"))
+}
+
+/// Hides common secret shapes with `•••`:
+/// * the value after a secret-named option (`--token abc`),
+/// * `name=value` and `name: value` where the name contains a secret word
+///   (`--api-key=…`, `API_TOKEN=…`, `Authorization: Bearer …`),
+/// * the password in URL userinfo (`https://user:pass@host`).
+///
+/// `args[0]` (the program) is left alone, except when it is an
+/// environment-shaped `NAME=value` with a secret name: that happens when a
+/// process set an empty `argv[0]` and the first environment string was read
+/// in its place (see [`parse_procargs2`]).
 pub fn redact_args(args: &[String]) -> Vec<String> {
     let mut out = Vec::with_capacity(args.len());
     let mut redact_next = false;
     for (i, a) in args.iter().enumerate() {
         if i == 0 {
-            out.push(a.clone());
+            match redact_named_value(a) {
+                Some(r) if is_env_shaped(a) => out.push(r),
+                _ => out.push(a.clone()),
+            }
             continue;
         }
         if std::mem::take(&mut redact_next) && !a.starts_with('-') {
             out.push(REDACTED.to_owned());
             continue;
         }
-        if a.starts_with('-') {
-            if let Some((name, _)) = a.split_once('=') {
-                if is_secret_name(name) {
-                    out.push(format!("{name}={REDACTED}"));
-                    continue;
-                }
-            } else if is_secret_name(a) {
-                redact_next = true;
-            }
+        let a = redact_url_passwords(a);
+        if let Some(r) = redact_named_value(&a) {
+            out.push(r);
+            continue;
         }
-        out.push(a.clone());
+        if a.starts_with('-') && !a.contains('=') && is_secret_name(&a) {
+            redact_next = true;
+        }
+        out.push(a);
     }
     out
 }
@@ -229,6 +296,57 @@ mod tests {
     }
 
     #[test]
+    fn redacts_header_value() {
+        assert_eq!(
+            redact_args(&v(&["curl", "-H", "Authorization: Bearer x"])),
+            v(&["curl", "-H", "Authorization: •••"])
+        );
+        assert_eq!(
+            redact_args(&v(&["x", "X-Api-Key:abc"])),
+            v(&["x", "X-Api-Key:•••"])
+        );
+    }
+
+    #[test]
+    fn redacts_env_assignment() {
+        assert_eq!(
+            redact_args(&v(&["env", "API_TOKEN=x", "cmd"])),
+            v(&["env", "API_TOKEN=•••", "cmd"])
+        );
+        assert_eq!(
+            redact_args(&v(&["env", "HOME=/Users/x"])),
+            v(&["env", "HOME=/Users/x"])
+        );
+    }
+
+    #[test]
+    fn redacts_url_password() {
+        assert_eq!(
+            redact_args(&v(&["git", "clone", "https://user:ghp_x@github.com/a/b"])),
+            v(&["git", "clone", "https://user:•••@github.com/a/b"])
+        );
+        assert_eq!(
+            redact_args(&v(&["psql", "postgres://u:p@h/db"])),
+            v(&["psql", "postgres://u:•••@h/db"])
+        );
+        assert_eq!(
+            redact_args(&v(&[
+                "x",
+                "DATABASE_URL=mysql://a:b@h",
+                "https://h/p?q=a:b@c"
+            ])),
+            v(&["x", "DATABASE_URL=mysql://a:•••@h", "https://h/p?q=a:b@c"])
+        );
+        // No password, or no userinfo: unchanged.
+        assert_eq!(
+            redact_args(&v(&["x", "ssh://git@host/r", "https://example.com:8443/"])),
+            v(&["x", "ssh://git@host/r", "https://example.com:8443/"])
+        );
+        // args[0] is never touched.
+        assert_eq!(redact_args(&v(&["https://u:p@h"])), v(&["https://u:p@h"]));
+    }
+
+    #[test]
     fn program_path_not_redacted() {
         assert_eq!(redact_args(&v(&["/opt/token/bin"])), v(&["/opt/token/bin"]));
     }
@@ -257,6 +375,30 @@ mod tests {
         buf.extend_from_slice(b"HOME=/Users/x\0");
         assert_eq!(parse_procargs2(&buf), Some(v(&["curl", "--token", "abc"])));
         assert_eq!(parse_procargs2(&[1, 0]), None);
+    }
+
+    #[test]
+    fn empty_argv0_shifts_into_env_and_is_redacted() {
+        // argv = ["", "run"]; the empty argv[0] cannot be told apart from
+        // the exec path padding, so the first env string is read as an arg.
+        let mut buf = 2i32.to_ne_bytes().to_vec();
+        buf.extend_from_slice(b"/usr/local/bin/tool\0\0\0");
+        buf.extend_from_slice(b"\0run\0");
+        buf.extend_from_slice(b"API_TOKEN=secret\0HOME=/Users/x\0");
+        let args = parse_procargs2(&buf).unwrap();
+        assert_eq!(args, v(&["run", "API_TOKEN=secret"]));
+        assert_eq!(redact_args(&args), v(&["run", "API_TOKEN=•••"]));
+        // argv = [""]: the env string lands in args[0].
+        let mut buf = 1i32.to_ne_bytes().to_vec();
+        buf.extend_from_slice(b"/usr/local/bin/tool\0\0\0\0");
+        buf.extend_from_slice(b"GITHUB_TOKEN=secret\0");
+        let args = parse_procargs2(&buf).unwrap();
+        assert_eq!(redact_args(&args), v(&["GITHUB_TOKEN=•••"]));
+        // A real program path with a secret word stays.
+        assert_eq!(
+            redact_args(&v(&["/opt/key=tools/bin"])),
+            v(&["/opt/key=tools/bin"])
+        );
     }
 
     #[test]
