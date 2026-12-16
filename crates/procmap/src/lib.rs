@@ -13,6 +13,7 @@
 //! rescan for the same flow again.
 
 pub mod codesign;
+pub mod details;
 pub mod sockets;
 
 use lru::LruCache;
@@ -23,6 +24,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 pub use codesign::{SignInfo, SignStatus};
+pub use details::ProcDetails;
 pub use sockets::{SockProto, SocketTable};
 
 /// Everything the UI needs to show for a process.
@@ -33,6 +35,8 @@ pub struct AppInfo {
     pub exe_path: Option<String>,
     pub bundle_path: Option<String>,
     pub signing: SignInfo,
+    /// Parent, user, start time and redacted command line; `None` if unreadable.
+    pub details: Option<ProcDetails>,
 }
 
 /// Result of a socket lookup.
@@ -174,6 +178,7 @@ impl ProcMap {
             exe_path: exe,
             name,
             signing,
+            details: details::details(pid),
         };
         self.pids.put(
             pid,
