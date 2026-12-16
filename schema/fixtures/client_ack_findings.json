@@ -1,0 +1,9 @@
+{
+  "type": "ack_findings",
+  "id": 16,
+  "finding_ids": [
+    1,
+    2
+  ],
+  "all": false
+}

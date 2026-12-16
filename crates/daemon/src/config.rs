@@ -1,0 +1,297 @@
+//! Daemon configuration (TOML). Unknown keys are rejected so typos surface.
+
+use serde::Deserialize;
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Config {
+    pub socket: SocketConfig,
+    pub capture: CaptureConfig,
+    pub flows: FlowsConfig,
+    pub log: LogConfig,
+    pub rules: RulesConfig,
+    pub enforce: EnforceConfig,
+    pub alerts: AlertsConfig,
+    pub scan: ScanSection,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct RulesConfig {
+    /// Rules file, written by the daemon (root, mode 0600).
+    pub path: PathBuf,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Backend {
+    /// pf anchor `com.apple/netsec`.
+    Pf,
+    /// No blocking; block rules only raise alerts.
+    None,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct EnforceConfig {
+    pub backend: Backend,
+    /// Where the pf enable token is kept so it can be released after a crash.
+    pub token_file: PathBuf,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct AlertsConfig {
+    /// Alerts kept in memory (oldest acknowledged ones go first).
+    pub max: usize,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ScanSection {
+    pub enabled: bool,
+    pub window_secs: u32,
+    pub port_threshold: u32,
+    pub host_threshold: u32,
+    pub arp_threshold: u32,
+    pub ping_threshold: u32,
+    /// Sources never reported, e.g. your router.
+    pub allow: Vec<String>,
+}
+
+impl Default for RulesConfig {
+    fn default() -> Self {
+        Self {
+            path: "/usr/local/etc/netsec/rules.json".into(),
+        }
+    }
+}
+
+impl Default for EnforceConfig {
+    fn default() -> Self {
+        Self {
+            backend: Backend::Pf,
+            token_file: "/var/run/netsecd.pftoken".into(),
+        }
+    }
+}
+
+impl Default for AlertsConfig {
+    fn default() -> Self {
+        Self { max: 2000 }
+    }
+}
+
+impl Default for ScanSection {
+    fn default() -> Self {
+        let d = netsec_core::analyzer::ScanConfig::default();
+        Self {
+            enabled: true,
+            window_secs: d.window_secs,
+            port_threshold: d.port_threshold,
+            host_threshold: d.host_threshold,
+            arp_threshold: d.arp_threshold,
+            ping_threshold: d.ping_threshold,
+            allow: Vec::new(),
+        }
+    }
+}
+
+impl ScanSection {
+    pub fn to_core(&self) -> Option<netsec_core::analyzer::ScanConfig> {
+        self.enabled.then(|| netsec_core::analyzer::ScanConfig {
+            window_secs: self.window_secs,
+            port_threshold: self.port_threshold,
+            host_threshold: self.host_threshold,
+            arp_threshold: self.arp_threshold,
+            ping_threshold: self.ping_threshold,
+            allow: self.allow.iter().filter_map(|a| a.parse().ok()).collect(),
+            ..Default::default()
+        })
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct SocketConfig {
+    pub path: PathBuf,
+    /// The only non-root user allowed to connect (set by `make install`).
+    pub allowed_uid: Option<u32>,
+    pub max_clients: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CaptureMode {
+    /// pktap if it opens, else per-interface BPF.
+    Auto,
+    Pktap,
+    Bpf,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct CaptureConfig {
+    pub mode: CaptureMode,
+    /// Packet buffers between capture and analysis (per capture thread).
+    pub pool_slots: usize,
+    /// Interfaces never captured in BPF mode (prefix match).
+    pub exclude: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct FlowsConfig {
+    pub max_flows: usize,
+    pub tcp_idle_secs: i64,
+    pub udp_idle_secs: i64,
+    pub other_idle_secs: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct LogConfig {
+    pub dir: PathBuf,
+    /// tracing filter, e.g. "info" or "netsecd=debug,info".
+    pub level: String,
+    pub keep_days: usize,
+}
+
+impl Default for SocketConfig {
+    fn default() -> Self {
+        Self {
+            path: "/var/run/netsecd.sock".into(),
+            allowed_uid: None,
+            max_clients: 8,
+        }
+    }
+}
+
+impl Default for CaptureConfig {
+    fn default() -> Self {
+        Self {
+            mode: CaptureMode::Auto,
+            pool_slots: 8192,
+            exclude: vec!["awdl".into(), "llw".into(), "anpi".into()],
+        }
+    }
+}
+
+impl Default for FlowsConfig {
+    fn default() -> Self {
+        Self {
+            max_flows: 65_536,
+            tcp_idle_secs: 300,
+            udp_idle_secs: 60,
+            other_idle_secs: 30,
+        }
+    }
+}
+
+impl Default for LogConfig {
+    fn default() -> Self {
+        Self {
+            dir: "/var/log/netsec".into(),
+            level: "info".into(),
+            keep_days: 7,
+        }
+    }
+}
+
+impl Config {
+    pub fn load(path: &std::path::Path) -> anyhow::Result<Self> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| anyhow::anyhow!("reading {}: {e}", path.display()))?;
+        let cfg: Config = toml::from_str(&text)
+            .map_err(|e| anyhow::anyhow!("parsing {}: {e}", path.display()))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    pub fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.socket.path.is_absolute(),
+            "socket.path must be absolute"
+        );
+        anyhow::ensure!(
+            (1..=64).contains(&self.socket.max_clients),
+            "socket.max_clients must be 1..=64"
+        );
+        anyhow::ensure!(
+            (256..=1 << 20).contains(&self.capture.pool_slots),
+            "capture.pool_slots must be 256..=1048576"
+        );
+        anyhow::ensure!(
+            (1024..=4_000_000).contains(&self.flows.max_flows),
+            "flows.max_flows must be 1024..=4000000"
+        );
+        for (n, v) in [
+            ("tcp_idle_secs", self.flows.tcp_idle_secs),
+            ("udp_idle_secs", self.flows.udp_idle_secs),
+            ("other_idle_secs", self.flows.other_idle_secs),
+        ] {
+            anyhow::ensure!((5..=86_400).contains(&v), "flows.{n} must be 5..=86400");
+        }
+        anyhow::ensure!(self.log.dir.is_absolute(), "log.dir must be absolute");
+        anyhow::ensure!(
+            (1..=365).contains(&self.log.keep_days),
+            "log.keep_days must be 1..=365"
+        );
+        anyhow::ensure!(self.rules.path.is_absolute(), "rules.path must be absolute");
+        anyhow::ensure!(
+            self.enforce.token_file.is_absolute(),
+            "enforce.token_file must be absolute"
+        );
+        anyhow::ensure!(
+            (100..=100_000).contains(&self.alerts.max),
+            "alerts.max must be 100..=100000"
+        );
+        let sc = &self.scan;
+        anyhow::ensure!(
+            (1..=300).contains(&sc.window_secs),
+            "scan.window_secs must be 1..=300"
+        );
+        for (n, v) in [
+            ("port_threshold", sc.port_threshold),
+            ("host_threshold", sc.host_threshold),
+            ("arp_threshold", sc.arp_threshold),
+            ("ping_threshold", sc.ping_threshold),
+        ] {
+            anyhow::ensure!((2..=65_535).contains(&v), "scan.{n} must be 2..=65535");
+        }
+        for a in &sc.allow {
+            anyhow::ensure!(
+                a.parse::<std::net::IpAddr>().is_ok(),
+                "scan.allow: {a:?} is not an IP address"
+            );
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn example_config_parses() {
+        let text = include_str!("../../../packaging/netsecd.toml.example");
+        let cfg: Config = toml::from_str(text).unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.socket.allowed_uid, Some(501));
+    }
+
+    #[test]
+    fn rejects_unknown_keys_and_bad_values() {
+        assert!(toml::from_str::<Config>("[socket]\npth = \"/x\"").is_err());
+        let cfg: Config = toml::from_str("[socket]\npath = \"relative.sock\"").unwrap();
+        assert!(cfg.validate().is_err());
+        let cfg: Config = toml::from_str("[flows]\ntcp_idle_secs = 1").unwrap();
+        assert!(cfg.validate().is_err());
+        let cfg: Config = toml::from_str("[scan]\nallow = [\"router\"]").unwrap();
+        assert!(cfg.validate().is_err());
+        let cfg: Config = toml::from_str("[enforce]\nbackend = \"none\"").unwrap();
+        assert_eq!(cfg.enforce.backend, Backend::None);
+    }
+}

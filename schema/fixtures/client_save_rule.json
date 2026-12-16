@@ -1,0 +1,15 @@
+{
+  "type": "save_rule",
+  "id": 14,
+  "rule": {
+    "name": "Block tracker",
+    "enabled": true,
+    "action": "block",
+    "severity": "medium",
+    "match": {
+      "host": "tracker.example",
+      "port": 443,
+      "proto": "tcp"
+    }
+  }
+}

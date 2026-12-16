@@ -1,0 +1,10 @@
+{
+  "type": "get_flows",
+  "id": 2,
+  "filter": {
+    "text": "safari",
+    "proto": "tcp",
+    "active_only": true
+  },
+  "limit": 500
+}

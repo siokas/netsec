@@ -1,0 +1,163 @@
+//! Core / procmap types → IPC protocol types.
+
+use crate::alerts::NewAlert;
+use netsec_core::analyzer::{self, DnsRecord};
+use netsec_core::flow::{Direction, FlowState, FlowView, L4Kind};
+use netsec_core::parse::dns::AnswerData;
+use netsec_core::parse::tls::version_str;
+use netsec_core::source::IfaceNames;
+use netsec_procmap::{AppInfo, SignStatus};
+use netsec_proto::v1 as p;
+use std::net::IpAddr;
+
+pub fn endpoint((ip, port): (IpAddr, u16)) -> p::Endpoint {
+    p::Endpoint {
+        ip: ip.to_string(),
+        port,
+    }
+}
+
+pub fn flow(v: &FlowView, names: &IfaceNames, app: Option<p::AppRef>) -> p::Flow {
+    let remote_name = match (&v.sni, &v.dns_name) {
+        (Some(s), _) => p::RemoteName {
+            name: Some(s.clone()),
+            source: p::NameSource::Sni,
+        },
+        (None, Some(d)) => p::RemoteName {
+            name: Some(d.to_string()),
+            source: p::NameSource::Dns,
+        },
+        _ => p::RemoteName {
+            name: None,
+            source: p::NameSource::None,
+        },
+    };
+    let tls = (v.sni.is_some() || v.tls_version.is_some() || v.ja4.is_some()).then(|| p::TlsInfo {
+        sni: v.sni.clone(),
+        alpn: v.alpn.to_vec(),
+        version: v.tls_version.and_then(version_str).map(str::to_owned),
+        ja4: v.ja4.clone(),
+    });
+    p::Flow {
+        id: v.id,
+        proto: match v.kind {
+            L4Kind::Tcp => p::L4Proto::Tcp,
+            L4Kind::Udp => p::L4Proto::Udp,
+            L4Kind::Icmp => p::L4Proto::Icmp,
+            L4Kind::Other => p::L4Proto::Other,
+        },
+        local: endpoint(v.local),
+        remote: endpoint(v.remote),
+        direction: match v.direction {
+            Direction::Outbound => p::Direction::Outbound,
+            Direction::Inbound => p::Direction::Inbound,
+            Direction::Unknown => p::Direction::Unknown,
+        },
+        iface: names.name(v.iface),
+        first_seen_ms: v.first_seen.as_millis(),
+        last_seen_ms: v.last_seen.as_millis(),
+        bytes_out: v.bytes_out,
+        bytes_in: v.bytes_in,
+        pkts_out: v.pkts_out,
+        pkts_in: v.pkts_in,
+        state: match v.state {
+            FlowState::Active => p::FlowState::Active,
+            FlowState::Closed => p::FlowState::Closed,
+        },
+        remote_name,
+        tls,
+        app,
+    }
+}
+
+pub fn app(a: &AppInfo) -> p::AppRef {
+    p::AppRef {
+        pid: a.pid,
+        name: a.name.clone(),
+        exe_path: a.exe_path.clone(),
+        bundle_path: a.bundle_path.clone(),
+        signing: p::Signing {
+            status: match a.signing.status {
+                SignStatus::Valid => p::SigningStatus::Valid,
+                SignStatus::Adhoc => p::SigningStatus::Adhoc,
+                SignStatus::Unsigned => p::SigningStatus::Unsigned,
+                SignStatus::Invalid => p::SigningStatus::Invalid,
+                SignStatus::Unknown => p::SigningStatus::Unknown,
+            },
+            team_id: a.signing.team_id.clone(),
+            signing_id: a.signing.signing_id.clone(),
+            platform_binary: a.signing.platform_binary,
+        },
+    }
+}
+
+/// Placeholder for traffic no process could be found for.
+pub fn unknown_app() -> p::AppRef {
+    p::AppRef {
+        pid: 0,
+        name: "Unknown".into(),
+        exe_path: None,
+        bundle_path: None,
+        signing: p::Signing {
+            status: p::SigningStatus::Unknown,
+            team_id: None,
+            signing_id: None,
+            platform_binary: false,
+        },
+    }
+}
+
+/// Grouping key for per-app statistics: a trustworthy signing identifier,
+/// else the executable path, else the name.
+pub fn app_key(a: &p::AppRef) -> String {
+    match (&a.signing.signing_id, a.signing.status) {
+        (Some(id), p::SigningStatus::Valid) => id.clone(),
+        _ => a.exe_path.clone().unwrap_or_else(|| a.name.clone()),
+    }
+}
+
+pub fn dns(r: &DnsRecord) -> p::DnsEvent {
+    p::DnsEvent {
+        ts_ms: r.ts.as_millis(),
+        query: r.response.query.clone(),
+        qtype: r.response.qtype.clone(),
+        rcode: r.response.rcode.clone(),
+        answers: r
+            .response
+            .answers
+            .iter()
+            .map(|a| match &a.data {
+                AnswerData::Addr(ip) => ip.to_string(),
+                AnswerData::Cname(c) => c.clone(),
+            })
+            .collect(),
+        server: endpoint(r.server),
+        app: None,
+    }
+}
+
+pub fn severity(s: analyzer::Severity) -> p::Severity {
+    match s {
+        analyzer::Severity::Info => p::Severity::Info,
+        analyzer::Severity::Low => p::Severity::Low,
+        analyzer::Severity::Medium => p::Severity::Medium,
+        analyzer::Severity::High => p::Severity::High,
+        analyzer::Severity::Critical => p::Severity::Critical,
+    }
+}
+
+/// An analyzer finding as an alert.
+pub fn finding(f: analyzer::Finding) -> NewAlert {
+    NewAlert {
+        key: f.key,
+        tool_id: f.tool_id.into(),
+        severity: severity(f.severity),
+        title: f.title,
+        detail: f.detail,
+        ts_ms: f.ts.as_millis(),
+        flow_id: f.flow_id,
+        app: None,
+        rule_id: None,
+        data: f.data,
+    }
+}

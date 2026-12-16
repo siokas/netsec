@@ -1,0 +1,8 @@
+{
+  "type": "hello",
+  "protocol": 1,
+  "encodings": [
+    "json"
+  ],
+  "client": "NetsecApp/0.1.0"
+}

@@ -1,0 +1,1900 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ProtocolV1",
+  "description": "Root type used only for JSON Schema export.",
+  "type": "object",
+  "properties": {
+    "client": {
+      "$ref": "#/$defs/ClientMessage"
+    },
+    "server": {
+      "$ref": "#/$defs/ServerMessage"
+    }
+  },
+  "required": [
+    "client",
+    "server"
+  ],
+  "$defs": {
+    "AppRef": {
+      "type": "object",
+      "properties": {
+        "bundle_path": {
+          "description": "Enclosing `.app` bundle, used by the client to look up the icon.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "exe_path": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "name": {
+          "type": "string"
+        },
+        "pid": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "signing": {
+          "$ref": "#/$defs/Signing"
+        }
+      },
+      "required": [
+        "pid",
+        "name",
+        "signing"
+      ]
+    },
+    "AppStats": {
+      "type": "object",
+      "properties": {
+        "app": {
+          "$ref": "#/$defs/AppRef"
+        },
+        "bytes_in": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "bytes_out": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "flows_active": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "flows_total": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "key": {
+          "description": "Stable grouping key: signing identifier when known, else executable path,\nelse process name.",
+          "type": "string"
+        },
+        "series": {
+          "description": "10 second buckets, oldest first.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SeriesPoint"
+          }
+        }
+      },
+      "required": [
+        "key",
+        "app",
+        "bytes_in",
+        "bytes_out",
+        "flows_active",
+        "flows_total",
+        "series"
+      ]
+    },
+    "AppsDelta": {
+      "type": "object",
+      "properties": {
+        "apps": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AppStats"
+          }
+        },
+        "seq": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "seq",
+        "apps"
+      ]
+    },
+    "AppsSnapshot": {
+      "type": "object",
+      "properties": {
+        "apps": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AppStats"
+          }
+        },
+        "id": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "apps"
+      ]
+    },
+    "CaptureMode": {
+      "type": "string",
+      "enum": [
+        "pktap",
+        "bpf",
+        "replay"
+      ]
+    },
+    "ClientMessage": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "client": {
+              "type": "string"
+            },
+            "encodings": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "protocol": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "hello"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "protocol",
+            "encodings",
+            "client"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "topics": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Topic"
+              }
+            },
+            "type": {
+              "type": "string",
+              "const": "subscribe"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "topics"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "topics": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Topic"
+              }
+            },
+            "type": {
+              "type": "string",
+              "const": "unsubscribe"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "topics"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "filter": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/FlowFilter"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "limit": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "get_flows"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "limit"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "get_apps"
+            },
+            "window_secs": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "window_secs"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "limit": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "since_ms": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            },
+            "type": {
+              "type": "string",
+              "const": "get_dns"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "limit"
+          ]
+        },
+        {
+          "description": "A request with no parameters besides the optional correlation id.",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "get_status"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "A request with no parameters besides the optional correlation id.",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "get_tools"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "A request with no parameters besides the optional correlation id.",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "ping"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "limit": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "since_ms": {
+              "description": "Only findings updated at or after this time.",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            },
+            "type": {
+              "type": "string",
+              "const": "get_findings"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "limit"
+          ]
+        },
+        {
+          "description": "Selects findings by id, or all of them.",
+          "type": "object",
+          "properties": {
+            "all": {
+              "type": "boolean",
+              "default": false
+            },
+            "finding_ids": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0
+              }
+            },
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "ack_findings"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Selects findings by id, or all of them.",
+          "type": "object",
+          "properties": {
+            "all": {
+              "type": "boolean",
+              "default": false
+            },
+            "finding_ids": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "type": "integer",
+                "format": "uint64",
+                "minimum": 0
+              }
+            },
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "delete_findings"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "A request with no parameters besides the optional correlation id.",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "get_rules"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "rule": {
+              "$ref": "#/$defs/RuleSpec"
+            },
+            "type": {
+              "type": "string",
+              "const": "save_rule"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "rule"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "rule_id": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "delete_rule"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "rule_id"
+          ]
+        }
+      ]
+    },
+    "Counters": {
+      "type": "object",
+      "properties": {
+        "bytes": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "dropped_kernel": {
+          "description": "Packets the kernel BPF buffer dropped.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "dropped_ring": {
+          "description": "Packets dropped because the capture → analysis ring was full.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "flows_evicted": {
+          "description": "Flows evicted because the flow table was full.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "parse_errors": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "pkts": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "pkts",
+        "bytes",
+        "dropped_ring",
+        "dropped_kernel",
+        "parse_errors",
+        "flows_evicted"
+      ]
+    },
+    "Direction": {
+      "type": "string",
+      "enum": [
+        "outbound",
+        "inbound",
+        "unknown"
+      ]
+    },
+    "DnsEvent": {
+      "type": "object",
+      "properties": {
+        "answers": {
+          "description": "Addresses and CNAME targets from the answer section.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "app": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AppRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "qtype": {
+          "type": "string"
+        },
+        "query": {
+          "type": "string"
+        },
+        "rcode": {
+          "type": "string"
+        },
+        "server": {
+          "$ref": "#/$defs/Endpoint"
+        },
+        "ts_ms": {
+          "type": "integer",
+          "format": "int64"
+        }
+      },
+      "required": [
+        "ts_ms",
+        "query",
+        "qtype",
+        "rcode",
+        "answers",
+        "server"
+      ]
+    },
+    "DnsEvents": {
+      "type": "object",
+      "properties": {
+        "events": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/DnsEvent"
+          }
+        },
+        "id": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "events"
+      ]
+    },
+    "Endpoint": {
+      "type": "object",
+      "properties": {
+        "ip": {
+          "description": "Textual IPv4 or IPv6 address.",
+          "type": "string"
+        },
+        "port": {
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        }
+      },
+      "required": [
+        "ip",
+        "port"
+      ]
+    },
+    "Enforcement": {
+      "type": "object",
+      "properties": {
+        "backend": {
+          "description": "`\"pf\"` or `\"none\"`.",
+          "type": "string"
+        },
+        "blocked": {
+          "description": "Addresses currently blocked.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "message": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/EnforcementState"
+        }
+      },
+      "required": [
+        "backend",
+        "state",
+        "blocked"
+      ]
+    },
+    "EnforcementState": {
+      "oneOf": [
+        {
+          "description": "Blocking is switched off in the configuration.",
+          "type": "string",
+          "const": "disabled"
+        },
+        {
+          "description": "Ready; nothing to block right now (pf untouched).",
+          "type": "string",
+          "const": "idle"
+        },
+        {
+          "description": "Block rules are installed in the pf anchor.",
+          "type": "string",
+          "const": "active"
+        },
+        {
+          "description": "The backend cannot be used (for example the daemon is not root).\nBlock rules still raise alerts, marked as not enforced.",
+          "type": "string",
+          "const": "unavailable"
+        },
+        {
+          "description": "The last update failed; `message` says why.",
+          "type": "string",
+          "const": "error"
+        }
+      ]
+    },
+    "ErrorCode": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "unsupported_protocol",
+            "unsupported_encoding",
+            "handshake_required",
+            "invalid_request",
+            "rate_limited",
+            "internal"
+          ]
+        },
+        {
+          "description": "The referenced rule or finding does not exist.",
+          "type": "string",
+          "const": "not_found"
+        },
+        {
+          "description": "A limit such as the maximum number of rules was reached.",
+          "type": "string",
+          "const": "limit_reached"
+        }
+      ]
+    },
+    "ErrorMsg": {
+      "type": "object",
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/ErrorCode"
+        },
+        "id": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "message": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "message"
+      ]
+    },
+    "Finding": {
+      "description": "Generic result of any analyzer (\"tool\") or rule: an alert. Tools put\ntheir specific data in `data`; clients without a dedicated view show\n`title`/`detail`. The same `finding_id` is pushed again when the alert is\nupdated (it happened again: `count` and `last_ts_ms` grow).",
+      "type": "object",
+      "properties": {
+        "acknowledged": {
+          "type": "boolean",
+          "default": false
+        },
+        "app": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AppRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "count": {
+          "type": "integer",
+          "format": "uint64",
+          "default": 1,
+          "minimum": 0
+        },
+        "data": {
+          "default": null
+        },
+        "detail": {
+          "type": "string"
+        },
+        "finding_id": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "flow_id": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "last_ts_ms": {
+          "description": "Latest occurrence.",
+          "type": "integer",
+          "format": "int64",
+          "default": 0
+        },
+        "rule_id": {
+          "description": "Set for findings produced by a rule.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "severity": {
+          "$ref": "#/$defs/Severity"
+        },
+        "title": {
+          "type": "string"
+        },
+        "tool_id": {
+          "description": "`\"scan.detect\"`, `\"rules\"`, ...",
+          "type": "string"
+        },
+        "ts_ms": {
+          "description": "First occurrence.",
+          "type": "integer",
+          "format": "int64"
+        }
+      },
+      "required": [
+        "finding_id",
+        "tool_id",
+        "severity",
+        "title",
+        "detail",
+        "ts_ms"
+      ]
+    },
+    "FindingsChanged": {
+      "description": "Findings acknowledged or deleted by any client.",
+      "type": "object",
+      "properties": {
+        "acknowledged": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          }
+        },
+        "removed": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          }
+        }
+      }
+    },
+    "FindingsSnapshot": {
+      "type": "object",
+      "properties": {
+        "findings": {
+          "description": "Most recently updated first.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Finding"
+          }
+        },
+        "id": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "findings"
+      ]
+    },
+    "Flow": {
+      "type": "object",
+      "properties": {
+        "app": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AppRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "bytes_in": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "bytes_out": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "direction": {
+          "$ref": "#/$defs/Direction"
+        },
+        "first_seen_ms": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "id": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "iface": {
+          "type": "string"
+        },
+        "last_seen_ms": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "local": {
+          "$ref": "#/$defs/Endpoint"
+        },
+        "pkts_in": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "pkts_out": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "proto": {
+          "$ref": "#/$defs/L4Proto"
+        },
+        "remote": {
+          "$ref": "#/$defs/Endpoint"
+        },
+        "remote_name": {
+          "$ref": "#/$defs/RemoteName"
+        },
+        "state": {
+          "$ref": "#/$defs/FlowState"
+        },
+        "tls": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TlsInfo"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "proto",
+        "local",
+        "remote",
+        "direction",
+        "iface",
+        "first_seen_ms",
+        "last_seen_ms",
+        "bytes_out",
+        "bytes_in",
+        "pkts_out",
+        "pkts_in",
+        "state",
+        "remote_name"
+      ]
+    },
+    "FlowFilter": {
+      "type": "object",
+      "properties": {
+        "active_only": {
+          "type": "boolean",
+          "default": false
+        },
+        "proto": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/L4Proto"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "text": {
+          "description": "Case-insensitive substring over process name, remote name and remote IP.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "FlowState": {
+      "type": "string",
+      "enum": [
+        "active",
+        "closed"
+      ]
+    },
+    "FlowsDelta": {
+      "type": "object",
+      "properties": {
+        "closed": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "uint64",
+            "minimum": 0
+          }
+        },
+        "seq": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "upserts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Flow"
+          }
+        }
+      },
+      "required": [
+        "seq",
+        "upserts",
+        "closed"
+      ]
+    },
+    "FlowsSnapshot": {
+      "type": "object",
+      "properties": {
+        "flows": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Flow"
+          }
+        },
+        "id": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "flows"
+      ]
+    },
+    "InterfaceInfo": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "up": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "name",
+        "up"
+      ]
+    },
+    "L4Proto": {
+      "type": "string",
+      "enum": [
+        "tcp",
+        "udp",
+        "icmp",
+        "other"
+      ]
+    },
+    "NameSource": {
+      "type": "string",
+      "enum": [
+        "sni",
+        "dns",
+        "none"
+      ]
+    },
+    "RemoteName": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "source": {
+          "$ref": "#/$defs/NameSource"
+        }
+      },
+      "required": [
+        "source"
+      ]
+    },
+    "Rule": {
+      "description": "A stored rule with its runtime counters.",
+      "type": "object",
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/RuleAction"
+        },
+        "blocked": {
+          "description": "Addresses this rule currently blocks.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "created_ms": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "hits": {
+          "description": "Flows matched since the daemon started.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "last_hit_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "match": {
+          "$ref": "#/$defs/RuleMatch"
+        },
+        "name": {
+          "type": "string"
+        },
+        "rule_id": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "severity": {
+          "$ref": "#/$defs/Severity"
+        },
+        "updated_ms": {
+          "type": "integer",
+          "format": "int64"
+        }
+      },
+      "required": [
+        "rule_id",
+        "name",
+        "enabled",
+        "action",
+        "severity",
+        "match",
+        "created_ms",
+        "updated_ms",
+        "hits",
+        "blocked"
+      ]
+    },
+    "RuleAction": {
+      "oneOf": [
+        {
+          "description": "Raise an alert when a flow matches.",
+          "type": "string",
+          "const": "alert"
+        },
+        {
+          "description": "Block the remote address (pf) and raise an alert.",
+          "type": "string",
+          "const": "block"
+        }
+      ]
+    },
+    "RuleMatch": {
+      "description": "Conditions of a rule. All given conditions must hold; at least one of\n`app`, `host`, `ip`, `port` or `ja4` is required.",
+      "type": "object",
+      "properties": {
+        "app": {
+          "description": "App key (signing identifier or executable path) or app name, case-insensitive.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "direction": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Direction"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "host": {
+          "description": "Domain; matches the name and all its subdomains (`*.` prefix optional).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ip": {
+          "description": "Remote address or network (`203.0.113.7`, `198.51.100.0/24`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ja4": {
+          "description": "JA4 TLS client fingerprint.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "port": {
+          "description": "Remote port.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "proto": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/L4Proto"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "RuleSaved": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "rule": {
+          "$ref": "#/$defs/Rule"
+        }
+      },
+      "required": [
+        "rule"
+      ]
+    },
+    "RuleSpec": {
+      "description": "A rule as sent by a client. Without `rule_id` it creates a rule; with one\nit replaces that rule.",
+      "type": "object",
+      "properties": {
+        "action": {
+          "$ref": "#/$defs/RuleAction"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "match": {
+          "$ref": "#/$defs/RuleMatch"
+        },
+        "name": {
+          "type": "string"
+        },
+        "rule_id": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "severity": {
+          "$ref": "#/$defs/Severity"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "enabled",
+        "action",
+        "severity",
+        "match"
+      ]
+    },
+    "Rules": {
+      "type": "object",
+      "properties": {
+        "enforcement": {
+          "$ref": "#/$defs/Enforcement"
+        },
+        "id": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "rules": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Rule"
+          }
+        }
+      },
+      "required": [
+        "rules",
+        "enforcement"
+      ]
+    },
+    "SeriesPoint": {
+      "type": "object",
+      "properties": {
+        "in": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "out": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "t_ms": {
+          "type": "integer",
+          "format": "int64"
+        }
+      },
+      "required": [
+        "t_ms",
+        "in",
+        "out"
+      ]
+    },
+    "ServerMessage": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "welcome"
+            }
+          },
+          "$ref": "#/$defs/Welcome",
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "status"
+            }
+          },
+          "$ref": "#/$defs/Status",
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "flows_snapshot"
+            }
+          },
+          "$ref": "#/$defs/FlowsSnapshot",
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "flows_delta"
+            }
+          },
+          "$ref": "#/$defs/FlowsDelta",
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "apps_snapshot"
+            }
+          },
+          "$ref": "#/$defs/AppsSnapshot",
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "apps_delta"
+            }
+          },
+          "$ref": "#/$defs/AppsDelta",
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "dns_events"
+            }
+          },
+          "$ref": "#/$defs/DnsEvents",
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "finding"
+            }
+          },
+          "$ref": "#/$defs/Finding",
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "findings_snapshot"
+            }
+          },
+          "$ref": "#/$defs/FindingsSnapshot",
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "findings_changed"
+            }
+          },
+          "$ref": "#/$defs/FindingsChanged",
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "rules"
+            }
+          },
+          "$ref": "#/$defs/Rules",
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "rule_saved"
+            }
+          },
+          "$ref": "#/$defs/RuleSaved",
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "tools"
+            }
+          },
+          "$ref": "#/$defs/Tools",
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "A request with no parameters besides the optional correlation id.",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "pong"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Success reply to requests that return nothing else.",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "ok"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "error"
+            }
+          },
+          "$ref": "#/$defs/ErrorMsg",
+          "required": [
+            "type"
+          ]
+        }
+      ]
+    },
+    "Severity": {
+      "type": "string",
+      "enum": [
+        "info",
+        "low",
+        "medium",
+        "high",
+        "critical"
+      ]
+    },
+    "Signing": {
+      "type": "object",
+      "properties": {
+        "platform_binary": {
+          "type": "boolean"
+        },
+        "signing_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "status": {
+          "$ref": "#/$defs/SigningStatus"
+        },
+        "team_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "status",
+        "platform_binary"
+      ]
+    },
+    "SigningStatus": {
+      "type": "string",
+      "enum": [
+        "valid",
+        "adhoc",
+        "unsigned",
+        "invalid",
+        "unknown"
+      ]
+    },
+    "Status": {
+      "type": "object",
+      "properties": {
+        "capture_mode": {
+          "$ref": "#/$defs/CaptureMode"
+        },
+        "counters": {
+          "$ref": "#/$defs/Counters"
+        },
+        "enforcement": {
+          "$ref": "#/$defs/Enforcement",
+          "default": {
+            "backend": "",
+            "blocked": 0,
+            "state": "disabled"
+          }
+        },
+        "findings_unacknowledged": {
+          "description": "Alerts not yet acknowledged.",
+          "type": "integer",
+          "format": "uint64",
+          "default": 0,
+          "minimum": 0
+        },
+        "flows_active": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "id": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "interfaces": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/InterfaceInfo"
+          }
+        },
+        "uptime_ms": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "uptime_ms",
+        "capture_mode",
+        "interfaces",
+        "counters",
+        "flows_active"
+      ]
+    },
+    "TlsInfo": {
+      "type": "object",
+      "properties": {
+        "alpn": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "ja4": {
+          "description": "JA4 fingerprint of the ClientHello.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sni": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "version": {
+          "description": "Negotiated version from the ServerHello when seen (\"1.2\", \"1.3\"), else the\nhighest version offered by the client.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "alpn"
+      ]
+    },
+    "ToolInfo": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "enabled"
+      ]
+    },
+    "Tools": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "tools": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ToolInfo"
+          }
+        }
+      },
+      "required": [
+        "tools"
+      ]
+    },
+    "Topic": {
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "flows",
+            "apps",
+            "dns",
+            "status"
+          ]
+        },
+        {
+          "description": "Alerts: `finding` pushes and `findings_changed`.",
+          "type": "string",
+          "const": "findings"
+        },
+        {
+          "description": "`rules` pushes whenever rules or enforcement change.",
+          "type": "string",
+          "const": "rules"
+        }
+      ]
+    },
+    "Welcome": {
+      "type": "object",
+      "properties": {
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "daemon": {
+          "type": "string"
+        },
+        "encoding": {
+          "type": "string"
+        },
+        "protocol": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "protocol",
+        "encoding",
+        "daemon",
+        "capabilities"
+      ]
+    }
+  }
+}

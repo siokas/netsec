@@ -1,0 +1,6 @@
+{
+  "type": "error",
+  "id": 9,
+  "code": "invalid_request",
+  "message": "invalid limit: must be 1..=5000"
+}

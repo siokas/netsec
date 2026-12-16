@@ -1,0 +1,23 @@
+[package]
+name = "netsec-enforce-pf"
+description = "VerdictSink over a pf anchor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+netsec-core.workspace = true
+pfctl.workspace = true
+libc.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints.rust]
+# Two ioctls (DIOCSTARTREF / DIOCSTOPREF) that the pfctl crate does not wrap.
+unsafe_code = "allow"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

@@ -1,0 +1,5 @@
+{
+  "type": "get_findings",
+  "id": 12,
+  "limit": 500
+}

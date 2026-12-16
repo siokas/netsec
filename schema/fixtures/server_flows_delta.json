@@ -1,0 +1,55 @@
+{
+  "type": "flows_delta",
+  "seq": 42,
+  "upserts": [
+    {
+      "id": 812734,
+      "proto": "tcp",
+      "local": {
+        "ip": "192.168.1.20",
+        "port": 53122
+      },
+      "remote": {
+        "ip": "2606:4700::6810:84e5",
+        "port": 443
+      },
+      "direction": "outbound",
+      "iface": "en0",
+      "first_seen_ms": 1765823000123,
+      "last_seen_ms": 1765823004567,
+      "bytes_out": 1820,
+      "bytes_in": 48211,
+      "pkts_out": 14,
+      "pkts_in": 41,
+      "state": "active",
+      "remote_name": {
+        "name": "www.example.com",
+        "source": "sni"
+      },
+      "tls": {
+        "sni": "www.example.com",
+        "alpn": [
+          "h2",
+          "http/1.1"
+        ],
+        "version": "1.3",
+        "ja4": "t13d1516h2_8daaf6152771_b186095e22b6"
+      },
+      "app": {
+        "pid": 412,
+        "name": "Safari",
+        "exe_path": "/Applications/Safari.app/Contents/MacOS/Safari",
+        "bundle_path": "/Applications/Safari.app",
+        "signing": {
+          "status": "valid",
+          "signing_id": "com.apple.Safari",
+          "platform_binary": true
+        }
+      }
+    }
+  ],
+  "closed": [
+    7,
+    8
+  ]
+}

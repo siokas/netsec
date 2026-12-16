@@ -1,0 +1,49 @@
+# netsecd configuration. Installed at /usr/local/etc/netsec/netsecd.toml.
+# Every key is optional; the values below are the defaults unless noted.
+
+[socket]
+path = "/var/run/netsecd.sock"
+# Only this user (and root) may connect. `make install` writes your uid here.
+allowed_uid = 501
+max_clients = 8
+
+[capture]
+# "auto" uses pktap (per-packet process info) and falls back to per-interface BPF.
+mode = "auto"
+pool_slots = 8192
+# BPF mode only: interface name prefixes to skip.
+exclude = ["awdl", "llw", "anpi"]
+
+[flows]
+max_flows = 65536
+tcp_idle_secs = 300
+udp_idle_secs = 60
+other_idle_secs = 30
+
+[log]
+dir = "/var/log/netsec"
+level = "info"
+keep_days = 7
+
+[rules]
+# Written by the daemon when you edit rules in the app.
+path = "/usr/local/etc/netsec/rules.json"
+
+[enforce]
+# "pf": block rules are enforced in the pf anchor com.apple/netsec.
+# "none": block rules only raise alerts.
+backend = "pf"
+token_file = "/var/run/netsecd.pftoken"
+
+[alerts]
+max = 2000
+
+[scan]
+enabled = true
+window_secs = 10
+port_threshold = 20   # distinct ports on one host
+host_threshold = 20   # distinct hosts probed
+arp_threshold = 30    # distinct ARP targets
+ping_threshold = 10   # distinct ping targets
+# Sources that are never reported, e.g. your router:
+allow = []

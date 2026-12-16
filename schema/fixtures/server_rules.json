@@ -1,0 +1,28 @@
+{
+  "type": "rules",
+  "id": 13,
+  "rules": [
+    {
+      "rule_id": 3,
+      "name": "Block tracker",
+      "enabled": true,
+      "action": "block",
+      "severity": "medium",
+      "match": {
+        "host": "tracker.example",
+        "port": 443,
+        "proto": "tcp"
+      },
+      "created_ms": 1765820000000,
+      "updated_ms": 1765821000000,
+      "hits": 5,
+      "last_hit_ms": 1765823000900,
+      "blocked": 2
+    }
+  ],
+  "enforcement": {
+    "backend": "pf",
+    "state": "active",
+    "blocked": 2
+  }
+}

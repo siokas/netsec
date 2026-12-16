@@ -1,0 +1,9 @@
+{
+  "type": "subscribe",
+  "id": 1,
+  "topics": [
+    "flows",
+    "apps",
+    "status"
+  ]
+}

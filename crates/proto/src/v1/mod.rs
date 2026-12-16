@@ -1,0 +1,334 @@
+//! Protocol version 1 messages.
+//!
+//! Conventions: field names are `snake_case`, timestamps are Unix epoch
+//! milliseconds (`i64`), byte/packet counters are `u64`. Every message is a
+//! JSON object whose `type` field selects the variant. Requests may carry an
+//! `id`; the matching response echoes it. Pushed events have no `id`.
+//!
+//! The daemon rejects unknown fields in client input; clients should ignore
+//! unknown fields in daemon output so the daemon can add fields compatibly.
+
+mod types;
+mod validate;
+
+pub use types::*;
+pub use validate::{ValidationError, limits};
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+// ---------------------------------------------------------------- client → daemon
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ClientMessage {
+    Hello(Hello),
+    Subscribe(Subscribe),
+    Unsubscribe(Subscribe),
+    GetFlows(GetFlows),
+    GetApps(GetApps),
+    GetDns(GetDns),
+    GetStatus(Simple),
+    GetTools(Simple),
+    Ping(Simple),
+    GetFindings(GetFindings),
+    AckFindings(SelectFindings),
+    DeleteFindings(SelectFindings),
+    GetRules(Simple),
+    SaveRule(SaveRule),
+    DeleteRule(DeleteRule),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Hello {
+    pub protocol: u32,
+    pub encodings: Vec<String>,
+    pub client: String,
+}
+
+/// A request with no parameters besides the optional correlation id.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Simple {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Subscribe {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub topics: Vec<Topic>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Topic {
+    Flows,
+    Apps,
+    Dns,
+    Status,
+    /// Alerts: `finding` pushes and `findings_changed`.
+    Findings,
+    /// `rules` pushes whenever rules or enforcement change.
+    Rules,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GetFlows {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<FlowFilter>,
+    pub limit: u32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FlowFilter {
+    /// Case-insensitive substring over process name, remote name and remote IP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proto: Option<L4Proto>,
+    #[serde(default)]
+    pub active_only: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GetApps {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub window_secs: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GetDns {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub limit: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GetFindings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub limit: u32,
+    /// Only findings updated at or after this time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_ms: Option<i64>,
+}
+
+/// Selects findings by id, or all of them.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SelectFindings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    #[serde(default)]
+    pub finding_ids: Vec<u64>,
+    #[serde(default)]
+    pub all: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SaveRule {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub rule: RuleSpec,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteRule {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub rule_id: u64,
+}
+
+// ---------------------------------------------------------------- daemon → client
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ServerMessage {
+    Welcome(Welcome),
+    Status(Status),
+    FlowsSnapshot(FlowsSnapshot),
+    FlowsDelta(FlowsDelta),
+    AppsSnapshot(AppsSnapshot),
+    AppsDelta(AppsDelta),
+    DnsEvents(DnsEvents),
+    Finding(Finding),
+    FindingsSnapshot(FindingsSnapshot),
+    FindingsChanged(FindingsChanged),
+    Rules(Rules),
+    RuleSaved(RuleSaved),
+    Tools(Tools),
+    Pong(Simple),
+    /// Success reply to requests that return nothing else.
+    Ok(Simple),
+    Error(ErrorMsg),
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct FindingsSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    /// Most recently updated first.
+    pub findings: Vec<Finding>,
+}
+
+/// Findings acknowledged or deleted by any client.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct FindingsChanged {
+    #[serde(default)]
+    pub acknowledged: Vec<u64>,
+    #[serde(default)]
+    pub removed: Vec<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Rules {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub rules: Vec<Rule>,
+    pub enforcement: Enforcement,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RuleSaved {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub rule: Rule,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Welcome {
+    pub protocol: u32,
+    pub encoding: String,
+    pub daemon: String,
+    pub capabilities: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Status {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub uptime_ms: u64,
+    pub capture_mode: CaptureMode,
+    pub interfaces: Vec<InterfaceInfo>,
+    pub counters: Counters,
+    pub flows_active: u64,
+    #[serde(default)]
+    pub enforcement: Enforcement,
+    /// Alerts not yet acknowledged.
+    #[serde(default)]
+    pub findings_unacknowledged: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct FlowsSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub flows: Vec<Flow>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct FlowsDelta {
+    pub seq: u64,
+    pub upserts: Vec<Flow>,
+    pub closed: Vec<FlowId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AppsSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub apps: Vec<AppStats>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AppsDelta {
+    pub seq: u64,
+    pub apps: Vec<AppStats>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DnsEvents {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub events: Vec<DnsEvent>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Tools {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub tools: Vec<ToolInfo>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ErrorMsg {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub code: ErrorCode,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    UnsupportedProtocol,
+    UnsupportedEncoding,
+    HandshakeRequired,
+    InvalidRequest,
+    RateLimited,
+    /// The referenced rule or finding does not exist.
+    NotFound,
+    /// A limit such as the maximum number of rules was reached.
+    LimitReached,
+    Internal,
+}
+
+/// Root type used only for JSON Schema export.
+#[derive(JsonSchema)]
+#[allow(dead_code)]
+pub struct ProtocolV1 {
+    pub client: ClientMessage,
+    pub server: ServerMessage,
+}
+
+/// JSON Schema for the whole v1 protocol, pretty-printed with a trailing newline.
+pub fn schema_json() -> String {
+    let schema = schemars::schema_for!(ProtocolV1);
+    let mut s = serde_json::to_string_pretty(&schema).expect("schema serializes");
+    s.push('\n');
+    s
+}
+
+impl ClientMessage {
+    /// Correlation id of a request, if any.
+    pub fn id(&self) -> Option<u64> {
+        match self {
+            Self::Hello(_) => None,
+            Self::Subscribe(m) | Self::Unsubscribe(m) => m.id,
+            Self::GetFlows(m) => m.id,
+            Self::GetApps(m) => m.id,
+            Self::GetDns(m) => m.id,
+            Self::GetStatus(m) | Self::GetTools(m) | Self::Ping(m) | Self::GetRules(m) => m.id,
+            Self::GetFindings(m) => m.id,
+            Self::AckFindings(m) | Self::DeleteFindings(m) => m.id,
+            Self::SaveRule(m) => m.id,
+            Self::DeleteRule(m) => m.id,
+        }
+    }
+}

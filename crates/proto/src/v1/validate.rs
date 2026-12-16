@@ -1,0 +1,202 @@
+//! Input validation for client messages. Everything the daemon accepts goes
+//! through [`ClientMessage::validate`] before it is acted on.
+
+use super::*;
+use thiserror::Error;
+
+pub mod limits {
+    pub const MAX_FLOWS: u32 = 5000;
+    pub const MAX_DNS: u32 = 5000;
+    pub const MIN_WINDOW_SECS: u32 = 60;
+    pub const MAX_WINDOW_SECS: u32 = 86_400;
+    pub const MAX_FILTER_TEXT: usize = 128;
+    pub const MAX_CLIENT_NAME: usize = 64;
+    pub const MAX_ENCODINGS: usize = 8;
+    pub const MAX_ENCODING_LEN: usize = 16;
+    pub const MAX_TOPICS: usize = 16;
+    pub const MAX_FINDINGS: u32 = 2000;
+    pub const MAX_SELECT: usize = 2000;
+    pub const MAX_RULE_NAME: usize = 64;
+    pub const MAX_APP: usize = 256;
+    pub const MAX_HOST: usize = 253;
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+#[error("invalid {field}: {reason}")]
+pub struct ValidationError {
+    pub field: &'static str,
+    pub reason: &'static str,
+}
+
+fn err(field: &'static str, reason: &'static str) -> ValidationError {
+    ValidationError { field, reason }
+}
+
+fn printable(s: &str) -> bool {
+    !s.chars().any(char::is_control)
+}
+
+impl ClientMessage {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        use limits::*;
+        match self {
+            Self::Hello(h) => {
+                if h.client.len() > MAX_CLIENT_NAME || !printable(&h.client) {
+                    return Err(err("client", "too long or not printable"));
+                }
+                if h.encodings.is_empty() || h.encodings.len() > MAX_ENCODINGS {
+                    return Err(err("encodings", "must list 1..=8 encodings"));
+                }
+                if h.encodings
+                    .iter()
+                    .any(|e| e.len() > MAX_ENCODING_LEN || !printable(e))
+                {
+                    return Err(err("encodings", "entry too long or not printable"));
+                }
+            }
+            Self::Subscribe(s) | Self::Unsubscribe(s) => {
+                if s.topics.is_empty() || s.topics.len() > MAX_TOPICS {
+                    return Err(err("topics", "must list 1..=16 topics"));
+                }
+            }
+            Self::GetFlows(g) => {
+                if g.limit == 0 || g.limit > MAX_FLOWS {
+                    return Err(err("limit", "must be 1..=5000"));
+                }
+                if let Some(t) = g.filter.as_ref().and_then(|f| f.text.as_ref())
+                    && (t.len() > MAX_FILTER_TEXT || !printable(t))
+                {
+                    return Err(err("filter.text", "too long or not printable"));
+                }
+            }
+            Self::GetApps(g) => {
+                if !(MIN_WINDOW_SECS..=MAX_WINDOW_SECS).contains(&g.window_secs) {
+                    return Err(err("window_secs", "must be 60..=86400"));
+                }
+            }
+            Self::GetDns(g) => {
+                if g.limit == 0 || g.limit > MAX_DNS {
+                    return Err(err("limit", "must be 1..=5000"));
+                }
+            }
+            Self::GetFindings(g) => {
+                if g.limit == 0 || g.limit > MAX_FINDINGS {
+                    return Err(err("limit", "must be 1..=2000"));
+                }
+            }
+            Self::AckFindings(s) | Self::DeleteFindings(s) => {
+                if s.finding_ids.len() > MAX_SELECT {
+                    return Err(err("finding_ids", "at most 2000 ids"));
+                }
+                if s.finding_ids.is_empty() != s.all {
+                    return Err(err("finding_ids", "give ids or all=true, not both"));
+                }
+            }
+            Self::SaveRule(r) => r.rule.validate()?,
+            Self::DeleteRule(_)
+            | Self::GetRules(_)
+            | Self::GetStatus(_)
+            | Self::GetTools(_)
+            | Self::Ping(_) => {}
+        }
+        Ok(())
+    }
+}
+
+/// Parses `addr` or `addr/prefix`, returning the address and prefix length.
+pub fn parse_net(s: &str) -> Option<(std::net::IpAddr, u8)> {
+    let (a, p) = match s.split_once('/') {
+        Some((a, p)) => (a, Some(p)),
+        None => (s, None),
+    };
+    let addr: std::net::IpAddr = a.parse().ok()?;
+    let max = if addr.is_ipv4() { 32 } else { 128 };
+    let prefix = match p {
+        Some(p) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => p.parse().ok()?,
+        Some(_) => return None,
+        None => max,
+    };
+    (prefix <= max).then_some((addr, prefix))
+}
+
+/// Accepts `example.com` or `*.example.com`: DNS name characters only.
+fn valid_host(h: &str) -> bool {
+    let h = h.strip_prefix("*.").unwrap_or(h);
+    !h.is_empty()
+        && h.len() <= limits::MAX_HOST
+        && !h.starts_with('.')
+        && h.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'))
+}
+
+fn valid_ja4(s: &str) -> bool {
+    let parts: Vec<&str> = s.split('_').collect();
+    parts.len() == 3
+        && parts[0].len() == 10
+        && parts[0].bytes().all(|b| b.is_ascii_alphanumeric())
+        && parts[1..]
+            .iter()
+            .all(|p| p.len() == 12 && p.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+impl RuleSpec {
+    pub fn validate(&self) -> Result<(), ValidationError> {
+        use limits::*;
+        let n = self.name.trim();
+        if n.is_empty() || n.chars().count() > MAX_RULE_NAME || !printable(n) {
+            return Err(err("rule.name", "must be 1..=64 printable characters"));
+        }
+        let m = &self.matcher;
+        if m.app.is_none()
+            && m.host.is_none()
+            && m.ip.is_none()
+            && m.port.is_none()
+            && m.ja4.is_none()
+        {
+            return Err(err("rule.match", "needs an app, host, ip, port or ja4"));
+        }
+        if let Some(a) = &m.app
+            && (a.trim().is_empty() || a.len() > MAX_APP || !printable(a))
+        {
+            return Err(err(
+                "rule.match.app",
+                "must be 1..=256 printable characters",
+            ));
+        }
+        if let Some(h) = &m.host
+            && !valid_host(h.trim().trim_end_matches('.'))
+        {
+            return Err(err("rule.match.host", "not a domain name"));
+        }
+        if let Some(ip) = &m.ip {
+            let Some((addr, prefix)) = parse_net(ip.trim()) else {
+                return Err(err("rule.match.ip", "not an address or network"));
+            };
+            let too_wide = if addr.is_ipv4() {
+                prefix < 8
+            } else {
+                prefix < 16
+            };
+            if self.action == RuleAction::Block
+                && (too_wide || addr.is_loopback() || addr.is_unspecified())
+            {
+                return Err(err(
+                    "rule.match.ip",
+                    "refusing to block loopback, unspecified or very wide networks",
+                ));
+            }
+        }
+        if m.port == Some(0) {
+            return Err(err("rule.match.port", "must be 1..=65535"));
+        }
+        if m.port.is_some() && matches!(m.proto, Some(L4Proto::Icmp | L4Proto::Other)) {
+            return Err(err("rule.match.port", "ports need tcp, udp or no protocol"));
+        }
+        if let Some(j) = &m.ja4
+            && !valid_ja4(j.trim())
+        {
+            return Err(err("rule.match.ja4", "not a JA4 fingerprint"));
+        }
+        Ok(())
+    }
+}

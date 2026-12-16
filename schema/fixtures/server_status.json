@@ -1,0 +1,26 @@
+{
+  "type": "status",
+  "uptime_ms": 3600000,
+  "capture_mode": "pktap",
+  "interfaces": [
+    {
+      "name": "en0",
+      "up": true
+    }
+  ],
+  "counters": {
+    "pkts": 120000,
+    "bytes": 98000000,
+    "dropped_ring": 0,
+    "dropped_kernel": 3,
+    "parse_errors": 1,
+    "flows_evicted": 0
+  },
+  "flows_active": 87,
+  "enforcement": {
+    "backend": "pf",
+    "state": "active",
+    "blocked": 2
+  },
+  "findings_unacknowledged": 1
+}

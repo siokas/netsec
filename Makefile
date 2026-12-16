@@ -1,0 +1,178 @@
+# netsec: build, sign, install and remove.
+#
+# Everyday targets:   make build / make test / make demo
+# System (sudo):      sudo make install / sudo make uninstall
+# Diagnostics:        make status / make logs
+
+SHELL := /bin/bash
+.DEFAULT_GOAL := help
+
+LABEL      := com.netsec.daemon
+DAEMON_DST := /usr/local/libexec/netsecd
+CONF_DIR   := /usr/local/etc/netsec
+CONF       := $(CONF_DIR)/netsecd.toml
+PLIST      := /Library/LaunchDaemons/$(LABEL).plist
+LOG_DIR    := /var/log/netsec
+SOCKET     := /var/run/netsecd.sock
+APP_DST    := /Applications/Netsec.app
+PF_ANCHOR  := com.apple/netsec
+PF_TOKEN   := /var/run/netsecd.pftoken
+
+BUILD      := build
+CARGO      := cargo
+ARM        := aarch64-apple-darwin
+X86        := x86_64-apple-darwin
+DEMO_SOCK  := $(BUILD)/netsecd-demo.sock
+
+.PHONY: help
+help: ## Show this help
+	@grep -hE '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  \033[1m%-15s\033[0m %s\n", $$1, $$2}'
+
+# ---------------------------------------------------------------- build
+
+.PHONY: build
+build: check-targets ## Universal (arm64 + x86_64) release build of daemon and app
+	$(CARGO) build --release --locked -p netsecd --target $(ARM)
+	$(CARGO) build --release --locked -p netsecd --target $(X86)
+	mkdir -p $(BUILD)
+	lipo -create -output $(BUILD)/netsecd target/$(ARM)/release/netsecd target/$(X86)/release/netsecd
+	lipo -info $(BUILD)/netsecd
+	scripts/bundle-app.sh universal $(BUILD)
+	$(MAKE) sign
+
+.PHONY: build-native
+build-native: ## Release build for this Mac's architecture only (faster)
+	$(CARGO) build --release --locked -p netsecd
+	mkdir -p $(BUILD)
+	cp target/release/netsecd $(BUILD)/netsecd
+	scripts/bundle-app.sh native $(BUILD)
+	$(MAKE) sign
+
+.PHONY: check-targets
+check-targets:
+	@rustup target list --installed | grep -q $(X86) || { \
+		echo "Missing Rust target $(X86). Install it with: rustup target add $(X86)"; exit 1; }
+
+.PHONY: sign
+sign: ## Ad-hoc sign the daemon and the app
+	codesign --force --sign - --timestamp=none --identifier $(LABEL) $(BUILD)/netsecd
+	codesign --force --sign - --timestamp=none $(BUILD)/Netsec.app
+	codesign --verify --verbose=1 $(BUILD)/netsecd $(BUILD)/Netsec.app
+
+# ---------------------------------------------------------------- test
+
+.PHONY: test
+test: ## Rust and Swift tests
+	$(CARGO) test --workspace
+	cd app && swift test
+
+.PHONY: test-fixtures
+test-fixtures: ## Parser tests against recorded pcaps (fails if missing)
+	NETSEC_REQUIRE_FIXTURES=1 $(CARGO) test -p netsec-core --test pcap_fixtures
+
+.PHONY: fixtures
+fixtures: ## Record the parser test pcaps on this Mac (asks for sudo)
+	$(CARGO) build -q -p netsec-core --example scrub_pcap
+	sudo scripts/capture-fixtures.sh
+
+.PHONY: lint
+lint: ## rustfmt check and clippy
+	$(CARGO) fmt --all --check
+	$(CARGO) clippy --workspace --all-targets -- -D warnings
+
+.PHONY: schema
+schema: ## Regenerate schema/v1.json and the golden fixtures
+	$(CARGO) run -q -p netsec-proto --bin export-schema
+
+.PHONY: spike
+spike: ## Check pktap capture on this Mac (asks for sudo)
+	$(CARGO) build -q -p netsec-capture-bpf --example pktap_spike
+	sudo target/debug/examples/pktap_spike 40
+
+# ---------------------------------------------------------------- development
+
+.PHONY: demo
+demo: ## Run the daemon on demo traffic (no root) and open the app against it
+	$(CARGO) build -q -p netsecd
+	$(CARGO) run -q -p netsecd --example demo_pcap -- $(BUILD)/demo.pcap
+	cd app && swift build -q
+	@echo "Daemon socket: $(DEMO_SOCK). Ctrl-C stops both."
+	target/debug/netsecd --config packaging/netsecd.toml.example --no-file-log --foreground \
+		--socket $(abspath $(DEMO_SOCK)) --rules $(abspath $(BUILD))/demo-rules.json \
+		--replay $(BUILD)/demo.pcap --replay-loop & \
+	DPID=$$!; trap "kill $$DPID" EXIT; sleep 1; \
+	NETSEC_SOCKET=$(abspath $(DEMO_SOCK)) $$(cd app && swift build --show-bin-path)/NetsecApp
+
+# ---------------------------------------------------------------- install (sudo)
+
+.PHONY: require-root
+require-root:
+	@[ "$$(id -u)" = 0 ] || { echo "Run with sudo: sudo make $(MAKECMDGOALS)"; exit 1; }
+	@[ -n "$$SUDO_UID" ] || { echo "Run via sudo from your own account (SUDO_UID is needed)."; exit 1; }
+
+.PHONY: install
+install: require-root ## Install daemon, LaunchDaemon, config and app; start the daemon
+	@[ -x $(BUILD)/netsecd ] && [ -d $(BUILD)/Netsec.app ] || { echo "Build first: make build (or make build-native)"; exit 1; }
+	install -d -m 755 -o root -g wheel /usr/local/libexec $(CONF_DIR)
+	install -d -m 750 -o root -g wheel $(LOG_DIR)
+	install -m 755 -o root -g wheel $(BUILD)/netsecd $(DAEMON_DST)
+	@if [ -f $(CONF) ]; then echo "keeping existing $(CONF)"; else \
+		sed "s/^allowed_uid = .*/allowed_uid = $$SUDO_UID/" packaging/netsecd.toml.example > $(CONF); \
+		chown root:wheel $(CONF); chmod 644 $(CONF); echo "wrote $(CONF) (allowed_uid = $$SUDO_UID)"; fi
+	$(DAEMON_DST) --config $(CONF) --check-config
+	sed -e "s|@DAEMON@|$(DAEMON_DST)|" -e "s|@CONFIG@|$(CONF)|" packaging/$(LABEL).plist.in > $(PLIST)
+	chown root:wheel $(PLIST); chmod 644 $(PLIST)
+	plutil -lint $(PLIST)
+	-launchctl bootout system/$(LABEL) 2>/dev/null
+	launchctl bootstrap system $(PLIST)
+	rm -rf $(APP_DST)
+	ditto $(BUILD)/Netsec.app $(APP_DST)
+	chown -R $$SUDO_UID $(APP_DST)
+	@echo "Installed. macOS may show a 'Background Items Added' notice for netsecd: allow it in"
+	@echo "System Settings > General > Login Items & Extensions. Check with: make status"
+
+.PHONY: uninstall
+uninstall: require-root ## Stop the daemon and remove every file and system change
+	-launchctl bootout system/$(LABEL) 2>/dev/null
+	-pfctl -a $(PF_ANCHOR) -F all 2>/dev/null
+	@# Release the pf enable reference of a daemon that did not stop cleanly
+	@# (a daemon that stopped normally already released it and removed the file).
+	-@t=$$(cat $(PF_TOKEN) 2>/dev/null); \
+	if printf '%s' "$$t" | grep -Eq '^[0-9]+$$'; then pfctl -X "$$t" 2>/dev/null; fi
+	rm -f $(PF_TOKEN)
+	rm -f $(PLIST) $(DAEMON_DST)
+	rm -f $(SOCKET)
+	rm -rf $(CONF_DIR) $(LOG_DIR) $(APP_DST)
+	@echo "Removed. Verify with: make verify-removed"
+
+.PHONY: verify-removed
+verify-removed: ## Check that nothing netsec installed is left behind
+	@ok=1; \
+	for p in $(DAEMON_DST) $(PLIST) $(CONF_DIR) $(LOG_DIR) $(SOCKET) $(PF_TOKEN) $(APP_DST); do \
+		if [ -e $$p ]; then echo "still present: $$p"; ok=0; fi; done; \
+	if launchctl print system/$(LABEL) >/dev/null 2>&1; then echo "still loaded: $(LABEL)"; ok=0; fi; \
+	if pgrep -x netsecd >/dev/null; then echo "still running: netsecd"; ok=0; fi; \
+	rules=$$(sudo -n pfctl -a $(PF_ANCHOR) -s rules 2>/dev/null); \
+	if [ -n "$$rules" ]; then echo "pf anchor $(PF_ANCHOR) still has rules"; ok=0; fi; \
+	[ $$ok = 1 ] && echo "netsec is fully removed." || exit 1
+
+# ---------------------------------------------------------------- diagnostics
+
+.PHONY: status
+status: ## Show whether the daemon is loaded and running
+	@launchctl print system/$(LABEL) 2>/dev/null | grep -E '^\s*(state|pid|last exit code|program)\b' || echo "$(LABEL) is not loaded"
+	@ls -l $(SOCKET) 2>/dev/null || echo "no socket at $(SOCKET)"
+	@if [ -f $(PF_TOKEN) ]; then echo "pf: netsec holds an enable reference (block rules installed)"; \
+	else echo "pf: netsec holds no enable reference"; fi
+	@echo "pf rules in $(PF_ANCHOR):"; sudo -n pfctl -a $(PF_ANCHOR) -s rules 2>/dev/null || echo "  (needs sudo: sudo pfctl -a $(PF_ANCHOR) -s rules)"
+
+.PHONY: logs
+logs: ## Follow the daemon log (JSON lines)
+	@f=$$(ls -t $(LOG_DIR)/netsecd.*.log 2>/dev/null | head -1); \
+	if [ -z "$$f" ]; then echo "No log yet in $(LOG_DIR) (try: sudo make logs)"; exit 1; fi; \
+	echo "== $$f"; tail -n 50 -F "$$f" $(LOG_DIR)/netsecd.stderr.log
+
+.PHONY: clean
+clean: ## Remove build outputs
+	$(CARGO) clean
+	rm -rf $(BUILD) app/.build

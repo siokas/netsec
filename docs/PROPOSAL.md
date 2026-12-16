@@ -1,0 +1,365 @@
+# netsec: Phase 1 proposal
+
+Status: **approved 2026-12-15.** Decisions: name `netsec` kept; Rust already installed (1.100.1); test pcaps recorded locally by script; pktap is the primary capture mode; first planned tool is network-scan detection (section 9).
+Working name: `netsec` (daemon `netsecd`, socket `/var/run/netsecd.sock`). Change it before we start if you want a different one (see Open questions).
+
+---
+
+## 0. Environment findings (this Mac, 2026-12-15)
+
+| Item | State |
+|---|---|
+| macOS | 27.2.1 (target stays macOS 26+) |
+| Xcode / Swift | Xcode 27.2, Swift 6.4.2 |
+| Rust | **Not installed.** Needs `rustup` plus targets `aarch64-apple-darwin` and `x86_64-apple-darwin` |
+| `just` | Not installed, so we use a **Makefile** (`make` is present) |
+| libpcap | System libpcap in the SDK (`/usr/bin/pcap-config` present). Apple's libpcap supports the **`pktap`** pseudo-interface |
+
+---
+
+## 1. Key design decisions (please review these first)
+
+1. **Capture via `pktap,all` where possible, per-interface BPF as a fallback.**
+   Apple's libpcap has a `pktap` pseudo-interface (see `man tcpdump`). As root, it captures all interfaces, including `lo0`, `utun*` and interfaces that appear later (VPNs). Each packet carries a header with the **PID and process name** of the owning socket. That makes app attribution exact, including short-lived connections, which polling with libproc cannot guarantee.
+   - The `pktap` header layout is Apple-specific and not formally documented as ABI. The first Phase 1 task is a **spike** to confirm it works with the `pcap` crate on this Mac.
+   - `procmap` (libproc) stays the source of executable path and code signature, and becomes the PID source when `pktap` is unavailable.
+   - All of this lives in `capture-bpf`. `core` only sees an optional `ProcHint { pid, comm }` on each packet.
+
+2. **The pf anchor is placed under `com.apple/`** (Phase 2, but it affects the design now). The stock `/etc/pf.conf` already evaluates `anchor "com.apple/*"`. Loading our rules into `com.apple/netsec` makes them take effect **without touching the main ruleset**. pf gets enabled with the reference-counted start (`DIOCSTARTREF`, which is what `pfctl -E` uses), and that reference is released on shutdown, so we never leave pf enabled if it was off before. Whether the `pfctl` crate exposes this is checked in Phase 2. If it does not, we add a thin ioctl.
+
+3. **Hot path: zero allocations per packet.**
+   - Capture runs on plain OS threads (blocking `pcap`), not on tokio.
+   - A preallocated **buffer pool** of fixed slots (snaplen 4 KiB × N slots), plus two lock-free SPSC rings (`rtrb`): `free` (slot indices) and `ready` (slot index + `PacketMeta`). The producer takes a free slot, copies the packet into it and pushes the index. If no slot is free, it **drops and increments a counter**. It never blocks.
+   - One analysis thread owns the flow table (no locks). It parses in place over `&[u8]` with `etherparse` slices and `tls-parser` / `hickory-proto` on borrowed data.
+   - Allocation happens only on flow *creation* (new key, SNI string) and in bounded per-flow TLS reassembly buffers. ClientHellos with post-quantum key shares can be larger than one segment, so reassembly is capped at 16 KiB and stops once the hello has been parsed.
+   - The analysis thread publishes batched deltas every 250 ms through a bounded `tokio::sync::mpsc` to the IPC layer. Slow IPC clients get a coalesced snapshot instead of a backlog.
+
+4. **Extensibility for future security tools.** `core` defines an **`Analyzer` trait**. Every detection or inspection feature is one analyzer registered in a pipeline:
+   ```rust
+   pub trait Analyzer: Send {
+       fn id(&self) -> &'static str;                // "tls.ja4", "dns.log", ...
+       fn interests(&self) -> Interests;            // which events it wants (bitflags)
+       fn on_packet(&mut self, ctx: &mut Ctx, pkt: &ParsedPacket) {}
+       fn on_flow_event(&mut self, ctx: &mut Ctx, ev: &FlowEvent) {}
+       fn on_tick(&mut self, ctx: &mut Ctx, now: Timestamp) {}
+       fn config_schema(&self) -> Option<serde_json::Value> { None }
+       fn configure(&mut self, cfg: &serde_json::Value) -> Result<(), ConfigError> { Ok(()) }
+   }
+   // Ctx lets an analyzer annotate flows, emit Findings (alerts), propose Verdicts, and update counters.
+   ```
+   In Phase 1, SNI, DNS name mapping and flow accounting are analyzers too, so the pattern is proven from day one. On the IPC side, analyzers report through **generic `Finding` / `ToolStatus` / `ToolConfig` messages** keyed by `tool_id`. A new tool needs no protocol version bump, and the app can show an unknown tool's findings with a generic view until it gets a dedicated one.
+
+5. **Swift side without Xcode project files.** The app is a SwiftPM package (`app/`). A make target assembles the `.app` bundle (Info.plist, resources), builds it universal (`--arch arm64 --arch x86_64`) and signs it ad hoc. The app is **not sandboxed**, because a sandboxed app cannot reach `/var/run`. IPC uses `Network.framework` (`NWEndpoint.unix(path:)`), with no third-party code.
+
+6. **Swift/Rust schema sync without codegen tools.** `proto` exports a JSON Schema (`schemars`) to `schema/v1.json` and writes **golden fixture messages** to `schema/fixtures/*.json`. A Rust test fails if the schema changes without the snapshot being updated. A Swift test decodes every fixture with the hand-written `Codable` models. Drift therefore breaks a test on one side or the other.
+
+---
+
+## 2. Folder structure
+
+```
+netsec/
+├── Cargo.toml                  # workspace, shared [workspace.dependencies], lints
+├── rust-toolchain.toml         # pinned stable + both darwin targets
+├── Makefile
+├── README.md                   # build, install, uninstall, full removal checklist
+├── docs/
+│   ├── PROPOSAL.md             # this file
+│   └── PROTOCOL.md             # IPC framing + message reference
+├── schema/
+│   ├── v1.json                 # exported JSON Schema (generated, committed)
+│   └── fixtures/*.json         # golden messages shared by Rust + Swift tests
+├── crates/
+│   ├── proto/                  # netsec-proto: IPC types, framing, schema export
+│   │   └── src/{lib.rs, frame.rs, v1/mod.rs, v1/flow.rs, v1/app.rs, v1/dns.rs, v1/tool.rs}
+│   │   └── src/bin/export-schema.rs
+│   ├── core/                   # netsec-core: no OS code
+│   │   ├── src/lib.rs
+│   │   ├── src/source.rs       # PacketSource trait, PacketMeta, SourceEvent
+│   │   ├── src/verdict.rs      # VerdictSink trait, Verdict, NoopSink
+│   │   ├── src/pool.rs         # slot pool + SPSC rings, drop counters
+│   │   ├── src/parse/{mod.rs, l2l4.rs, tls.rs, dns.rs, reassembly.rs}
+│   │   ├── src/flow/{mod.rs, key.rs, table.rs}   # 5-tuple table, idle expiry
+│   │   ├── src/analyzer/{mod.rs, accounting.rs, sni.rs, dns_names.rs}
+│   │   ├── src/names.rs        # IP → name cache from DNS answers (TTL, bounded LRU)
+│   │   └── src/pipeline.rs     # analysis loop: rings → parse → flows → analyzers → deltas
+│   │   └── tests/{parsers.rs, flows.rs, fixtures/*.pcap}
+│   ├── capture-bpf/            # netsec-capture-bpf: PacketSource over pcap
+│   │   └── src/{lib.rs, pktap.rs, interfaces.rs}
+│   ├── enforce-pf/             # netsec-enforce-pf: VerdictSink (Phase 1: compiles, NoopSink only)
+│   │   └── src/lib.rs
+│   ├── procmap/                # netsec-procmap: socket → pid → exe/signature
+│   │   └── src/{lib.rs, sockets.rs, cache.rs, codesign.rs}   # codesign = small Security.framework FFI
+│   └── daemon/                 # netsecd
+│       └── src/{main.rs, config.rs, logging.rs, wiring.rs,
+│                ipc/{mod.rs, server.rs, session.rs, peer.rs}}
+├── app/                        # SwiftUI client (SwiftPM)
+│   ├── Package.swift           # platforms: .macOS(.v26)
+│   ├── Sources/NetsecApp/
+│   │   ├── NetsecApp.swift
+│   │   ├── IPC/{Protocol.swift, Framing.swift, DaemonClient.swift}  # actor, reconnect with backoff
+│   │   ├── Stores/{FlowStore.swift, AppStore.swift}                  # @Observable, @MainActor
+│   │   ├── Views/{RootView.swift, SidebarView.swift, LiveFlowsView.swift,
+│   │   │          AppsView.swift, ConnectionBadge.swift, ComingSoonView.swift}
+│   │   └── Support/{AppIconCache.swift, Formatters.swift}
+│   ├── Resources/Info.plist
+│   └── Tests/NetsecAppTests/{FramingTests.swift, FixtureDecodingTests.swift}
+├── packaging/
+│   ├── com.netsec.daemon.plist.in
+│   └── netsecd.toml.example
+└── scripts/
+    ├── bundle-app.sh
+    └── capture-fixtures.sh     # records the test pcaps (see Open questions)
+```
+
+Installed locations:
+
+| What | Path | Owner / mode |
+|---|---|---|
+| Daemon binary | `/usr/local/libexec/netsecd` | root:wheel 0755 |
+| LaunchDaemon | `/Library/LaunchDaemons/com.netsec.daemon.plist` | root:wheel 0644 |
+| Config | `/usr/local/etc/netsec/netsecd.toml` | root:wheel 0644 |
+| Logs | `/var/log/netsec/netsecd.log` (rotated daily, kept 7 days) | root:wheel 0640 |
+| Socket | `/var/run/netsecd.sock` | **your uid**:staff **0600** |
+| App | `~/Applications/Netsec.app` (or `/Applications`) | you |
+
+---
+
+## 3. Crate dependencies (latest stable on crates.io, checked 2026-12-15)
+
+Shared through `[workspace.dependencies]`. Rust edition 2024.
+
+| Crate | Version | Used in | Why |
+|---|---|---|---|
+| serde | 1.0.230 (derive) | proto, core, daemon | serialization |
+| serde_json | 1.0.157 | proto, daemon | JSON encoding v1 |
+| schemars | 1.2.3 | proto | JSON Schema export |
+| thiserror | 2.0.21 | all libs | error types |
+| anyhow | 1.0.105 | daemon, bins | top-level errors |
+| etherparse | 0.21.1 | core | L2–L4 slicing without copies |
+| nom | 8.0.0 | core | custom parsers (pktap header, TLS record framing) |
+| tls-parser | 0.12.2 | core | ClientHello / ServerHello |
+| hickory-proto | 0.26.4 | core | DNS message parsing |
+| rtrb | 0.4.1 | core | SPSC lock-free rings |
+| ahash | 0.8.17 | core | fast flow-table hashing |
+| lru | 0.19.2 | core, procmap | bounded caches |
+| smallvec | 1.16.6 | core | small inline collections (ALPN etc.) |
+| bitflags | latest 2.x | core | analyzer interests |
+| sha2 | 0.11.3 | core | JA4 hashes (Phase 2, listed now) |
+| pcap | 2.5.0 | capture-bpf | BPF / pktap capture |
+| pfctl | 0.7.0 | enforce-pf | pf anchors (used from Phase 2) |
+| libproc | 0.15.0 | procmap | pids, fds, socket info, exe path |
+| core-foundation | 0.10.1 | procmap | CF types for the Security FFI |
+| security-framework-sys | 2.17.0 | procmap | `SecStaticCode*` signing info |
+| libc | 0.2.191 | capture-bpf, daemon | `getpeereid`, `chown`, `getifaddrs` |
+| tokio | 1.54.2 (rt-multi-thread, net, signal, sync, time, macros, fs) | daemon | async runtime |
+| tokio-util | 0.7.20 (codec) | daemon | `LengthDelimitedCodec` framing |
+| futures | 0.3.34 | daemon | stream / sink helpers |
+| bytes | 1.12.2 | proto, daemon | frame buffers |
+| arc-swap | 1.9.5 | daemon | lock-free config / status snapshots |
+| toml | 1.2.3 | daemon | config file |
+| clap | 4.6.10 (derive) | daemon | `--config`, `--check-config`, `--foreground` |
+| tracing | 0.1.45 | all | structured logging |
+| tracing-subscriber | 0.3.24 (json, env-filter) | daemon | log output |
+| tracing-appender | 0.2.6 | daemon | rotating file + non-blocking writer |
+| **dev:** pcap-file | 3.0.0 | core tests | read fixture pcaps with no libpcap dependency |
+| **dev:** insta | 1.49.0 (json) | proto, core | snapshot tests (schema, parsed output) |
+| **dev:** proptest | 1.12.0 | core | fuzz-style parser robustness |
+| **dev:** tempfile | 3.27.0 | daemon | socket tests |
+| **dev:** criterion | 0.8.2 | core | hot-path benchmarks |
+
+Not used: `dashmap` (the flow table is single-owner), `nix` (a few `libc` calls are enough), `crossbeam-channel` (`rtrb` plus tokio channels cover it).
+Swift: no packages. SwiftUI, Swift Charts, Network.framework, AppKit (`NSWorkspace` for icons) and Swift Testing only.
+
+---
+
+## 4. IPC protocol v1
+
+### Framing
+```
+┌──────────────┬───────────────────────────┐
+│ u32 BE len   │ payload (len bytes)       │   len ≤ 1 MiB (else: error + disconnect)
+└──────────────┴───────────────────────────┘
+```
+The payload encoding is negotiated in the handshake. v1 supports only `"json"` (UTF-8). A future `"msgpack"` or `"postcard"` is just another value, and the framing stays the same.
+
+### Handshake (must be the first frame each way, within 2 s)
+```json
+→ {"type":"hello","protocol":1,"encodings":["json"],"client":"NetsecApp/0.1.0"}
+← {"type":"welcome","protocol":1,"encoding":"json","daemon":"0.1.0","capabilities":["flows","apps","dns","tools"]}
+```
+If the protocol version is unsupported, the daemon replies `{"type":"error","code":"unsupported_protocol","supported":[1]}` and closes the connection.
+
+### Envelope
+Every later message is `{"type": "...", "id": <u64, optional>, ...fields}`. Requests carry an `id` and responses echo it. Pushed events have no `id`. Unknown fields are rejected on daemon input (`deny_unknown_fields`) and ignored by the app on output (forward-compatible).
+
+### Client → daemon
+| type | fields | notes |
+|---|---|---|
+| `subscribe` | `topics: ["flows","apps","dns","status","findings"]` | starts pushes |
+| `unsubscribe` | `topics` | |
+| `get_flows` | `filter?: FlowFilter, limit ≤ 5000` | one-off snapshot |
+| `get_apps` | `window_secs: 60…86400` | per-app aggregates |
+| `get_dns` | `limit ≤ 5000, since_ms?` | |
+| `get_status` | | |
+| `get_tools` | | lists analyzers and their config schemas (future tools) |
+| `ping` | | |
+
+### Daemon → client
+| type | fields |
+|---|---|
+| `status` | `uptime_ms, interfaces[{name, kind, up}], capture_mode: "pktap"/"bpf", counters{pkts, bytes, dropped_ring, dropped_kernel, parse_errors}, flows_active` |
+| `flows_snapshot` | `flows: [Flow]` |
+| `flows_delta` | `upserts: [Flow], closed: [FlowId], seq` (every 250 ms) |
+| `apps_snapshot` | `apps: [AppStats]` |
+| `apps_delta` | `apps: [AppStats], seq` (every 1 s) |
+| `dns_events` | `events: [DnsEvent]` |
+| `finding` | `tool_id, severity, title, detail, flow_id?, app?, ts_ms, data: {}` (generic, used from Phase 2) |
+| `tools` | `tools: [{id, name, enabled, config_schema?}]` |
+| `pong` / `error{code, message}` | |
+
+### Core types
+```jsonc
+Flow {
+  "id": 812734,                          // u64, unique for the daemon's lifetime
+  "proto": "tcp" | "udp" | "icmp" | "other",
+  "local":  {"ip":"192.168.1.20","port":53122},
+  "remote": {"ip":"142.250.180.78","port":443},
+  "direction": "outbound" | "inbound" | "unknown",
+  "iface": "en0",
+  "first_seen_ms": 1765823000123, "last_seen_ms": 1765823004567,
+  "bytes_out": 1820, "bytes_in": 48211, "pkts_out": 14, "pkts_in": 41,
+  "state": "active" | "closed",
+  "remote_name": {"name":"www.google.com","source":"sni" | "dns" | "none"},
+  "tls": {"sni":"www.google.com","alpn":["h2","http/1.1"],"version":"1.3"} | null,
+  "app": AppRef | null
+}
+AppRef {
+  "pid": 412, "name": "Safari", "exe_path": "/Applications/Safari.app/Contents/MacOS/Safari",
+  "bundle_path": "/Applications/Safari.app" | null,   // the app gets icons from this with NSWorkspace
+  "signing": {"status":"valid"|"adhoc"|"unsigned"|"invalid"|"unknown",
+              "team_id":"..."|null, "signing_id":"com.apple.Safari"|null, "platform_binary": true}
+}
+AppStats { "key": "<signing_id or exe_path>", "app": AppRef, "bytes_in", "bytes_out",
+           "flows_active", "flows_total", "series": [{"t_ms", "in", "out"}] }   // 10 s buckets
+DnsEvent { "ts_ms", "query", "qtype", "rcode", "answers": ["ip or name"], "app": AppRef | null, "server": {"ip","port"} }
+```
+All timestamps are Unix epoch milliseconds (i64). Byte counters are u64.
+
+### Socket security
+- The daemon creates the socket under `umask 077`, then sets owner `allowed_uid` (from config, written by `make install` with `id -u`) and mode `0600`.
+- Every accepted connection is checked with **`getpeereid()`**. A uid other than `allowed_uid` (or 0) is closed right away and logged.
+- Limits: 8 concurrent clients, 1 MiB per frame, 2 s handshake timeout, per-connection request rate limit. Every request field is range-checked (`limit`, `window_secs`, filter string lengths, topic enums).
+- The daemon never runs a shell. Any later `Command` use (Phase 3 `networksetup`) uses a fixed binary path and fixed argv, with values checked against an allowlist. Nothing taken from packets is ever passed to a process.
+
+---
+
+## 5. Core traits (sketch)
+
+```rust
+// source.rs
+pub struct PacketMeta { pub ts: Timestamp, pub iface: IfaceId, pub caplen: u32, pub origlen: u32,
+                        pub link: LinkType, pub dir: Option<Direction>, pub proc: Option<ProcHint> }
+pub enum SourceEvent<'a> { Packet(PacketMeta, &'a [u8]),            // BPF/pktap
+                           FlowOpened(FlowMeta), FlowClosed(FlowMeta) } // future NE backend
+pub trait PacketSource: Send {
+    fn name(&self) -> &str;
+    /// Runs on its own thread until `stop` is set. Must not block on a full pool: drop and count.
+    fn run(&mut self, out: &mut PoolProducer, stop: &AtomicBool) -> Result<SourceExit, SourceError>;
+    fn stats(&self) -> SourceStats;
+}
+
+// verdict.rs
+pub enum Verdict { Allow(Target), Block { target: Target, ttl: Option<Duration>, rule_id: RuleId } }
+pub enum Target { Ip(IpAddr), IpPort(IpAddr, u16, L4Proto), Flow(FlowKey) /* NE only */ }
+pub trait VerdictSink: Send {
+    fn capabilities(&self) -> SinkCaps;          // pf: ip/port only; NE later: per-flow/per-app
+    fn apply(&mut self, v: &Verdict) -> Result<(), SinkError>;
+    fn clear(&mut self) -> Result<(), SinkError>; // called on shutdown
+}
+```
+
+---
+
+## 6. Phase 1 task list
+
+Each task ends with passing tests. ⚑ marks your decision or action.
+
+1. ⚑ **Toolchain**: install `rustup` (stable) and both darwin targets. Needs your OK, because it downloads software.
+2. **Workspace skeleton**: `Cargo.toml`, `rust-toolchain.toml`, all six crates compiling, workspace lints (`unsafe_code` denied everywhere except `procmap` and `capture-bpf`, where `unsafe` is commented and minimal), Makefile `build` / `test` / `fmt` / `clippy`.
+3. **Spike: pktap**. Small `capture-bpf` example that opens `pktap,all`, decodes the header (pid, comm, interface name, direction) and prints 20 packets. Run with `sudo`. Outcome: pktap becomes the primary mode, or per-interface BPF plus libproc. *(About 1 hour. I report back before going further only if it fails.)*
+4. ⚑ **Test fixtures**: `scripts/capture-fixtures.sh` records small pcaps (TLS 1.2 / 1.3 ClientHello with SNI and ALPN, a large post-quantum ClientHello split across segments, DNS A / AAAA / CNAME / HTTPS-record responses, QUIC Initial for later). See Open questions for where they come from.
+5. **proto**: v1 types, framing codec, handshake, validation, schema export, golden fixtures, snapshot tests.
+6. **core / parse**: L2–L4 (Ethernet, null/loopback, raw IP, pktap, **ARP** so the Phase 2 scan detector can see ARP sweeps) with `etherparse`. TLS ClientHello / ServerHello with bounded reassembly. DNS responses. Tests run against the fixture pcaps, plus proptest showing no parser panics on random input.
+7. **core / pool + flow table**: slot pool and rings with drop counters. 5-tuple table with canonical key, direction inference, idle expiry (TCP FIN/RST plus timeouts), capacity limit with eviction. Delta generation. Criterion benchmark for the hot path.
+8. **core / analyzers**: `Analyzer` trait and pipeline. Accounting, SNI and DNS-name analyzers. IP→name cache.
+9. **capture-bpf**: `PacketSource` in pktap mode, or per-interface mode with interface hot-plug (rescan every 5 s). Sets the BPF buffer size and reports kernel drops.
+10. **procmap**: libproc socket enumeration → `(proto, local, remote) → pid`. Exe path and bundle path. Code-signing info through Security.framework. Caches: pid→exe (pid + start-time key, so PID reuse is caught), exe→signature (path + mtime). Short-lived connections: retry within 200 ms, then a tombstone, so the flow is marked unattributed instead of stalling the pipeline.
+11. **daemon**: config (TOML, validated, `--check-config`), tracing (JSON to a rotating file and stderr), wiring (capture threads → analysis thread → tokio IPC), IPC server with peer-uid check, limits, subscriptions and deltas. Clean shutdown on SIGTERM / SIGINT (stop sources, `VerdictSink::clear`, remove socket). Integration test using an in-process fake `PacketSource` that replays the fixture pcaps.
+12. **SwiftUI app**: `DaemonClient` actor (NWConnection, framing, handshake, reconnect with exponential backoff up to 5 s), `FlowStore` / `AppStore` (`@Observable`, delta merging). Sidebar with all six sections (Alerts, Rules, DNS and Settings show "Coming in Phase 2/3" placeholders). **Live Flows** `Table` (icon, process, remote host, protocol, bytes, duration) with search, a protocol filter, sortable columns and a pause button. **Apps** view with a Swift Charts per-app throughput line and a top-talkers bar chart. Connection badge. Liquid Glass on the toolbar, sidebar, floating filter bar and stat cards (`GlassEffectContainer`, `.glassEffect()`, `.buttonStyle(.glass)`). Swift tests for framing and fixture decoding.
+13. **Makefile**: `build` (universal with lipo for the daemon, universal SwiftPM build for the app), `sign` (`codesign -s - --force --timestamp=none`), `install`, `uninstall`, `logs`, `status`, `test`, `schema`.
+14. **README**: what it does, requirements, build, install, the macOS "Background item added" notice and approving it in System Settings → General → Login Items & Extensions, uninstall, and a **full-removal checklist**: launchctl bootout, binary, plist, config, logs, socket, pf anchor flushed and pf reference released, `networksetup` DNS restored (Phase 3), local CA removal (Phase 4). Each item has a command to verify it is gone.
+15. **End-to-end check with you**: install, open the app, browse, confirm that flows, names and apps are correct, then uninstall and run the removal checklist.
+
+Out of Phase 1 (unchanged from your plan): JA4, rule engine, alerts, pf blocking (Phase 2), DNS resolver (Phase 3), TLS proxy (Phase 4). The `enforce-pf` crate exists in Phase 1 but only builds and does nothing at runtime.
+
+---
+
+## 7. Known limitations (stated up front)
+
+- **QUIC / HTTP/3**: the SNI is inside the encrypted Initial packet. It can be decrypted, because the Initial keys come from the public DCID, but that is Phase 2 or later. Until then, QUIC flows are named from DNS only.
+- **Encrypted DNS** (DoH / DoT, iCloud Private Relay, some browsers' secure DNS): passive capture cannot see those names. Phase 3's local resolver partly covers this.
+- **ECH**: when a site uses Encrypted ClientHello, the visible SNI is the outer, public name.
+- **pf blocks by IP/port, not by app or domain.** App or domain rules in Phase 2 become IP blocks resolved at runtime. That is best-effort, especially for shared CDN IPs.
+- **Ad-hoc signing**: every rebuild changes the code signature, so macOS may show the background-item notice again after each `make install`.
+- **Private Relay / VPN**: traffic shows on `utun*` with the relay or VPN endpoint as the remote, not the real destination.
+
+---
+
+## 8. Open questions
+
+1. **Name**: is `netsec` / `netsecd` / `com.netsec.daemon` fine, or do you want another name or bundle ID prefix?
+2. **Rust toolchain**: may I install `rustup` (downloads from rust-lang.org) and add the two targets?
+3. **Test pcaps**: (a) you run `sudo scripts/capture-fixtures.sh`, which records only traffic to specific test hosts (`curl` / `dig` against example domains), on your Mac. Real, and contains nothing personal beyond your LAN IP, which the script rewrites. Or (b) I download public sample captures (for example, the Wireshark sample captures; each file's license is checked). Recommendation: **(a)**.
+4. **pktap**: OK to use it as the primary capture mode if the spike works, with per-interface BPF plus libproc as the fallback?
+5. **Future tools**: if you already know which tools come next (for example port-scan detection, ARP / DHCP spoofing, beaconing, new-device discovery), tell me now and I'll make sure the `Analyzer` interests and `Finding` shape cover them. They don't change Phase 1's scope.
+
+---
+
+## 9. Planned tool: network scan detection (Phase 2)
+
+Goal: alert when someone is scanning this network or this Mac.
+
+**What a passive capture on this Mac can and cannot see** (to set expectations):
+- **Visible:** scans aimed at this Mac (any source); **ARP sweeps** on the local segment (ARP requests are broadcast, so every host sees them); ICMP/ping sweeps when they hit this Mac or go to broadcast; mDNS/SSDP/NetBIOS discovery floods (multicast/broadcast).
+- **Not visible on a switched or Wi-Fi network:** TCP/UDP port scans between *other* hosts. Seeing those needs a mirror/SPAN port or running the sensor on the router. The detector would work unchanged on such a feed, because it only consumes `PacketSource` events.
+
+**Detector design (`analyzer/scan.rs`):**
+- Per source IP/MAC, sliding windows (bounded memory, LRU of sources) counting: distinct destination ports on this Mac; half-open or rejected TCP attempts (SYN followed by RST from us, or no SYN-ACK); distinct UDP ports that got ICMP port-unreachable from us; distinct target IPs in ARP requests; distinct ICMP echo targets.
+- Classification: vertical port scan, horizontal sweep, ARP sweep, ping sweep, plus scan-type hints from TCP flags (SYN, FIN, NULL, Xmas, ACK).
+- Thresholds and windows configurable (defaults such as more than 20 distinct ports in 10 s, or more than 30 distinct ARP targets in 10 s), an allowlist (your router, known management hosts), and alert de-duplication (one ongoing finding per source, updated rather than repeated).
+- Output: `finding` with `tool_id = "scan.detect"`, the source IP/MAC (plus vendor from OUI if we add a local table), scan type, target count, and port/IP samples.
+- Tests: synthetic pcaps generated in the test code (SYN sweeps, ARP sweeps, normal browsing as a negative case) to check thresholds and false positives.
+
+**What Phase 1 does for it:** ARP and ICMP parsing, TCP flags kept in the parsed packet, and the `Analyzer` interests include `ARP | ICMP | TCP_CONTROL` events, so the detector drops in as one new file in Phase 2.
+
+---
+
+## 10. Phase 2 as built (2026-12-15)
+
+- **Scan detection** (`core/analyzer/scan.rs`) as designed in section 9.
+  - Sources are tracked in an LRU (4096 by default).
+  - Each window that crosses a threshold produces one alert keyed `scan:<kind>:<source>`, which is updated while the scan goes on.
+  - There is no separate cooldown, because de-duplication by key covers it.
+- **JA4** (`core/parse/ja4.rs`) is computed from every ClientHello. It is shown on flows, usable in rules, and copyable from Live Flows.
+- **Rules.** Matching lives in `core/rules.rs` and has no OS code. Storage, hit counting and learned block targets live in `daemon/rules.rs`. Rules are persisted to `rules.path` (JSON, 0600).
+- **Alerts.** `daemon/alerts.rs` holds them in memory, bounded, and de-duplicates by key. A repeat re-opens an acknowledged alert.
+- **Enforcement.**
+  - `VerdictSink` is now `sync(&[Target])`, where `Target` is a network, a protocol and an optional port. It replaces the whole anchor in one pf transaction.
+  - `enforce-pf` uses the `pfctl` crate for rules. The reference-counted enable uses two ioctls whose codes were read from `/sbin/pfctl`, because the crate only wraps DIOCSTART/DIOCSTOP.
+  - pf is touched only while there is something to block.
+- **Protocol.** It is still protocol 1, because every change is an addition: 6 client messages, 5 server messages, the `rules` topic, and new fields on `finding`, `status` and `tls`.
+- **App.**
+  - Alerts page: a list, a detail inspector, acknowledge and delete, and a sidebar badge.
+  - Rules page: a table, an on/off toggle, an editor sheet, delete with Undo, and an enforcement status bar.
+  - Live Flows context menu: "Block …" and "Alert When … Connects Here…".

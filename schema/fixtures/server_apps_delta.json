@@ -1,0 +1,36 @@
+{
+  "type": "apps_delta",
+  "seq": 5,
+  "apps": [
+    {
+      "key": "com.apple.Safari",
+      "app": {
+        "pid": 412,
+        "name": "Safari",
+        "exe_path": "/Applications/Safari.app/Contents/MacOS/Safari",
+        "bundle_path": "/Applications/Safari.app",
+        "signing": {
+          "status": "valid",
+          "signing_id": "com.apple.Safari",
+          "platform_binary": true
+        }
+      },
+      "bytes_in": 48211,
+      "bytes_out": 1820,
+      "flows_active": 1,
+      "flows_total": 12,
+      "series": [
+        {
+          "t_ms": 1765823000000,
+          "in": 40000,
+          "out": 1000
+        },
+        {
+          "t_ms": 1765823010000,
+          "in": 8211,
+          "out": 820
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,38 @@
+{
+  "type": "findings_snapshot",
+  "id": 12,
+  "findings": [
+    {
+      "finding_id": 2,
+      "tool_id": "rules",
+      "severity": "medium",
+      "title": "Blocked tracker.example",
+      "detail": "Rule \"Block tracker\" blocked 203.0.113.9 port 443 for Safari.",
+      "ts_ms": 1765823000900,
+      "last_ts_ms": 1765823000900,
+      "count": 1,
+      "acknowledged": true,
+      "rule_id": 3,
+      "flow_id": 812734,
+      "app": {
+        "pid": 412,
+        "name": "Safari",
+        "exe_path": "/Applications/Safari.app/Contents/MacOS/Safari",
+        "bundle_path": "/Applications/Safari.app",
+        "signing": {
+          "status": "valid",
+          "signing_id": "com.apple.Safari",
+          "platform_binary": true
+        }
+      },
+      "data": {
+        "action": "block",
+        "enforced": true,
+        "host": "tracker.example",
+        "remote_ip": "203.0.113.9",
+        "remote_port": 443,
+        "rule_name": "Block tracker"
+      }
+    }
+  ]
+}

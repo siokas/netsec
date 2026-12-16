@@ -1,0 +1,12 @@
+{
+  "type": "welcome",
+  "protocol": 1,
+  "encoding": "json",
+  "daemon": "0.1.0",
+  "capabilities": [
+    "flows",
+    "apps",
+    "dns",
+    "tools"
+  ]
+}

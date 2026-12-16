@@ -1,0 +1,10 @@
+{
+  "type": "findings_changed",
+  "acknowledged": [
+    1,
+    2
+  ],
+  "removed": [
+    7
+  ]
+}

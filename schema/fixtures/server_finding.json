@@ -1,0 +1,32 @@
+{
+  "type": "finding",
+  "finding_id": 1,
+  "tool_id": "scan.detect",
+  "severity": "medium",
+  "title": "Port scan from 192.168.1.66",
+  "detail": "34 distinct ports probed in 10 s",
+  "ts_ms": 1765823000500,
+  "last_ts_ms": 1765823030500,
+  "count": 3,
+  "acknowledged": false,
+  "data": {
+    "count": 34,
+    "kind": "port_scan",
+    "probe_types": [
+      "syn"
+    ],
+    "sample": {
+      "ports": [
+        21,
+        22,
+        23,
+        80,
+        443
+      ],
+      "target": "192.168.1.20"
+    },
+    "source_ip": "192.168.1.66",
+    "source_mac": "02:00:00:00:00:09",
+    "window_secs": 10
+  }
+}
