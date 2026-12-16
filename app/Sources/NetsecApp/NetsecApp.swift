@@ -36,8 +36,8 @@ struct NetsecApp: App {
             CommandMenu("Network") {
                 Button("Scan Network") { router.requestScan() }
                     .keyboardShortcut("s", modifiers: [.command, .option])
-                    .disabled(!router.scanAvailability(store, network: store.networks.first(where: \.attached)).canScan)
-                Button("Stop Scan") { store.cancelScan() }
+                    .disabled(!router.scanAvailability(store, network: router.devicesNetwork(store)).canScan)
+                Button("Stop Scan") { router.stopScan(store) }
                     .keyboardShortcut(".", modifiers: .command)
                     .disabled(store.activeScan == nil)
             }

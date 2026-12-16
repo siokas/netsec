@@ -26,20 +26,48 @@ final class AppRouter {
     /// the scan (with its confirmation), then clears it.
     var scanRequest: UUID?
 
-    /// Why the daemon refuses scans, learned from a refused start
-    /// (`unavailable`). Cleared on reconnect.
-    var scanRefused: String?
+    /// Set when the daemon refused a start with `unavailable`. Cleared on reconnect.
+    var scanRefused = false
+
+    /// The network chosen on the Devices page (its saved key). RootView keeps
+    /// it in scene storage, so the menu acts on it even before the page opens.
+    var devicesNetworkKey = ""
+
+    /// A failed action, shown in an alert by RootView (page and menu alike).
+    var failure: ActionError?
 
     func requestScan() { scanRequest = UUID() }
 
-    /// Why scanning is off, if it is: replay mode shows in the status, other
-    /// reasons only once a start was refused.
+    /// The sentence saying scanning is off, if it is: replay mode shows in the
+    /// status, other reasons only once a start was refused.
     func scanningOff(_ store: NetworkStore) -> String? {
-        store.status?.captureMode == .replay ? "replay mode" : scanRefused
+        if store.status?.captureMode == .replay { return ScanText.offInReplay }
+        return scanRefused ? ScanText.offOnDaemon : nil
+    }
+
+    /// The network the Devices page shows.
+    func devicesNetwork(_ store: NetworkStore) -> ScanNetwork? {
+        NetworkChoice.resolve(saved: devicesNetworkKey, in: store.networks)
     }
 
     func scanAvailability(_ store: NetworkStore, network: ScanNetwork?) -> ScanAvailability {
         ScanAvailability(connected: store.client.state.isConnected, scanningOff: scanningOff(store),
                          running: store.activeScan != nil, network: network)
     }
+
+    /// Stops the running scan; a failure shows in the alert.
+    func stopScan(_ store: NetworkStore) {
+        store.cancelScan { [weak self] result in
+            if case .failure(let e) = result {
+                self?.failure = ActionError(title: "Couldn’t Stop the Scan", message: ScanText.requestError(e))
+            }
+        }
+    }
+}
+
+/// A failed action, shown in an alert.
+struct ActionError: Identifiable {
+    let id = UUID()
+    let title: String
+    let message: String
 }

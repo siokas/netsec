@@ -36,7 +36,7 @@ struct DeviceInspector: View {
                     VStack(alignment: .leading, spacing: 8) {
                         Label("Couldn’t load the details", systemImage: "exclamationmark.triangle")
                             .fontWeight(.medium)
-                        Text(ScanText.error(error)).foregroundStyle(.secondary)
+                        Text(ScanText.requestError(error)).foregroundStyle(.secondary)
                         Button("Retry", action: onRetry)
                     }
                     .padding(.vertical, 4)
@@ -60,7 +60,7 @@ struct DeviceInspector: View {
             Section {
                 VStack(alignment: .leading, spacing: 4) {
                     AnswersAllPortsLabel()
-                    Text("More than 256 ports accepted a connection. A firewall or a trap often answers like this for a device. Only the lowest 256 were inspected.")
+                    Text("Many ports accepted a connection. A firewall or proxy can cause this.")
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
@@ -122,7 +122,7 @@ struct DeviceInspector: View {
 struct AnswersAllPortsLabel: View {
     var body: some View {
         Label("Answers on every port", systemImage: "rectangle.stack")
-            .help("This device accepted a connection on every port tried, so its port list says little. Only the lowest 256 ports were inspected.")
+            .help("Many ports accepted a connection. A firewall or proxy can cause this. Only the lowest 256 were inspected.")
     }
 }
 

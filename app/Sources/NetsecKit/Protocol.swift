@@ -427,6 +427,8 @@ public struct DeviceSummary: Codable, Sendable, Hashable, Identifiable {
     public var firstSeenMs: Int64
     public var lastSeenMs: Int64
     public var isSelf: Bool
+    /// More than 256 ports answered; only the lowest 256 were inspected.
+    public var answersAllPorts: Bool = false
 
     public var id: String { mac }
 }
@@ -444,6 +446,7 @@ extension DeviceSummary {
         firstSeenMs = try c.decode(Int64.self, forKey: .firstSeenMs)
         lastSeenMs = try c.decode(Int64.self, forKey: .lastSeenMs)
         isSelf = try c.decodeIfPresent(Bool.self, forKey: .isSelf) ?? false
+        answersAllPorts = try c.decodeIfPresent(Bool.self, forKey: .answersAllPorts) ?? false
     }
 }
 

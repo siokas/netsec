@@ -10,11 +10,11 @@ struct ScanPlan: Identifiable {
     let profile: String
 }
 
-/// A failed action, shown in an alert.
-struct ActionError: Identifiable {
-    let id = UUID()
-    let title: String
-    let message: String
+/// A device chosen for a full port scan, with the network it belongs to.
+struct FullScanTarget: Identifiable {
+    let device: DeviceSummary
+    let network: ScanNetwork
+    var id: String { device.mac }
 }
 
 /// The Devices page (spec §7.8): network picker and scan in the toolbar,
@@ -22,18 +22,19 @@ struct ActionError: Identifiable {
 struct DevicesView: View {
     @Environment(NetworkStore.self) private var store
     @Environment(AppRouter.self) private var router
-    @SceneStorage("devices.network") private var savedNetwork = ""
+    /// The chosen network's key, in RootView's scene storage.
+    @Binding var savedNetwork: String
     @SceneStorage("devices.inspector") private var showInspector = true
     @AppStorage("scan.confirmed") private var confirmedRaw = ""
     @State private var selection: Set<String> = []
     @State private var sortOrder = DeviceSort.defaultOrder
     @State private var search = ""
+    @State private var table = DeviceTableModel()
     @State private var confirming: ScanPlan?
     @State private var showCustomRange = false
     @State private var planAfterSheet: ScanPlan?
-    @State private var fullScanDevice: DeviceSummary?
+    @State private var fullScanTarget: FullScanTarget?
     @State private var forgetting: DeviceSummary?
-    @State private var failure: ActionError?
     @State private var renaming = false
     @State private var nameDraft = ""
     @FocusState private var nameFocused: Bool
@@ -42,40 +43,44 @@ struct DevicesView: View {
     private var network: ScanNetwork? { NetworkChoice.resolve(saved: savedNetwork, in: store.networks) }
     private var availability: ScanAvailability { router.scanAvailability(store, network: network) }
 
-    private var allRows: [DeviceSummary] {
-        guard let n = network else { return [] }
-        return store.devices[n.key] ?? []
-    }
-
-    private var rows: [DeviceSummary] {
-        let q = search.trimmingCharacters(in: .whitespaces).lowercased()
-        return allRows
-            .filter { d in
-                q.isEmpty || d.displayName.lowercased().contains(q) || d.ip.contains(q)
-                    || d.mac.lowercased().contains(q) || (d.osGuess?.lowercased().contains(q) ?? false)
-                    || d.openPorts.contains { String($0) == q }
-            }
-            .sorted(using: sortOrder)
+    /// The loaded device list of the network on screen; nil until it arrives.
+    private var loaded: [DeviceSummary]? {
+        guard let n = network else { return nil }
+        return store.devices[n.key]
     }
 
     private var selected: DeviceSummary? {
         guard selection.count == 1, let id = selection.first else { return nil }
-        return allRows.first { $0.mac == id }
+        return table.rows.first { $0.id == id }?.device
+    }
+
+    /// The running scan is on the network on screen.
+    private var scanningHere: Bool {
+        guard let scan = store.activeScan, let n = network else { return false }
+        return NetworkChoice.contains(n, target: scan.target)
     }
 
     var body: some View {
-        let rows = rows
+        let rows = table.visible
         VStack(spacing: 0) {
             if let n = network {
                 header(n)
                 Divider()
+                if let e = store.devicesError[n.key], !table.rows.isEmpty {
+                    reloadBanner(n, e)
+                    Divider()
+                }
             }
-            table(rows)
+            deviceTable(rows)
                 .overlay { if rows.isEmpty { emptyState } }
         }
+        // Rows are rebuilt here, outside the view update, only when they change.
+        .onChange(of: loaded, initial: true) { _, list in table.setDevices(list ?? []) }
+        .onChange(of: search) { _, q in table.setQuery(q) }
+        .onChange(of: sortOrder) { _, o in table.setOrder(o) }
         .safeAreaInset(edge: .bottom) {
             if store.activeScan != nil {
-                ScanProgressBar { stop() }.padding(.bottom, 12)
+                ScanProgressBar { router.stopScan(store) }.padding(.bottom, 12)
             }
         }
         .searchable(text: $search, placement: .toolbar, prompt: "Search devices")
@@ -112,10 +117,10 @@ struct DevicesView: View {
                 }
             }
         }
-        .confirmationDialog(fullScanDevice.map { "Scan all ports of \($0.displayName)?" } ?? "",
-                            isPresented: Binding(get: { fullScanDevice != nil }, set: { if !$0 { fullScanDevice = nil } }),
-                            presenting: fullScanDevice) { d in
-            Button("Full Port Scan") { fullScan(d) }
+        .confirmationDialog(fullScanTarget.map { "Scan all ports of \($0.device.displayName)?" } ?? "",
+                            isPresented: Binding(get: { fullScanTarget != nil }, set: { if !$0 { fullScanTarget = nil } }),
+                            presenting: fullScanTarget) { t in
+            Button("Full Port Scan") { fullScan(t) }
             Button("Cancel", role: .cancel) {}
         } message: { _ in
             Text("This checks all 65,535 ports of this one device and takes a few minutes. You can stop it at any time.")
@@ -126,14 +131,25 @@ struct DevicesView: View {
             Button("Forget Device", role: .destructive) { forget(d) }
             Button("Cancel", role: .cancel) {}
         } message: { _ in
-            Text("Its ports, risks and history on this network are removed, and this can’t be undone. If it is still on the network, it appears again at the next scan.")
+            Text("Its open ports, risks, names and alerts are removed, and this can’t be undone. If it is still on the network, the next scan adds it again as a new device.")
         }
-        .alert(failure?.title ?? "", isPresented: Binding(get: { failure != nil }, set: { if !$0 { failure = nil } }),
-               presenting: failure) { _ in
-            Button("OK") {}
-        } message: { f in
-            Text(f.message)
+    }
+
+    private func reloadBanner(_ n: ScanNetwork, _ e: RequestError) -> some View {
+        HStack(spacing: 8) {
+            Label {
+                Text("Couldn’t refresh the devices. \(ScanText.requestError(e))")
+            } icon: {
+                Image(systemName: "exclamationmark.triangle").foregroundStyle(.orange)
+            }
+            .lineLimit(2)
+            Spacer(minLength: 8)
+            Button("Retry") { store.loadDevices(network: n.key) }
+                .controlSize(.small)
         }
+        .font(.callout)
+        .padding(.horizontal, 20)
+        .padding(.vertical, 6)
     }
 
     // MARK: Parts
@@ -181,63 +197,65 @@ struct DevicesView: View {
         .padding(.vertical, 10)
     }
 
-    private func table(_ rows: [DeviceSummary]) -> some View {
+    private func deviceTable(_ rows: [DeviceRow]) -> some View {
+        // Cells read only the row: its keys are cached, and nothing here reads store detail.
         Table(rows, selection: $selection, sortOrder: $sortOrder) {
-            TableColumn("") { d in
-                Image(systemName: d.online ? "circle.fill" : "circle")
+            TableColumn("") { r in
+                Image(systemName: r.device.online ? "circle.fill" : "circle")
                     .font(.caption2)
-                    .foregroundStyle(d.online ? .green : .secondary)
-                    .help(d.online ? "Answered in the last scan" : "Didn’t answer in the last scan")
-                    .accessibilityLabel(d.online ? "Online" : "Not seen in the last scan")
+                    .foregroundStyle(r.device.online ? .green : .secondary)
+                    .help(r.device.online ? "Answered in the last scan" : "Didn’t answer in the last scan")
+                    .accessibilityLabel(r.device.online ? "Online" : "Not seen in the last scan")
             }
             .width(16)
 
-            TableColumn("Name", value: \.displayName) { d in
-                Text(d.displayName).lineLimit(1).help(d.displayName)
+            TableColumn("Name", value: \.nameKey) { r in
+                Text(r.name).lineLimit(1).help(r.name)
             }
             .width(min: 120, ideal: 180)
 
-            TableColumn("IP Address", value: \.ipSortKey) { d in
-                Text(d.ip).monospacedDigit()
+            TableColumn("IP Address", value: \.ipKey) { r in
+                Text(r.device.ip).monospacedDigit()
             }
             .width(min: 90, ideal: 110)
 
-            TableColumn("MAC Address", value: \.macLabel) { d in
-                Text(d.macLabel)
-                    .font(d.hardwareAddress == nil ? .body : .body.monospaced())
-                    .foregroundStyle(d.hardwareAddress == nil ? .secondary : .primary)
+            TableColumn("MAC Address", value: \.macLabel) { r in
+                let real = r.device.hardwareAddress != nil
+                Text(r.macLabel)
+                    .font(real ? .body.monospaced() : .body)
+                    .foregroundStyle(real ? .primary : .secondary)
             }
             .width(min: 90, ideal: 140)
 
-            TableColumn("Open Ports", value: \.openPortCount) { d in
-                if DeviceSort.answersAllPorts(d, detail: detailOf(d)?.answersAllPorts) {
+            TableColumn("Open Ports", value: \.openPortCount) { r in
+                if r.device.answersAllPorts {
                     AnswersAllPortsLabel()
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 } else {
-                    Text(d.portsText).monospacedDigit().foregroundStyle(d.openPorts.isEmpty ? .secondary : .primary)
+                    Text(r.portsText).monospacedDigit()
+                        .foregroundStyle(r.openPortCount == 0 ? .secondary : .primary)
                         .lineLimit(1)
-                        .help(d.openPorts.map(String.init).joined(separator: ", "))
                 }
             }
             .width(min: 90, ideal: 140)
 
-            TableColumn("OS Guess", value: \.osGuessText) { d in
-                Text(d.osGuess ?? "—").foregroundStyle(.secondary).lineLimit(1).help(d.osGuess ?? "No guess")
+            TableColumn("OS Guess", value: \.osGuess) { r in
+                Text(r.osGuess.isEmpty ? "—" : r.osGuess).foregroundStyle(.secondary).lineLimit(1)
             }
             .width(min: 70, ideal: 110)
 
-            TableColumn("Risk", value: \.riskRank) { d in
-                if let r = d.topRisk {
-                    SeverityLabel(severity: r)
+            TableColumn("Risk", value: \.riskRank) { r in
+                if let risk = r.device.topRisk {
+                    SeverityLabel(severity: risk)
                 } else {
                     Text("None found").foregroundStyle(.tertiary)
                 }
             }
             .width(min: 90, ideal: 110)
 
-            TableColumn("Last Seen", value: \.lastSeenMs) { d in
-                Text(Date(ms: d.lastSeenMs), format: .relative(presentation: .named))
+            TableColumn("Last Seen", value: \.lastSeenMs) { r in
+                Text(Date(ms: r.lastSeenMs), format: .relative(presentation: .named))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
@@ -254,10 +272,10 @@ struct DevicesView: View {
     }
 
     @ViewBuilder private func contextMenu(_ ids: Set<String>) -> some View {
-        let picked = allRows.filter { ids.contains($0.mac) }
+        let picked = table.rows.filter { ids.contains($0.id) }.map(\.device)
         if picked.count == 1, let d = picked.first {
             if availability == .ready || availability == .running {
-                Button("Full Port Scan…") { fullScanDevice = d }
+                Button("Full Port Scan…") { askFullScan(d) }
                     .disabled(!availability.canScan)
                 Divider()
             }
@@ -302,7 +320,7 @@ struct DevicesView: View {
                 Divider()
                 Button("Custom Range…") { showCustomRange = true }
                     .disabled(!availability.canScan)
-                Button("Rename Network…") { if let n = network { beginRename(n) } }
+                Button("Rename Network") { if let n = network { beginRename(n) } }
                     .disabled(!(connected && network?.isRemembered == true))
             } label: {
                 Label(network?.name ?? "Network", systemImage: network?.symbol ?? "network")
@@ -337,7 +355,7 @@ struct DevicesView: View {
             DeviceInspector(summary: d, detail: store.deviceDetail[key], error: store.deviceDetailError[key],
                             fullScan: availability,
                             onRetry: { store.loadDevice(network: n.key, mac: d.mac) },
-                            onFullScan: { fullScanDevice = d })
+                            onFullScan: { askFullScan(d) })
                 .task(id: DetailID(key: key, loaded: store.deviceDetail[key] != nil, connected: connected)) {
                     guard connected, store.deviceDetail[key] == nil, store.deviceDetailError[key] == nil else { return }
                     store.loadDevice(network: n.key, mac: d.mac)
@@ -356,21 +374,27 @@ struct DevicesView: View {
             ContentUnavailableView {
                 Label("Couldn’t Load Devices", systemImage: "exclamationmark.triangle")
             } description: {
-                Text(ScanText.error(e))
+                Text(ScanText.requestError(e))
             } actions: {
                 Button("Retry") { store.loadDevices(network: n.key) }
             }
-        } else if !search.isEmpty && !allRows.isEmpty {
+        } else if !search.isEmpty && !table.rows.isEmpty {
             ContentUnavailableView.search(text: search)
         } else if network == nil {
             ContentUnavailableView("No Network to Scan", systemImage: "network.slash",
                                    description: Text("Connect this Mac to a Wi-Fi or Ethernet network with a private address."))
-        } else if let n = network, store.activeScan != nil, !n.isRemembered || store.devices[n.key] == nil {
+        } else if let n = network, scanningHere, !n.isRemembered || loaded == nil {
             ContentUnavailableView("Scanning…", systemImage: "dot.radiowaves.left.and.right",
                                    description: Text("Devices appear here when the scan finishes."))
-        } else if case .off(let why) = availability {
+        } else if let n = network, n.isRemembered, loaded == nil {
+            ContentUnavailableView {
+                ProgressView().controlSize(.small)
+            } description: {
+                Text("Loading devices…")
+            }
+        } else if case .off(let sentence) = availability {
             ContentUnavailableView("Scanning Is Off", systemImage: "dot.radiowaves.left.and.right",
-                                   description: Text("Scanning is off in \(why)."))
+                                   description: Text(sentence))
         } else if let n = network, !n.isRemembered {
             ContentUnavailableView {
                 Label("Not Scanned Yet", systemImage: "desktopcomputer")
@@ -381,7 +405,7 @@ struct DevicesView: View {
                     .disabled(!availability.canScan)
                     .help(availability.help)
             }
-        } else if let n = network, store.devices[n.key] != nil {
+        } else if let n = network, loaded != nil {
             ContentUnavailableView("No Devices", systemImage: "desktopcomputer",
                                    description: Text(n.attached
                                        ? "The last scan found no devices on this network."
@@ -397,6 +421,10 @@ struct DevicesView: View {
         var s = confirmed
         s.insert(key)
         confirmedRaw = NetworkChoice.joinConfirmed(s)
+    }
+
+    private func fail(_ title: String, _ message: String) {
+        router.failure = ActionError(title: title, message: message)
     }
 
     /// Keeps the saved choice and its confirmation when the network's key
@@ -423,9 +451,7 @@ struct DevicesView: View {
 
     private func scanNetwork() {
         guard availability.canScan, let n = network else {
-            if availability != .running {
-                failure = ActionError(title: "Can’t Scan Now", message: availability.help)
-            }
+            if availability != .running { fail("Can’t Scan Now", availability.help) }
             return
         }
         begin(ScanPlan(network: n, target: n.cidr, profile: "quick"))
@@ -440,24 +466,31 @@ struct DevicesView: View {
         }
     }
 
-    private func fullScan(_ d: DeviceSummary) {
+    /// Remembers the device's own network with it, for the confirmation.
+    private func askFullScan(_ d: DeviceSummary) {
         guard let n = network else { return }
-        start(ScanPlan(network: n, target: "\(d.ip)/32", profile: "full"))
+        fullScanTarget = FullScanTarget(device: d, network: n)
     }
 
+    private func fullScan(_ t: FullScanTarget) {
+        start(ScanPlan(network: t.network, target: "\(t.device.ip)/32", profile: "full"))
+    }
+
+    /// Checks again at the moment of starting: a confirmation may have stayed
+    /// open while a scan began or the page moved to another network.
     private func start(_ plan: ScanPlan) {
+        guard plan.network.key == network?.key else {
+            fail("Can’t Scan Now", "The network on screen changed. Choose the network again and scan.")
+            return
+        }
+        guard availability.canScan else {
+            fail("Can’t Scan Now", availability.help)
+            return
+        }
         store.startScan(target: plan.target, interface: plan.network.iface, profile: plan.profile) { result in
             guard case .failure(let e) = result else { return }
-            if e.code == .unavailable { router.scanRefused = "this daemon" }
-            failure = ActionError(title: "Couldn’t Start the Scan", message: ScanText.error(e))
-        }
-    }
-
-    private func stop() {
-        store.cancelScan { result in
-            if case .failure(let e) = result {
-                failure = ActionError(title: "Couldn’t Stop the Scan", message: ScanText.error(e))
-            }
+            if e.code == .unavailable { router.scanRefused = true }
+            fail("Couldn’t Start the Scan", ScanText.startScanError(e))
         }
     }
 
@@ -474,9 +507,7 @@ struct DevicesView: View {
         let name = nameDraft.trimmingCharacters(in: .whitespaces)
         guard !name.isEmpty, name != n.name else { return }
         store.rename(network: n.key, name: name) { result in
-            if case .failure(let e) = result {
-                failure = ActionError(title: "Couldn’t Rename the Network", message: ScanText.error(e))
-            }
+            if case .failure(let e) = result { fail("Couldn’t Rename the Network", ScanText.requestError(e)) }
         }
     }
 
@@ -484,15 +515,8 @@ struct DevicesView: View {
         guard let n = network else { return }
         selection.remove(d.mac)
         store.forget(network: n.key, mac: d.mac) { result in
-            if case .failure(let e) = result {
-                failure = ActionError(title: "Couldn’t Forget the Device", message: ScanText.error(e))
-            }
+            if case .failure(let e) = result { fail("Couldn’t Forget the Device", ScanText.requestError(e)) }
         }
-    }
-
-    private func detailOf(_ d: DeviceSummary) -> DeviceDetail? {
-        guard let n = network else { return nil }
-        return store.deviceDetail[NetworkStore.detailKey(network: n.key, mac: d.mac)]
     }
 
     private func copy(_ s: String) {

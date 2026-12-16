@@ -32,6 +32,8 @@ enum SidebarItem: String, Hashable, CaseIterable, Identifiable {
 
 struct RootView: View {
     @SceneStorage("sidebarSelection") private var selection: SidebarItem = .flows
+    /// The Devices page's network, kept here so the Network menu knows it before the page opens.
+    @SceneStorage("devices.network") private var devicesNetwork = ""
     @Environment(AppRouter.self) private var router
     @Environment(NetworkStore.self) private var store
 
@@ -44,7 +46,7 @@ struct RootView: View {
             case .flows: LiveFlowsView()
             case .apps: AppsView()
             case .dns: ComingSoonView(title: "DNS", symbol: "globe", phase: "Phase 4", text: "A log of every DNS query, with blocking, arrives with the local resolver.")
-            case .devices: DevicesView()
+            case .devices: DevicesView(savedNetwork: $devicesNetwork)
             case .alerts: AlertsView()
             case .rules: RulesView()
             case .settings: SettingsView()
@@ -58,7 +60,15 @@ struct RootView: View {
             if request != nil { selection = .devices }
         }
         // A reconnected daemon may have scanning back on.
-        .onChange(of: store.client.state.isConnected) { router.scanRefused = nil }
+        .onChange(of: store.client.state.isConnected) { router.scanRefused = false }
+        .onChange(of: devicesNetwork, initial: true) { _, key in router.devicesNetworkKey = key }
+        .alert(router.failure?.title ?? "",
+               isPresented: Binding(get: { router.failure != nil }, set: { if !$0 { router.failure = nil } }),
+               presenting: router.failure) { _ in
+            Button("OK") {}
+        } message: { f in
+            Text(f.message)
+        }
     }
 }
 

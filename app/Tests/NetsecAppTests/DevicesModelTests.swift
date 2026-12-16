@@ -37,8 +37,8 @@ struct DevicesModelTests {
             dev("192.168.1.31", risk: .unknown),
             dev("192.168.1.5", risk: .low),
         ]
-        let sorted = rows.sorted(using: DeviceSort.defaultOrder)
-        #expect(sorted.map(\.ip) == [
+        let sorted = DeviceSort.visible(rows.map(DeviceRow.init), query: "", order: DeviceSort.defaultOrder)
+        #expect(sorted.map(\.device.ip) == [
             "192.168.1.31", "192.168.1.30", "192.168.1.20", "192.168.1.5", "192.168.1.9", "192.168.1.100",
         ])
     }
@@ -78,14 +78,71 @@ struct DevicesModelTests {
         #expect(dev("10.0.0.1", ports: [22, 80, 443, 445, 8080]).portsText == "5 (22, 80, 443, …)")
     }
 
-    @Test("Answers-on-every-port: from detail when loaded, else from the 256-port inspection cap")
-    func answersAllPorts() {
-        let few = dev("10.0.0.1", ports: [22, 80])
-        let many = dev("10.0.0.1", ports: (1...256).map { UInt16($0) })
-        #expect(!DeviceSort.answersAllPorts(few, detail: nil))
-        #expect(DeviceSort.answersAllPorts(many, detail: nil))
-        #expect(DeviceSort.answersAllPorts(few, detail: true))
-        #expect(!DeviceSort.answersAllPorts(many, detail: false))
+    @Test("Device rows carry answers_all_ports; older daemons omit it")
+    func answersAllPortsDecodes() throws {
+        let base = #"{"mac":"aa:bb:cc:dd:ee:ff","ip":"10.0.0.1","open_ports":[22],"online":true,"first_seen_ms":1,"last_seen_ms":2"#
+        let d = JSONDecoder()
+        d.keyDecodingStrategy = .convertFromSnakeCase
+        let on = try d.decode(DeviceSummary.self, from: Data((base + #","answers_all_ports":true}"#).utf8))
+        let off = try d.decode(DeviceSummary.self, from: Data((base + "}").utf8))
+        #expect(on.answersAllPorts)
+        #expect(!off.answersAllPorts)
+    }
+
+    @Test("4,096 rows sort on their cached keys: risk first, then numeric IP")
+    func sortsManyRowsOnCachedKeys() {
+        let severities: [Severity?] = [nil, .low, .medium, .high, .unknown, .critical, .info]
+        var devices: [DeviceSummary] = []
+        for i in 0..<4096 {
+            let ip = "10.0.\(i >> 8).\(i & 0xFF)"
+            devices.append(dev(ip, mac: String(format: "02:00:00:00:%02x:%02x", i >> 8, i & 0xFF),
+                               risk: severities[(i * 7919) % severities.count], name: "host-\(4095 - i)"))
+        }
+        devices.shuffle()
+        let rows = devices.map(DeviceRow.init)
+        // Cached keys equal the computed ones.
+        for r in rows.prefix(50) {
+            #expect(r.ipKey == IPv4.parse(r.device.ip))
+            #expect(r.riskRank == r.device.riskRank)
+            #expect(r.nameKey == r.device.displayName.lowercased())
+        }
+        let sorted = DeviceSort.visible(rows, query: "", order: DeviceSort.defaultOrder)
+        #expect(sorted.count == 4096)
+        for (a, b) in zip(sorted, sorted.dropFirst()) {
+            #expect(a.riskRank > b.riskRank || (a.riskRank == b.riskRank && a.ipKey < b.ipKey))
+        }
+        #expect(sorted.first?.device.topRisk == .critical)
+        #expect(sorted.last?.device.topRisk == nil)
+        let byName = DeviceSort.visible(rows, query: "", order: [KeyPathComparator(\DeviceRow.nameKey)])
+        #expect(byName.first?.name == "host-0")
+    }
+
+    @Test func searchUsesTheBlob() {
+        let rows = [dev("192.168.1.5", name: "Printer", ports: [631, 80]), dev("192.168.1.6", ports: [8080])]
+            .map(DeviceRow.init)
+        #expect(DeviceSort.visible(rows, query: "PRINT", order: DeviceSort.defaultOrder).count == 1)
+        #expect(DeviceSort.visible(rows, query: "80", order: DeviceSort.defaultOrder).map(\.device.ip) == ["192.168.1.5"])
+        #expect(DeviceSort.visible(rows, query: "192.168.1.6", order: DeviceSort.defaultOrder).count == 1)
+        #expect(DeviceSort.visible(rows, query: " ", order: DeviceSort.defaultOrder).count == 2)
+    }
+
+    @MainActor @Test func tableModelRebuildsOnChange() {
+        let m = DeviceTableModel()
+        m.setDevices([dev("10.0.0.2"), dev("10.0.0.1", risk: .high)])
+        #expect(m.visible.map(\.device.ip) == ["10.0.0.1", "10.0.0.2"])
+        m.setQuery("10.0.0.2")
+        #expect(m.visible.map(\.device.ip) == ["10.0.0.2"])
+        m.setQuery("")
+        m.setOrder([KeyPathComparator(\DeviceRow.ipKey, order: .reverse)])
+        #expect(m.visible.map(\.device.ip) == ["10.0.0.2", "10.0.0.1"])
+    }
+
+    @Test func scanTargetBelongsToNetwork() {
+        let n = net("k", cidr: "192.168.1.0/24")
+        #expect(NetworkChoice.contains(n, target: "192.168.1.0/24"))
+        #expect(NetworkChoice.contains(n, target: "192.168.1.20/32"))
+        #expect(!NetworkChoice.contains(n, target: "192.168.2.0/24"))
+        #expect(!NetworkChoice.contains(n, target: "192.168.0.0/16"))
     }
 
     @Test func webURLPrefersHTTPS() {
@@ -135,15 +192,25 @@ struct DevicesModelTests {
 
     // MARK: Errors
 
-    @Test func errorWording() {
+    @Test func startScanErrorWording() {
         let busy = RequestError(message: "scan running", code: .busy)
-        #expect(ScanText.error(busy) == "A scan is already running. Wait for it to finish, or stop it first.")
+        #expect(ScanText.startScanError(busy) == "A scan is already running. Wait for it to finish, or stop it first.")
         let off = RequestError(message: "scanning is off", code: .unavailable)
-        #expect(ScanText.error(off) == "Scanning is off on this daemon. It is replaying recorded traffic, or scanning is turned off in its settings.")
+        #expect(ScanText.startScanError(off) == "Scanning is turned off. This happens in replay mode or when it is disabled in the daemon’s settings.")
         let bad = RequestError(message: "this Mac is not connected to that network", code: .invalidRequest)
-        #expect(ScanText.error(bad) == "This range can't be scanned: this Mac is not connected to that network. Only private addresses on a Wi-Fi or Ethernet network this Mac is on can be scanned.")
+        #expect(ScanText.startScanError(bad) == "This range can’t be scanned: this Mac is not connected to that network. Only private addresses on a Wi-Fi or Ethernet network this Mac is on can be scanned.")
         let other = RequestError(message: "Not connected to the daemon.")
-        #expect(ScanText.error(other) == "Not connected to the daemon.")
+        #expect(ScanText.startScanError(other) == "Not connected to the daemon.")
+    }
+
+    @Test("Other requests never get scan wording")
+    func requestErrorWording() {
+        // A busy or invalid rename/forget/load is not about scanning.
+        #expect(ScanText.requestError(RequestError(message: "unknown device", code: .notFound)) == "Unknown device.")
+        #expect(ScanText.requestError(RequestError(message: "name too long", code: .invalidRequest)) == "Name too long.")
+        #expect(ScanText.requestError(RequestError(message: "busy", code: .busy)) == "Busy.")
+        #expect(ScanText.requestError(RequestError(message: "Not connected to the daemon.")) == "Not connected to the daemon.")
+        #expect(ScanText.requestError(RequestError(message: "  ", code: .other)) == "The daemon refused this request.")
     }
 
     // MARK: Availability
@@ -152,7 +219,7 @@ struct DevicesModelTests {
         let a = net("k", cidr: "192.168.1.0/24")
         let away = net("k2", cidr: "10.0.0.0/24", attached: false)
         #expect(ScanAvailability(connected: false, scanningOff: nil, running: false, network: a) == .notConnected)
-        #expect(ScanAvailability(connected: true, scanningOff: "replay mode", running: false, network: a) == .off("replay mode"))
+        #expect(ScanAvailability(connected: true, scanningOff: ScanText.offInReplay, running: false, network: a) == .off(ScanText.offInReplay))
         #expect(ScanAvailability(connected: true, scanningOff: nil, running: true, network: a) == .running)
         #expect(ScanAvailability(connected: true, scanningOff: nil, running: false, network: nil) == .noNetwork)
         #expect(ScanAvailability(connected: true, scanningOff: nil, running: false, network: away) == .notAttached)
@@ -160,7 +227,8 @@ struct DevicesModelTests {
         #expect(ScanAvailability.ready.canScan)
         #expect(!ScanAvailability.running.canScan)
         #expect(ScanAvailability.running.help == "A scan is already running. Stop it before starting another.")
-        #expect(ScanAvailability.off("replay mode").help == "Scanning is off in replay mode.")
+        #expect(ScanAvailability.off(ScanText.offInReplay).help == "Scanning is off in replay mode.")
+        #expect(ScanAvailability.off(ScanText.offOnDaemon).help == "Scanning is turned off on the daemon.")
     }
 
     // MARK: Selection and confirmation

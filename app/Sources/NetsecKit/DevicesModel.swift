@@ -68,8 +68,6 @@ extension DeviceSummary {
     }
 
     public var ipSortKey: UInt32 { IPv4.parse(ip) ?? .max }
-    public var openPortCount: Int { openPorts.count }
-    public var osGuessText: String { osGuess ?? "" }
 
     /// Count plus the first few port numbers: "5 (22, 80, 443, …)".
     public var portsText: String {
@@ -87,19 +85,88 @@ extension DeviceSummary {
     }
 }
 
+/// A device row with its sort and search keys computed once, when the
+/// device list changes, instead of on every comparison.
+public struct DeviceRow: Identifiable, Hashable, Sendable {
+    public let device: DeviceSummary
+    public let name: String
+    public let nameKey: String
+    public let ipKey: UInt32
+    public let riskRank: Int
+    public let macLabel: String
+    public let openPortCount: Int
+    public let portsText: String
+    public let osGuess: String
+    public let lastSeenMs: Int64
+    let searchBlob: String
+
+    public var id: String { device.mac }
+
+    public init(_ d: DeviceSummary) {
+        device = d
+        name = d.displayName
+        nameKey = name.lowercased()
+        ipKey = d.ipSortKey
+        riskRank = d.riskRank
+        macLabel = d.macLabel
+        openPortCount = d.openPorts.count
+        portsText = d.portsText
+        osGuess = d.osGuess ?? ""
+        lastSeenMs = d.lastSeenMs
+        searchBlob = [nameKey, d.ip, d.mac.lowercased(), osGuess.lowercased()].joined(separator: "\n")
+    }
+
+    /// `query` is lowercased and trimmed. A number also matches an open port exactly.
+    public func matches(_ query: String) -> Bool {
+        query.isEmpty || searchBlob.contains(query) || UInt16(query).map(device.openPorts.contains) == true
+    }
+}
+
 public enum DeviceSort {
     /// Highest risk first, then by address.
-    public static let defaultOrder: [KeyPathComparator<DeviceSummary>] = [
-        KeyPathComparator(\DeviceSummary.riskRank, order: .reverse),
-        KeyPathComparator(\DeviceSummary.ipSortKey),
+    public static let defaultOrder: [KeyPathComparator<DeviceRow>] = [
+        KeyPathComparator(\DeviceRow.riskRank, order: .reverse),
+        KeyPathComparator(\DeviceRow.ipKey),
     ]
 
-    /// The daemon inspects at most 256 open ports per host and only the detail
-    /// carries the flag; a row with 256 or more inspected ports has hit that cap.
-    public static let inspectionCap = 256
+    public static func visible(_ rows: [DeviceRow], query: String,
+                               order: [KeyPathComparator<DeviceRow>]) -> [DeviceRow] {
+        let q = query.trimmingCharacters(in: .whitespaces).lowercased()
+        return (q.isEmpty ? rows : rows.filter { $0.matches(q) }).sorted(using: order)
+    }
+}
 
-    public static func answersAllPorts(_ d: DeviceSummary, detail: Bool?) -> Bool {
-        detail ?? (d.openPorts.count >= inspectionCap)
+/// The device table's rows, rebuilt only when the device list, the search or
+/// the sort order changes (never during a view update).
+@MainActor
+@Observable
+public final class DeviceTableModel {
+    public private(set) var rows: [DeviceRow] = []
+    public private(set) var visible: [DeviceRow] = []
+    public private(set) var query = ""
+    public private(set) var order = DeviceSort.defaultOrder
+
+    public init() {}
+
+    public func setDevices(_ devices: [DeviceSummary]) {
+        rows = devices.map(DeviceRow.init)
+        refresh()
+    }
+
+    public func setQuery(_ q: String) {
+        guard q != query else { return }
+        query = q
+        refresh()
+    }
+
+    public func setOrder(_ o: [KeyPathComparator<DeviceRow>]) {
+        guard o != order else { return }
+        order = o
+        refresh()
+    }
+
+    private func refresh() {
+        visible = DeviceSort.visible(rows, query: query, order: order)
     }
 }
 
@@ -130,6 +197,14 @@ public enum NetworkChoice {
             return n
         }
         return networks.first(where: \.attached) ?? networks.first
+    }
+
+    /// Whether a scan target (a CIDR) lies inside this network, so a running
+    /// scan can be shown on the right page.
+    public static func contains(_ network: ScanNetwork, target: String) -> Bool {
+        guard let (net, netPrefix) = IPv4.parseCIDR(network.cidr),
+              let (addr, prefix) = IPv4.parseCIDR(target) else { return false }
+        return prefix >= netPrefix && addr & IPv4.mask(netPrefix) == net
     }
 
     public static func parseConfirmed(_ s: String) -> Set<String> {
@@ -188,7 +263,7 @@ public enum CustomRange {
 public enum ScanAvailability: Equatable, Sendable {
     case ready
     case notConnected
-    /// Scanning is refused by the daemon, with the reason.
+    /// Scanning is refused by the daemon; the payload is a full sentence saying so.
     case off(String)
     case running
     case noNetwork
@@ -209,10 +284,10 @@ public enum ScanAvailability: Equatable, Sendable {
         switch self {
         case .ready: "Look for devices on this network and check their common ports (⌥⌘S)"
         case .notConnected: "Scanning needs the netsecd daemon."
-        case .off(let why): "Scanning is off in \(why)."
+        case .off(let sentence): sentence
         case .running: "A scan is already running. Stop it before starting another."
         case .noNetwork: "Connect this Mac to a Wi-Fi or Ethernet network with a private address."
-        case .notAttached: "This Mac isn't on this network now, so it can't be scanned."
+        case .notAttached: "This Mac isn’t on this network now, so it can’t be scanned."
         }
     }
 }
@@ -252,18 +327,32 @@ public enum ScanText {
         }
     }
 
-    /// A failed start or action, in plain words.
-    public static func error(_ e: RequestError) -> String {
+    /// Sentences for `ScanAvailability.off`.
+    public static let offInReplay = "Scanning is off in replay mode."
+    public static let offOnDaemon = "Scanning is turned off on the daemon."
+
+    /// A refused scan start, in plain words.
+    public static func startScanError(_ e: RequestError) -> String {
         switch e.code {
         case .busy:
             "A scan is already running. Wait for it to finish, or stop it first."
         case .unavailable:
-            "Scanning is off on this daemon. It is replaying recorded traffic, or scanning is turned off in its settings."
+            "Scanning is turned off. This happens in replay mode or when it is disabled in the daemon’s settings."
         case .invalidRequest:
-            "This range can't be scanned: \(e.message). Only private addresses on a Wi-Fi or Ethernet network this Mac is on can be scanned."
+            "This range can’t be scanned: \(e.message). Only private addresses on a Wi-Fi or Ethernet network this Mac is on can be scanned."
         default:
-            e.message
+            requestError(e)
         }
+    }
+
+    /// Any other failed request (load, rename, forget, stop): the daemon's
+    /// message as a sentence, or a generic one.
+    public static func requestError(_ e: RequestError) -> String {
+        var m = e.message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let first = m.first else { return "The daemon refused this request." }
+        m = first.uppercased() + m.dropFirst()
+        if let last = m.last, !".!?".contains(last) { m += "." }
+        return m
     }
 }
 
