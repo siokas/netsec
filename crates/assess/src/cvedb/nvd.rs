@@ -189,8 +189,12 @@ fn cpe_range(cve_id: &str, m: &CpeMatch) -> Option<CpeRange> {
         (None, Some(v)) => (Some(v.clone()), false),
         _ => (None, true),
     };
+    if start.is_none() && end.is_none() && version == "-" {
+        // "N/A" version: not a version we can match, and unbounded would hit everything.
+        return None;
+    }
     // A concrete version with no range bounds means exactly that version.
-    if start.is_none() && end.is_none() && version != "*" && version != "-" {
+    if start.is_none() && end.is_none() && version != "*" {
         start = Some(version.to_string());
         end = start.clone();
         start_incl = true;
@@ -242,6 +246,9 @@ pub fn parse_ts_ms(s: &str) -> Option<i64> {
     if dp.next().is_some() || !(1..=12).contains(&mo) || !(1..=31).contains(&d) {
         return None;
     }
+    if !(1970..=9999).contains(&y) {
+        return None;
+    }
     let mut ms = days_from_civil(y, mo, d) * DAY_MS;
     if let Some(t) = time {
         let t = t.trim_end_matches('Z');
@@ -250,6 +257,9 @@ pub fn parse_ts_ms(s: &str) -> Option<i64> {
         let h: i64 = tp.next()?.parse().ok()?;
         let mi: i64 = tp.next()?.parse().ok()?;
         let se: i64 = tp.next().unwrap_or("0").parse().ok()?;
+        if !(0..24).contains(&h) || !(0..60).contains(&mi) || !(0..60).contains(&se) {
+            return None;
+        }
         let mut f = 0i64;
         if !frac.is_empty() {
             let digits: String = frac.chars().take(3).collect();
@@ -332,31 +342,38 @@ pub fn parse_page(json: &str) -> Result<NvdPage, AssessError> {
     })
 }
 
-// ---- network driver (thin; not unit tested) ----
+// ---- network driver (thin) ----
 
 fn http_err(e: reqwest::Error) -> AssessError {
     AssessError::Http(e.without_url().to_string())
 }
 
-async fn get_text(
-    http: &reqwest::Client,
-    url: &str,
-    query: &[(&str, String)],
-    nvd_key: Option<&str>,
-    cancel: &CancellationToken,
-) -> Result<String, AssessError> {
-    let mut req = http.get(url).query(query);
-    if let Some(k) = nvd_key {
-        req = req.header("apiKey", k);
-    }
-    let fut = async {
-        let resp = req.send().await.map_err(http_err)?;
-        let resp = resp.error_for_status().map_err(http_err)?;
-        resp.text().await.map_err(http_err)
-    };
-    tokio::select! {
-        () = cancel.cancelled() => Err(AssessError::Cancelled),
-        r = fut => r,
+/// Source of feed bodies; the real one is HTTP, tests supply canned strings.
+pub(crate) trait Fetch {
+    async fn get(&self, url: &str, query: &[(&str, String)]) -> Result<String, AssessError>;
+}
+
+struct HttpFetch<'a> {
+    http: &'a reqwest::Client,
+    nvd_key: Option<&'a str>,
+    cancel: &'a CancellationToken,
+}
+
+impl Fetch for HttpFetch<'_> {
+    async fn get(&self, url: &str, query: &[(&str, String)]) -> Result<String, AssessError> {
+        let mut req = self.http.get(url).query(query);
+        if let Some(k) = self.nvd_key.filter(|_| url == NVD_URL) {
+            req = req.header("apiKey", k);
+        }
+        let fut = async {
+            let resp = req.send().await.map_err(http_err)?;
+            let resp = resp.error_for_status().map_err(http_err)?;
+            resp.text().await.map_err(http_err)
+        };
+        tokio::select! {
+            () = self.cancel.cancelled() => Err(AssessError::Cancelled),
+            r = fut => r,
+        }
     }
 }
 
@@ -374,9 +391,14 @@ fn now_ms() -> i64 {
 }
 
 /// Pull NVD changes since `since_ms` (everything when `None`) and the KEV
-/// catalogue into `store`. Each NVD page is written in its own transaction;
-/// the `meta` timestamps only advance once everything succeeded, so a failed
-/// run is simply repeated from the same `since`.
+/// catalogue into `store`.
+///
+/// Commit model: each NVD page is written in its own transaction, so on a
+/// failure the pages fetched so far stay committed (the writes are idempotent
+/// upserts, so the DB is consistent, never half-written). The `meta`
+/// timestamps are advanced only after the whole run succeeded; after a
+/// failure they keep their old values and the next run safely re-fetches
+/// from the old timestamp.
 pub async fn update(
     store: &mut CveStore,
     http: &reqwest::Client,
@@ -385,9 +407,25 @@ pub async fn update(
     progress: &(dyn Fn(UpdateProgress) + Sync),
     cancel: &CancellationToken,
 ) -> Result<UpdateSummary, AssessError> {
+    let delay = Duration::from_millis(if nvd_key.is_some() { 700 } else { 6000 });
+    let fetch = HttpFetch {
+        http,
+        nvd_key,
+        cancel,
+    };
+    update_with(store, &fetch, since_ms, delay, progress, cancel).await
+}
+
+pub(crate) async fn update_with<F: Fetch>(
+    store: &mut CveStore,
+    fetch: &F,
+    since_ms: Option<i64>,
+    delay: Duration,
+    progress: &(dyn Fn(UpdateProgress) + Sync),
+    cancel: &CancellationToken,
+) -> Result<UpdateSummary, AssessError> {
     const PAGE: u64 = 2000;
     let started = now_ms();
-    let delay = Duration::from_millis(if nvd_key.is_some() { 700 } else { 6000 });
     let spans: Vec<Option<(i64, i64)>> = match since_ms {
         Some(s) => windows(s, started).into_iter().map(Some).collect(),
         None => vec![None],
@@ -412,7 +450,7 @@ pub async fn update(
                 q.push(("lastModStartDate", format_ts(a)));
                 q.push(("lastModEndDate", format_ts(b)));
             }
-            let body = get_text(http, NVD_URL, &q, nvd_key, cancel).await?;
+            let body = fetch.get(NVD_URL, &q).await?;
             let page = parse_page(&body)?;
             if start_index == 0 {
                 seen_total += page.total;
@@ -440,9 +478,8 @@ pub async fn update(
     if cancel.is_cancelled() {
         return Err(AssessError::Cancelled);
     }
-    pause(Duration::ZERO, cancel).await?;
     progress(UpdateProgress::Kev);
-    let kev_body = get_text(http, kev::KEV_URL, &[], None, cancel).await?;
+    let kev_body = fetch.get(kev::KEV_URL, &[]).await?;
     let entries = kev::parse(&kev_body)?;
     let kev_n = store.set_kev(&entries)? as u64;
     let kev_ts_ms = now_ms();
@@ -561,5 +598,89 @@ mod tests {
         assert!(store.get("CVE-2021-44228").unwrap().unwrap().kev);
         store.meta_set(META_NVD_TS, "5").unwrap();
         assert_eq!(store.meta_get(META_NVD_TS).unwrap().as_deref(), Some("5"));
+    }
+
+    struct Canned(std::sync::Mutex<Vec<String>>);
+    impl Fetch for Canned {
+        async fn get(&self, _: &str, _: &[(&str, String)]) -> Result<String, AssessError> {
+            Ok(self.0.lock().unwrap().remove(0))
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_page_commits_earlier_pages_but_not_meta() {
+        // total claims more results, so a second page is requested.
+        let page1 = fixture().replace("\"totalResults\": 3", "\"totalResults\": 4000");
+        let fetch = Canned(std::sync::Mutex::new(vec![page1, "{ broken".to_string()]));
+        let mut store = CveStore::open_in_memory().unwrap();
+        let r = update_with(
+            &mut store,
+            &fetch,
+            None,
+            Duration::ZERO,
+            &|_| {},
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(matches!(r, Err(AssessError::Parse(_))));
+        assert_eq!(store.meta_get(META_NVD_TS).unwrap(), None);
+        assert_eq!(store.meta_get(META_KEV_TS).unwrap(), None);
+        assert_eq!(store.meta_get("nvd_last").unwrap(), None);
+        // page 1 stayed committed and consistent
+        assert!(store.get("CVE-2021-44228").unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn full_success_advances_meta() {
+        let kev = include_str!("../../tests/fixtures/kev.json").to_string();
+        let fetch = Canned(std::sync::Mutex::new(vec![fixture().to_string(), kev]));
+        let mut store = CveStore::open_in_memory().unwrap();
+        let s = update_with(
+            &mut store,
+            &fetch,
+            None,
+            Duration::ZERO,
+            &|_| {},
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!((s.added, s.updated, s.kev), (3, 0, 2));
+        assert!(store.meta_get(META_NVD_TS).unwrap().is_some());
+    }
+
+    #[test]
+    fn bad_timestamps_are_rejected() {
+        for bad in [
+            "0000-01-01",
+            "99999-01-01",
+            "2021-13-01",
+            "2021-12-10T25:00:00",
+            "2021-12-10T10:61:00",
+            "2021-12-10T10:00:75",
+            "2021-12-10T99999999999999999999:00:00",
+        ] {
+            assert_eq!(parse_ts_ms(bad), None, "{bad}");
+        }
+        let json = fixture().replace("2021-12-10T10:15:09.143", "2021-12-10T10:99:09.143");
+        assert!(matches!(parse_page(&json), Err(AssessError::Parse(_))));
+    }
+
+    #[test]
+    fn cpe_na_version_is_not_unbounded() {
+        let m = CpeMatch {
+            vulnerable: true,
+            criteria: "cpe:2.3:a:v:p:-:*:*:*:*:*:*:*".into(),
+            version_start_including: None,
+            version_start_excluding: None,
+            version_end_including: None,
+            version_end_excluding: None,
+        };
+        assert_eq!(cpe_range("CVE-X", &m), None);
+        let star = CpeMatch {
+            criteria: "cpe:2.3:a:v:p:*:*:*:*:*:*:*:*".into(),
+            ..m
+        };
+        assert!(cpe_range("CVE-X", &star).is_some());
     }
 }
