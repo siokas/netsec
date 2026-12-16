@@ -6,12 +6,10 @@
 use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
-use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
 use tokio_util::sync::CancellationToken;
@@ -49,7 +47,7 @@ pub enum PortState {
 
 /// What to do with a failed connect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Verdict {
+pub(crate) enum Verdict {
     /// Report this state.
     State(PortState),
     /// Out of file descriptors: our own limit, not the target's answer. Back off and retry.
@@ -58,7 +56,7 @@ pub enum Verdict {
 
 /// Map a connect error to a verdict. Refused is Closed; every other error is Filtered
 /// (the scan never aborts), except fd exhaustion, which is retried and never reported.
-pub fn classify(err: &std::io::Error) -> Verdict {
+pub(crate) fn classify(err: &std::io::Error) -> Verdict {
     match err.raw_os_error() {
         Some(libc::EMFILE | libc::ENFILE) => return Verdict::Retry,
         Some(libc::ECONNREFUSED) => return Verdict::State(PortState::Closed),
@@ -88,16 +86,15 @@ pub async fn scan_ports(
     .await
 }
 
-type Done = (IpAddr, u16, PortState, bool);
+type Outcome = (PortState, bool);
 
-async fn probe(addr: SocketAddr, connect_timeout: Duration) -> Done {
-    let (ip, port) = (addr.ip(), addr.port());
+async fn probe(addr: SocketAddr, connect_timeout: Duration) -> Outcome {
     loop {
         match timeout(connect_timeout, TcpStream::connect(addr)).await {
             Ok(Ok(mut stream)) => {
                 // Close at once, no data sent.
                 let _ = stream.shutdown().await;
-                return (ip, port, PortState::Open, false);
+                return (PortState::Open, false);
             }
             Ok(Err(e)) => match classify(&e) {
                 Verdict::Retry => sleep(FD_BACKOFF).await,
@@ -107,10 +104,10 @@ async fn probe(addr: SocketAddr, connect_timeout: Duration) -> Done {
                             e.raw_os_error(),
                             Some(libc::EHOSTUNREACH | libc::ENETUNREACH)
                         );
-                    return (ip, port, s, odd);
+                    return (s, odd);
                 }
             },
-            Err(_) => return (ip, port, PortState::Filtered, false),
+            Err(_) => return (PortState::Filtered, false),
         }
     }
 }
@@ -120,77 +117,115 @@ pub(crate) async fn scan_ports_ip(
     ports: &[u16],
     limits: &Limits,
     cancel: &CancellationToken,
-    mut on_result: impl FnMut(IpAddr, u16, PortState),
+    on_result: impl FnMut(IpAddr, u16, PortState),
 ) -> Result<(), ScanError> {
-    let global = Arc::new(Semaphore::new(limits.max_in_flight.max(1)));
-    let host_sems: HashMap<IpAddr, Arc<Semaphore>> = hosts
-        .iter()
-        .map(|h| (*h, Arc::new(Semaphore::new(limits.per_host.max(1)))))
-        .collect();
+    let t = limits.connect_timeout;
+    scan_with(
+        hosts,
+        ports,
+        limits,
+        cancel,
+        move |ip, port| probe(SocketAddr::new(ip, port), t),
+        on_result,
+    )
+    .await
+}
+
+/// Scheduler. Work is interleaved round-robin across hosts; a host whose per-host slots are
+/// full is skipped, so the global limit is reachable. Concurrency is counted by this task
+/// (incremented on spawn, decremented when the result is collected), so it never exceeds
+/// either limit.
+pub(crate) async fn scan_with<F, Fut>(
+    hosts: &[IpAddr],
+    ports: &[u16],
+    limits: &Limits,
+    cancel: &CancellationToken,
+    probe_fn: F,
+    mut on_result: impl FnMut(IpAddr, u16, PortState),
+) -> Result<(), ScanError>
+where
+    F: Fn(IpAddr, u16) -> Fut,
+    Fut: std::future::Future<Output = Outcome> + Send + 'static,
+{
+    let max_in_flight = limits.max_in_flight.max(1);
+    let per_host = limits.per_host.max(1);
     let period = Duration::from_secs_f64(1.0 / f64::from(limits.rate_per_sec.max(1)));
     let mut ticker = interval(period);
     ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
-    let mut set: JoinSet<Done> = JoinSet::new();
+    // Dropping `set` on any early return aborts every in-flight probe.
+    let mut set: JoinSet<Outcome> = JoinSet::new();
+    let mut meta: HashMap<tokio::task::Id, (usize, u16)> = HashMap::new();
+    let mut next_port = vec![0usize; hosts.len()];
+    let mut in_flight = vec![0usize; hosts.len()];
+    let mut global = 0usize;
+    let mut remaining = hosts.len() * ports.len();
+    let mut cursor = 0usize;
     let mut odd_errors = 0usize;
-    let mut deliver = |r: Result<Done, tokio::task::JoinError>| {
-        if let Ok((h, p, s, odd)) = r {
+    let mut panics = 0usize;
+
+    let mut collect = |r: Result<(tokio::task::Id, Outcome), tokio::task::JoinError>,
+                       meta: &mut HashMap<tokio::task::Id, (usize, u16)>,
+                       in_flight: &mut Vec<usize>,
+                       global: &mut usize| {
+        let (id, res) = match r {
+            Ok((id, o)) => (id, Some(o)),
+            Err(e) => {
+                panics += 1;
+                tracing::warn!(error = %e, "connect scan: probe task failed");
+                (e.id(), None)
+            }
+        };
+        if let Some((hi, port)) = meta.remove(&id) {
+            in_flight[hi] -= 1;
+            *global -= 1;
+            // A failed probe is reported as filtered so every probe yields a result.
+            let (state, odd) = res.unwrap_or((PortState::Filtered, false));
             odd_errors += usize::from(odd);
-            on_result(h, p, s);
+            on_result(hosts[hi], port, state);
         }
     };
 
-    // Dropping `set` on any early return aborts every in-flight probe.
-    for host in hosts {
-        let host_sem = &host_sems[host];
-        for &port in ports {
-            let host_permit = loop {
-                tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => return Err(ScanError::Cancelled),
-                    Some(r) = set.join_next(), if !set.is_empty() => deliver(r),
-                    p = host_sem.clone().acquire_owned() => break p,
-                }
-            };
-            let global_permit = loop {
-                tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => return Err(ScanError::Cancelled),
-                    Some(r) = set.join_next(), if !set.is_empty() => deliver(r),
-                    p = global.clone().acquire_owned() => break p,
-                }
-            };
-            loop {
-                tokio::select! {
-                    biased;
-                    () = cancel.cancelled() => return Err(ScanError::Cancelled),
-                    Some(r) = set.join_next(), if !set.is_empty() => deliver(r),
-                    _ = ticker.tick() => break,
-                }
+    while remaining > 0 || !set.is_empty() {
+        let pick = if remaining > 0 && global < max_in_flight {
+            (0..hosts.len())
+                .map(|k| (cursor + k) % hosts.len())
+                .find(|&i| next_port[i] < ports.len() && in_flight[i] < per_host)
+        } else {
+            None
+        };
+        let Some(i) = pick else {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(ScanError::Cancelled),
+                Some(r) = set.join_next_with_id() => collect(r, &mut meta, &mut in_flight, &mut global),
             }
-            let (Ok(host_permit), Ok(global_permit)) = (host_permit, global_permit) else {
-                return Err(ScanError::Io("semaphore closed".into()));
-            };
-            let addr = SocketAddr::new(*host, port);
-            let t = limits.connect_timeout;
-            set.spawn(async move {
-                let done = probe(addr, t).await;
-                drop((host_permit, global_permit));
-                done
-            });
-        }
-    }
-    while !set.is_empty() {
+            continue;
+        };
         tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(ScanError::Cancelled),
-            Some(r) = set.join_next() => deliver(r),
+            Some(r) = set.join_next_with_id(), if !set.is_empty() => {
+                collect(r, &mut meta, &mut in_flight, &mut global);
+                continue; // re-pick: a host may have freed up
+            }
+            _ = ticker.tick() => {}
         }
+        let port = ports[next_port[i]];
+        next_port[i] += 1;
+        in_flight[i] += 1;
+        global += 1;
+        remaining -= 1;
+        cursor = (i + 1) % hosts.len();
+        let fut = probe_fn(hosts[i], port);
+        let handle = set.spawn(fut);
+        meta.insert(handle.id(), (i, port));
     }
-    if odd_errors > 0 {
+    if odd_errors + panics > 0 {
         tracing::debug!(
             odd_errors,
-            "connect scan: unexpected connect errors treated as filtered"
+            panics,
+            "connect scan: unexpected probe failures treated as filtered"
         );
     }
     Ok(())
@@ -199,6 +234,7 @@ pub(crate) async fn scan_ports_ip(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
     use std::io::{Error, ErrorKind};
     use std::time::Instant;
     use tokio::net::TcpListener;
@@ -326,16 +362,20 @@ mod tests {
         let cancel = CancellationToken::new();
         let c2 = cancel.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            sleep(Duration::from_millis(100)).await;
             c2.cancel();
         });
         let ports: Vec<u16> = (1..=50).collect();
         let t = Instant::now();
-        let r = scan_ports_ip(
-            &["10.255.255.1".parse().unwrap()],
+        let r = scan_with(
+            &[LO],
             &ports,
             &Limits::default(),
             &cancel,
+            |_, _| async {
+                sleep(Duration::from_secs(10)).await;
+                (PortState::Filtered, false)
+            },
             |_, _, _| {},
         )
         .await;
@@ -344,24 +384,118 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn per_host_limit_is_enforced_via_completion() {
-        // per_host = 1 still completes every probe.
+    async fn cancel_while_rate_limited_on_loopback() {
+        let cancel = CancellationToken::new();
+        let c2 = cancel.clone();
+        tokio::spawn(async move {
+            sleep(Duration::from_millis(100)).await;
+            c2.cancel();
+        });
         let pc = closed_port().await;
         let limits = Limits {
-            per_host: 1,
-            max_in_flight: 2,
+            rate_per_sec: 10,
             ..Limits::default()
         };
+        let t = Instant::now();
+        let r = scan_ports_ip(&[LO], &[pc; 50], &limits, &cancel, |_, _, _| {}).await;
+        assert_eq!(r, Err(ScanError::Cancelled));
+        assert!(t.elapsed() < Duration::from_secs(1), "{:?}", t.elapsed());
+    }
+
+    #[derive(Default)]
+    struct Gauge {
+        cur: usize,
+        max: usize,
+        per: HashMap<IpAddr, (usize, usize)>,
+    }
+
+    async fn run_gauge(nhosts: u8, nports: u16, limits: Limits) -> (Gauge, usize) {
+        let gauge = std::sync::Arc::new(std::sync::Mutex::new(Gauge::default()));
+        let hosts: Vec<IpAddr> = (1..=nhosts)
+            .map(|i| IpAddr::V4(Ipv4Addr::new(10, 0, 0, i)))
+            .collect();
+        let ports: Vec<u16> = (1..=nports).collect();
+        let g = gauge.clone();
         let mut n = 0;
-        scan_ports_ip(
-            &[LO],
-            &[pc; 20],
+        scan_with(
+            &hosts,
+            &ports,
             &limits,
             &CancellationToken::new(),
+            move |ip, _| {
+                let g = g.clone();
+                async move {
+                    {
+                        let mut g = g.lock().unwrap();
+                        g.cur += 1;
+                        g.max = g.max.max(g.cur);
+                        let e = g.per.entry(ip).or_default();
+                        e.0 += 1;
+                        e.1 = e.1.max(e.0);
+                    }
+                    sleep(Duration::from_millis(50)).await;
+                    let mut g = g.lock().unwrap();
+                    g.cur -= 1;
+                    g.per.get_mut(&ip).unwrap().0 -= 1;
+                    (PortState::Filtered, false)
+                }
+            },
             |_, _, _| n += 1,
         )
         .await
         .unwrap();
+        let g = std::sync::Arc::try_unwrap(gauge)
+            .ok()
+            .unwrap()
+            .into_inner()
+            .unwrap();
+        (g, n)
+    }
+
+    #[tokio::test]
+    async fn global_limit_is_reached_and_respected() {
+        let limits = Limits {
+            rate_per_sec: 1_000_000,
+            max_in_flight: 32,
+            per_host: 2,
+            connect_timeout: Duration::from_secs(1),
+        };
+        let (g, n) = run_gauge(40, 4, limits).await;
+        assert_eq!(n, 160);
+        assert_eq!(g.max, 32);
+        assert!(g.per.values().all(|v| v.1 <= 2));
+    }
+
+    #[tokio::test]
+    async fn per_host_limit_binds_for_single_host() {
+        let limits = Limits {
+            rate_per_sec: 1_000_000,
+            max_in_flight: 32,
+            per_host: 3,
+            connect_timeout: Duration::from_secs(1),
+        };
+        let (g, n) = run_gauge(1, 20, limits).await;
         assert_eq!(n, 20);
+        assert_eq!(g.max, 3);
+        assert_eq!(g.per.values().next().unwrap().1, 3);
+    }
+
+    #[tokio::test]
+    async fn slow_host_does_not_block_others() {
+        // per_host = 1: with host-by-host iteration 8 hosts x 5 ports would take 40 x 50 ms.
+        let limits = Limits {
+            rate_per_sec: 1_000_000,
+            max_in_flight: 64,
+            per_host: 1,
+            connect_timeout: Duration::from_secs(1),
+        };
+        let t = Instant::now();
+        let (g, n) = run_gauge(8, 5, limits).await;
+        assert_eq!((n, g.max), (40, 8));
+        assert!(
+            t.elapsed() < Duration::from_millis(1000),
+            "{:?}",
+            t.elapsed()
+        );
     }
 }
