@@ -104,17 +104,15 @@ pub fn version_in_range(
     true
 }
 
-/// CVEs whose affected range contains `version` for the normalised `product`.
+/// CVEs whose affected range contains `version` for the CPE `vendor` and `product`.
 pub fn match_cves(
     store: &CveStore,
+    vendor: &str,
     product: &str,
     version: &str,
 ) -> Result<Vec<CveMatch>, AssessError> {
-    let Some((vendor, prod)) = normalize(product) else {
-        return Ok(vec![]);
-    };
     let mut out: Vec<CveMatch> = Vec::new();
-    for (cve, r) in store.candidates(&vendor, &prod)? {
+    for (cve, r) in store.candidates(vendor, product)? {
         if !version_in_range(
             version,
             r.version_start.as_deref(),
@@ -234,14 +232,18 @@ mod tests {
     #[test]
     fn match_returns_cve() {
         let s = seeded();
-        let m = match_cves(&s, "Apache", "2.4.49").unwrap();
+        let m = match_cves(&s, "apache", "http_server", "2.4.49").unwrap();
         assert_eq!(m.len(), 1);
         assert_eq!(m[0].cve_id, "CVE-2021-41773");
         assert_eq!(m[0].confidence, Confidence::Potential);
         assert!(m[0].kev);
-        assert!(match_cves(&s, "Apache", "2.5.0").unwrap().is_empty());
         assert!(
-            match_cves(&s, "unknown thing", "2.4.49")
+            match_cves(&s, "apache", "http_server", "2.5.0")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            match_cves(&s, "unknown", "thing", "2.4.49")
                 .unwrap()
                 .is_empty()
         );
@@ -256,7 +258,7 @@ mod tests {
             percentile: 0.9,
         }])
         .unwrap();
-        let m = match_cves(&s, "Apache", "2.4.49").unwrap();
+        let m = match_cves(&s, "apache", "http_server", "2.4.49").unwrap();
         assert_eq!(m[0].epss, Some(0.5));
         assert_eq!(m[0].epss_percentile, Some(0.9));
     }

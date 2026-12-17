@@ -4,7 +4,7 @@
 use super::{AssessFinding, Check, CheckCtx, device_ip, split_product_version};
 use crate::audit::AuditEntry;
 use crate::cvedb::r#match::Confidence;
-use crate::cvedb::r#match::{CveMatch, match_cves};
+use crate::cvedb::r#match::{CveMatch, match_cves, normalize};
 use futures::future::BoxFuture;
 use netsec_proto::v1::{DeviceDetail, PortDetail, Severity};
 use std::net::IpAddr;
@@ -22,7 +22,8 @@ fn target(ctx: &CheckCtx<'_>) -> Option<(IpAddr, String, Vec<CveMatch>)> {
         .version
         .as_deref()
         .and_then(split_product_version)?;
-    let m = match_cves(ctx.store, &product, &version).ok()?;
+    let (vendor, prod) = normalize(&product)?;
+    let m = match_cves(ctx.store, &vendor, &prod, &version).ok()?;
     (!m.is_empty()).then_some((ip, version, m))
 }
 

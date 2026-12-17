@@ -8,6 +8,8 @@
 //! Unicode classes are where the memory goes. They run on the `regex` crate only (no
 //! backtracking), so matching time is linear in the input.
 
+pub mod recognise;
+
 use regex::bytes::{Regex, RegexBuilder};
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock, RwLock};

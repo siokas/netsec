@@ -1,0 +1,337 @@
+//! `recognise`: what product and version a port runs, from the evidence already in the
+//! inventory. It is the union of the Recog fingerprints and the older alias path (the 16
+//! `ALIASES`), so a finding that was produced before Recog still is. It sends nothing.
+
+use super::{Db, lookup};
+use crate::checks::split_product_version;
+use crate::cvedb::r#match::normalize;
+use netsec_proto::v1::PortDetail;
+
+/// Where the recognised text came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Evidence {
+    Alias,
+    Banner,
+    Server,
+    Title,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Recognised {
+    /// CPE vendor, e.g. `openbsd`.
+    pub vendor: String,
+    /// CPE product, e.g. `openssh`.
+    pub product: String,
+    /// Digits and dots only, e.g. `8.9`.
+    pub version: String,
+    /// For titles: `OpenBSD OpenSSH`, or the banner's product text on the alias path.
+    pub display: String,
+    pub evidence: Evidence,
+    /// The Recog description; `None` on the alias path.
+    pub fingerprint: Option<String>,
+    pub db: Option<Db>,
+    /// The text that was matched.
+    pub input: String,
+}
+
+/// `("openbsd", "openssh")` from `cpe:/a:openbsd:openssh:8.9p1` or
+/// `cpe:2.3:a:openbsd:openssh:8.9p1:*:...`. `None` when vendor or product is missing, empty or
+/// still holds an unfilled `{placeholder}`.
+pub(crate) fn cpe_vendor_product(cpe: &str) -> Option<(String, String)> {
+    let mut parts = cpe.split(':');
+    if parts.next()? != "cpe" {
+        return None;
+    }
+    let form = parts.next()?;
+    // 2.2 URI form: `cpe:/a:vendor:product`; 2.3 formatted string: `cpe:2.3:a:vendor:product`.
+    if form == "2.3" {
+        parts.next()?;
+    } else if !form.starts_with('/') {
+        return None;
+    }
+    let vendor = parts.next()?;
+    let product = parts.next()?;
+    let ok = |s: &str| !s.is_empty() && !s.contains(['{', '}']);
+    (ok(vendor) && ok(product)).then(|| (vendor.to_ascii_lowercase(), product.to_ascii_lowercase()))
+}
+
+/// The leading digits-and-dots part of `v` (`8.9p1` gives `8.9`), without trailing dots.
+fn digits_and_dots(v: &str) -> Option<String> {
+    let cut: String = v
+        .chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.')
+        .collect();
+    let cut = cut.trim_end_matches('.');
+    (!cut.is_empty()).then(|| cut.to_string())
+}
+
+/// Vendor and product joined by a space, without repeating the vendor when the product already
+/// starts with it.
+fn display_name(vendor: Option<&str>, product: Option<&str>) -> String {
+    let vendor = vendor.map(str::trim).filter(|s| !s.is_empty());
+    let product = product.map(str::trim).filter(|s| !s.is_empty());
+    match (vendor, product) {
+        (Some(v), Some(p)) if p.to_ascii_lowercase().starts_with(&v.to_ascii_lowercase()) => {
+            p.to_string()
+        }
+        (Some(v), Some(p)) => format!("{v} {p}"),
+        (Some(s), None) | (None, Some(s)) => s.to_string(),
+        (None, None) => String::new(),
+    }
+}
+
+/// The Recog inputs for a port: file, kind of evidence, text. Only forms the scanner really
+/// stores are fed to Recog (see `.superpowers/sdd/.../task-9-evidence-rows.md`).
+fn inputs(port: &PortDetail) -> Vec<(Db, Evidence, String)> {
+    let mut out = Vec::new();
+    let version = port.version.as_deref().filter(|v| !v.is_empty());
+    let banner = |out: &mut Vec<_>, db: Db, wrapped: bool| {
+        if let Some(v) = version {
+            out.push((db, Evidence::Banner, v.to_string()));
+            if wrapped {
+                out.push((db, Evidence::Banner, format!("({v})")));
+            }
+        }
+    };
+    match port.service.as_str() {
+        "ssh" => banner(&mut out, Db::SshBanners, false),
+        "ftp" => banner(&mut out, Db::FtpBanners, true),
+        "smtp" => banner(&mut out, Db::SmtpBanners, true),
+        "pop3" => banner(&mut out, Db::PopBanners, false),
+        "imap" => banner(&mut out, Db::ImapBanners, false),
+        "mysql" => banner(&mut out, Db::MysqlBanners, false),
+        _ => {}
+    }
+    if let Some(h) = &port.http {
+        for (db, ev, text) in [
+            (Db::HttpServers, Evidence::Server, h.server.as_deref()),
+            (Db::HtmlTitle, Evidence::Title, h.title.as_deref()),
+        ] {
+            if let Some(t) = text.filter(|t| !t.is_empty()) {
+                out.push((db, ev, t.to_string()));
+            }
+        }
+    }
+    out
+}
+
+fn from_recog(db: Db, evidence: Evidence, input: &str) -> Option<Recognised> {
+    let m = lookup(db, input)?;
+    let (vendor, product) = cpe_vendor_product(m.params.get("service.cpe23")?)?;
+    let version = digits_and_dots(m.params.get("service.version")?)?;
+    Some(Recognised {
+        display: display_name(
+            m.params.get("service.vendor").map(String::as_str),
+            m.params.get("service.product").map(String::as_str),
+        ),
+        vendor,
+        product,
+        version,
+        evidence,
+        fingerprint: Some(m.description),
+        db: Some(db),
+        input: input.to_string(),
+    })
+}
+
+fn from_alias(port: &PortDetail) -> Option<Recognised> {
+    let text = port.version.as_deref()?;
+    let (display, version) = split_product_version(text)?;
+    let (vendor, product) = normalize(&display)?;
+    Some(Recognised {
+        vendor,
+        product,
+        version,
+        display,
+        evidence: Evidence::Alias,
+        fingerprint: None,
+        db: None,
+        input: text.to_string(),
+    })
+}
+
+/// Every product the port's evidence identifies: the alias path first, then Recog, one entry
+/// per `(vendor, product, version)` (the alias entry wins a duplicate).
+pub fn recognise(port: &PortDetail) -> Vec<Recognised> {
+    let mut out: Vec<Recognised> = Vec::new();
+    let found = from_alias(port).into_iter().chain(
+        inputs(port)
+            .into_iter()
+            .filter_map(|(db, ev, text)| from_recog(db, ev, &text)),
+    );
+    for r in found {
+        let dup = out
+            .iter()
+            .any(|o| (&o.vendor, &o.product, &o.version) == (&r.vendor, &r.product, &r.version));
+        if !dup {
+            out.push(r);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::checks::testutil::port;
+    use netsec_proto::v1::{PortDetail, PortHttp};
+
+    fn with_version(service: &str, text: &str) -> PortDetail {
+        let mut p = port(1, service);
+        p.version = Some(text.into());
+        p
+    }
+
+    fn http(server: Option<&str>, title: Option<&str>) -> PortDetail {
+        let mut p = port(80, "http");
+        p.http = Some(PortHttp {
+            status: 200,
+            server: server.map(Into::into),
+            title: title.map(Into::into),
+            auth_scheme: None,
+            location: None,
+            password_form: false,
+        });
+        p
+    }
+
+    #[test]
+    fn cpe_forms() {
+        assert_eq!(
+            cpe_vendor_product("cpe:/a:openbsd:openssh:8.9p1"),
+            Some(("openbsd".into(), "openssh".into()))
+        );
+        assert_eq!(
+            cpe_vendor_product("cpe:2.3:a:nginx:nginx:1.18.0:*:*:*:*:*:*:*"),
+            Some(("nginx".into(), "nginx".into()))
+        );
+        assert_eq!(cpe_vendor_product("cpe:/a:openbsd"), None);
+        assert_eq!(cpe_vendor_product("cpe:/a::openssh:1"), None);
+        assert_eq!(
+            cpe_vendor_product("cpe:/a:openbsd:openssh:{service.version}"),
+            Some(("openbsd".into(), "openssh".into()))
+        );
+        assert_eq!(cpe_vendor_product("garbage"), None);
+        assert_eq!(cpe_vendor_product("cpe:/a:{service.vendor}:x:1"), None);
+        assert_eq!(cpe_vendor_product(""), None);
+    }
+
+    /// Anti-goal: nothing recognised today is lost. One port per ALIASES entry.
+    #[test]
+    fn every_alias_still_recognised() {
+        let cases = [
+            ("Apache Tomcat 9.0.1", "apache", "tomcat"),
+            ("Apache httpd 2.4.49", "apache", "http_server"),
+            ("Apache/2.4.49", "apache", "http_server"),
+            ("httpd 2.4.49", "apache", "http_server"),
+            ("nginx/1.18.0", "nginx", "nginx"),
+            ("OpenSSH_8.9p1 Ubuntu", "openbsd", "openssh"),
+            ("OpenSSL 1.1.1", "openssl", "openssl"),
+            ("lighttpd/1.4.55", "lighttpd", "lighttpd"),
+            ("ProFTPD 1.3.5", "proftpd", "proftpd"),
+            ("vsFTPd 3.0.5", "beasts", "vsftpd"),
+            ("Postfix 3.4.13", "postfix", "postfix"),
+            ("Exim 4.94", "exim", "exim"),
+            ("Dovecot 2.3.1", "dovecot", "dovecot"),
+            ("MariaDB 10.5.8", "mariadb", "mariadb"),
+            ("PostgreSQL 13.1", "postgresql", "postgresql"),
+            ("Samba 4.13.2", "samba", "samba"),
+        ];
+        assert_eq!(cases.len(), 16);
+        for (text, vendor, product) in cases {
+            let r = recognise(&with_version("unknown", text));
+            assert!(
+                r.iter().any(|x| x.evidence == Evidence::Alias
+                    && x.vendor == vendor
+                    && x.product == product),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn alias_entry_wins_a_duplicate() {
+        let r = recognise(&with_version("ssh", "OpenSSH_8.9p1 Ubuntu-3"));
+        let same: Vec<_> = r
+            .iter()
+            .filter(|x| x.vendor == "openbsd" && x.product == "openssh" && x.version == "8.9")
+            .collect();
+        assert_eq!(same.len(), 1, "{r:?}");
+        assert_eq!(same[0].evidence, Evidence::Alias);
+        assert_eq!(same[0].display, "OpenSSH");
+        assert_eq!(same[0].fingerprint, None);
+        assert_eq!(same[0].db, None);
+    }
+
+    #[test]
+    fn server_header_outside_aliases_is_recognised() {
+        let r = recognise(&http(Some("monit 5.6"), None));
+        assert_eq!(r.len(), 1, "{r:?}");
+        let x = &r[0];
+        assert_eq!(x.evidence, Evidence::Server);
+        assert_eq!(x.db, Some(crate::recog::Db::HttpServers));
+        assert_eq!(x.fingerprint.as_deref(), Some("Monit"));
+        assert_eq!(
+            (x.vendor.as_str(), x.product.as_str()),
+            ("tildeslash", "monit")
+        );
+        assert_eq!(x.version, "5.6");
+        assert_eq!(x.display, "Tildeslash Monit");
+        assert_eq!(x.input, "monit 5.6");
+    }
+
+    #[test]
+    fn display_does_not_repeat_the_vendor() {
+        // product "OpenSSH" under vendor "OpenBSD" differs; Recog "Apache"/"Apache HTTP Server" repeats.
+        assert_eq!(
+            display_name(Some("Apache"), Some("Apache Tomcat")),
+            "Apache Tomcat"
+        );
+        assert_eq!(
+            display_name(Some("OpenBSD"), Some("OpenSSH")),
+            "OpenBSD OpenSSH"
+        );
+        assert_eq!(display_name(None, Some("X")), "X");
+        assert_eq!(display_name(Some("V"), None), "V");
+        assert_eq!(display_name(None, None), "");
+    }
+
+    #[test]
+    fn no_cpe_or_no_version_gives_nothing() {
+        // fingerprint with a cpe23 but no service.version ("-")
+        assert!(recognise(&http(Some("envoy"), None)).is_empty());
+        // fingerprint without service.cpe23
+        assert!(recognise(&http(Some("Jetty (Bluecat Networks)"), None)).is_empty());
+        assert!(recognise(&http(Some(""), Some(""))).is_empty());
+    }
+
+    #[test]
+    fn version_is_cut_to_digits_and_dots() {
+        assert_eq!(digits_and_dots("8.9p1").as_deref(), Some("8.9"));
+        assert_eq!(digits_and_dots("5.5.23-55").as_deref(), Some("5.5.23"));
+        assert_eq!(digits_and_dots("2.3.STABLE1").as_deref(), Some("2.3"));
+        assert_eq!(digits_and_dots("9.4.z-SNAPSHOT").as_deref(), Some("9.4"));
+        assert_eq!(digits_and_dots("p1"), None);
+        assert_eq!(digits_and_dots(""), None);
+        assert_eq!(digits_and_dots("..."), None);
+    }
+
+    #[test]
+    fn empty_port_gives_nothing() {
+        assert!(recognise(&port(22, "unknown")).is_empty());
+        assert!(recognise(&with_version("ssh", "")).is_empty());
+    }
+
+    #[test]
+    fn evidence_routing() {
+        // ssh banner
+        let r = recognise(&with_version("ssh", "OpenSSH_8.9p1 Ubuntu-3"));
+        assert!(r.iter().all(|x| x.evidence == Evidence::Alias));
+        // a version text on a service that has no Recog row is not fed to Recog
+        let r = recognise(&with_version("telnet", "monit 5.6"));
+        assert!(r.is_empty());
+        // title
+        let r = recognise(&http(None, Some("monit 5.6")));
+        assert!(r.iter().all(|x| x.evidence != Evidence::Server));
+    }
+}

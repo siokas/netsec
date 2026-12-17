@@ -269,6 +269,15 @@ fn opted_in(eng: &Engagement, c: &dyn Check) -> bool {
         .any(|x| x == id || (x == family && id.contains('.')))
 }
 
+/// Frees what the Recog module built lazily when an assessment run ends.
+struct ReleaseRecog;
+
+impl Drop for ReleaseRecog {
+    fn drop(&mut self) {
+        crate::recog::release();
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run_assessment_detailed(
     devices: Vec<DeviceDetail>,
@@ -284,6 +293,9 @@ pub async fn run_assessment_detailed(
     cancel: &CancellationToken,
     existing: Option<&Assessment>,
 ) -> (Assessment, RunSummary) {
+    // The compiled Recog patterns cost about 66 MB: free them on every way out of this run
+    // (finished, cancelled, or the future dropped).
+    let _release_recog = ReleaseRecog;
     let started = now();
     let total = devices.len();
     let mut found = Vec::new();
@@ -798,6 +810,75 @@ mod tests {
             None,
         )
         .await
+    }
+
+    /// Findings of a run, without the timestamps and bookkeeping that differ per run.
+    fn findings_of(a: &Assessment) -> Vec<(String, Option<String>, String, String)> {
+        let mut v: Vec<_> = a
+            .findings
+            .iter()
+            .map(|s| {
+                (
+                    s.finding.check_id.clone(),
+                    s.finding.cve_id.clone(),
+                    s.finding.title.clone(),
+                    s.finding.evidence.clone(),
+                )
+            })
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[tokio::test]
+    async fn a_run_after_a_run_gives_the_same_findings() {
+        // Each run ends by releasing the Recog patterns; the next one must rebuild them.
+        let env = Env::new("release");
+        let conn = FakeConnector {
+            forbid: true,
+            ..Default::default()
+        };
+        let e = eng("10.0.0.0/24", vec![]);
+        let (first, _) = go(&e, None, &conn, &env).await;
+        let (second, _) = go(&e, None, &conn, &env).await;
+        assert!(!first.findings.is_empty());
+        assert_eq!(findings_of(&first), findings_of(&second));
+        // Releasing between runs by hand changes nothing either.
+        crate::recog::release();
+        let (third, _) = go(&e, None, &conn, &env).await;
+        assert_eq!(findings_of(&first), findings_of(&third));
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_run_releases_and_the_next_run_is_whole() {
+        let env = Env::new("release-cancel");
+        let conn = FakeConnector {
+            forbid: true,
+            ..Default::default()
+        };
+        let e = eng("10.0.0.0/24", vec![]);
+        let token = CancellationToken::new();
+        token.cancel();
+        let (cancelled, _) = run_assessment_detailed(
+            vec![apache_dev()],
+            &builtin_checks(),
+            &e,
+            None,
+            KEY,
+            &store(),
+            &conn,
+            &env.audit,
+            &|| 1_000,
+            &|_| {},
+            &token,
+            None,
+        )
+        .await;
+        assert_eq!(cancelled.state, "cancelled");
+        let (a, _) = go(&e, None, &conn, &env).await;
+        let (b, _) = go(&e, None, &conn, &env).await;
+        assert!(!a.findings.is_empty());
+        assert_eq!(findings_of(&a), findings_of(&b));
     }
 
     #[tokio::test]
