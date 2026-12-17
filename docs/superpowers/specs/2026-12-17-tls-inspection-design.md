@@ -124,10 +124,10 @@ compatible with this project's distribution and architecture.
   CA:true pathlen 0. Key and cert stored under `CONF_DIR` (root:wheel, 0600
   for the key). Never leaves the Mac; the app receives only the public cert
   (DER/PEM) for the user to trust.
-- Trust state: the daemon checks whether the CA is trusted for SSL
-  (`security verify-cert` / trust settings query) and reports
-  `not_trusted | trusted | missing`. Inspection only starts when trusted;
-  otherwise intercepted apps would just fail.
+- Trust state: evaluated by the **app**, as the user (see §6.8); the
+  daemon reports only `missing | present`. The app does not let an app be
+  selected until the CA is trusted, otherwise intercepted apps would just
+  fail.
 - Leaves: minted per host on demand (SAN = the CONNECT host / SNI), validity
   ≤ 7 days, cached in memory (LRU, bounded), signed by the CA.
 - Remove: deletes key + cert, clears leaf cache, deselects all apps, removes
