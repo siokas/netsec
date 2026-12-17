@@ -371,8 +371,8 @@ private struct FlowExchangesSection: View {
 
     var body: some View {
         let tlsi = store.tlsi
-        if tlsi.supported == true, let key = flow.app?.statsKey, let host = flow.tls?.sni ?? flow.remoteName.name {
-            let list = tlsi.exchanges(appKey: key, host: host)
+        if tlsi.supported == true, let key = TlsiModel.exchangeKey(for: flow)?.appKey {
+            let list = tlsi.exchanges(for: flow)
             if !list.isEmpty || tlsi.status?.apps.contains(key) == true {
                 Section("Exchanges") {
                     if list.isEmpty {

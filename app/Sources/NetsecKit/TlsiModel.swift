@@ -93,12 +93,14 @@ public enum TlsiText {
         }
     }
 
-    /// The daemon's text, with a hint where the user can act.
-    public static func requestError(_ e: RequestError) -> String {
+    /// The daemon's text, with a hint where the user can act. `inactiveReason`
+    /// is the last status's: a daemon with inspection switched off in its
+    /// configuration answers `unavailable` too, and that is not an old daemon.
+    public static func requestError(_ e: RequestError, inactiveReason: String? = nil) -> String {
         switch e.code {
         case .caMissing: return "There is no certificate yet. Create it first."
         case .existingProxy: return "Another proxy is set on this Mac, so inspection stays off."
-        case .unavailable: return unsupported
+        case .unavailable: return inactiveReason == "disabled" ? inactive("disabled") : unsupported
         default: return e.message
         }
     }
@@ -207,6 +209,11 @@ public final class TlsiModel {
         trust = state
     }
 
+    /// `TlsiText.requestError` with the current status's inactive reason.
+    public func errorText(_ e: RequestError) -> String {
+        TlsiText.requestError(e, inactiveReason: status?.inactiveReason)
+    }
+
     public func clearErrors() { actionError = nil }
     /// A failure the page found itself (a file that couldn’t be saved).
     public func reportError(_ message: String) { actionError = message }
@@ -281,7 +288,7 @@ public final class TlsiModel {
 
     /// Status (and the CA certificate when there is one); called after connecting and when the page opens.
     public func refresh() {
-        perform({ .getTlsiStatus(id: $0) }, onError: { [weak self] in self?.actionError = TlsiText.requestError($0) },
+        perform({ .getTlsiStatus(id: $0) }, onError: { [weak self] in self?.actionError = self?.errorText($0) },
                 onReply: { [weak self] _ in
                     if self?.status?.ca == .present, self?.caPem == nil { self?.loadCa() }
                 })
@@ -289,25 +296,28 @@ public final class TlsiModel {
 
     /// Fetches the CA certificate so the app can check trust and export it.
     public func loadCa() {
-        perform({ .exportCaCert(id: $0) }, onError: { [weak self] in self?.actionError = TlsiText.requestError($0) })
+        perform({ .exportCaCert(id: $0) }, onError: { [weak self] in self?.actionError = self?.errorText($0) })
     }
 
     public func createCa() {
         actionError = nil
-        perform({ .createCa(id: $0) }, onError: { [weak self] in self?.actionError = TlsiText.requestError($0) },
+        perform({ .createCa(id: $0) }, onError: { [weak self] in self?.actionError = self?.errorText($0) },
                 onReply: { [weak self] _ in self?.loadCa() })
     }
 
     public func removeCa() {
         actionError = nil
-        perform({ .removeCa(id: $0) }, onError: { [weak self] in self?.actionError = TlsiText.requestError($0) })
+        perform({ .removeCa(id: $0) }, onError: { [weak self] in self?.actionError = self?.errorText($0) })
     }
 
     /// Fetches the certificate PEM for the save panel.
     public func exportCa(completion: @escaping @MainActor (Result<String, RequestError>) -> Void) {
         if let caPem { completion(.success(caPem)); return }
         perform({ .exportCaCert(id: $0) },
-                onError: { completion(.failure(RequestError(message: TlsiText.requestError($0), code: $0.code))) },
+                onError: { [weak self] e in
+                    let text = self?.errorText(e) ?? TlsiText.requestError(e)
+                    completion(.failure(RequestError(message: text, code: e.code)))
+                },
                 onReply: { reply in
                     if case .caCert(let c) = reply { completion(.success(c.pem)) }
                     else { completion(.failure(RequestError(message: "Unexpected reply from the daemon."))) }
@@ -323,7 +333,7 @@ public final class TlsiModel {
             appsError = why
             return false
         }
-        perform({ .setInspectedApps(id: $0, apps: keys) }, onError: { [weak self] in self?.appsError = TlsiText.requestError($0) })
+        perform({ .setInspectedApps(id: $0, apps: keys) }, onError: { [weak self] in self?.appsError = self?.errorText($0) })
         return true
     }
 
@@ -342,7 +352,7 @@ public final class TlsiModel {
 
     public func setBypass(_ domains: [String]) {
         bypassError = nil
-        perform({ .setBypassDomains(id: $0, domains: domains) }, onError: { [weak self] in self?.bypassError = TlsiText.requestError($0) })
+        perform({ .setBypassDomains(id: $0, domains: domains) }, onError: { [weak self] in self?.bypassError = self?.errorText($0) })
     }
 
     public func addBypass(_ entry: String) {
@@ -401,7 +411,7 @@ public final class TlsiModel {
     public func clearExchanges() {
         actionError = nil
         generation += 1
-        perform({ .clearExchanges(id: $0) }, onError: { [weak self] in self?.actionError = TlsiText.requestError($0) },
+        perform({ .clearExchanges(id: $0) }, onError: { [weak self] in self?.actionError = self?.errorText($0) },
                 onReply: { [weak self] _ in
                     guard let self else { return }
                     self.generation += 1
@@ -414,6 +424,21 @@ public final class TlsiModel {
         exchanges.filter { $0.appKey == appKey && $0.host.caseInsensitiveCompare(host) == .orderedSame }
     }
 
+    /// The app key and host a flow's exchanges are filed under: the flow's app
+    /// (as the daemon groups it, `statsKey`) and its SNI, else its remote name.
+    /// The daemon records exchanges under the selected app, which is the app
+    /// the flow is shown under, not the helper process that opened the socket.
+    public static func exchangeKey(for flow: Flow) -> (appKey: String, host: String)? {
+        guard let key = flow.app?.statsKey, let host = flow.tls?.sni ?? flow.remoteName.name else { return nil }
+        return (key, host)
+    }
+
+    /// Exchanges read for this flow's app and host.
+    public func exchanges(for flow: Flow) -> [Exchange] {
+        guard let k = Self.exchangeKey(for: flow) else { return [] }
+        return exchanges(appKey: k.appKey, host: k.host)
+    }
+
     // MARK: Credential headers
 
     /// Asks the daemon for one header's real value. Shown in the detail view; not stored in the list.
@@ -424,7 +449,7 @@ public final class TlsiModel {
         perform({ .revealHeader(id: $0, exchangeId: exchangeID, name: name) },
                 onError: { [weak self] in
                     self?.requestedReveals.remove(key)
-                    self?.revealError = $0.code == .notFound ? "That header is no longer stored." : TlsiText.requestError($0)
+                    self?.revealError = $0.code == .notFound ? "That header is no longer stored." : self?.errorText($0)
                 })
     }
 

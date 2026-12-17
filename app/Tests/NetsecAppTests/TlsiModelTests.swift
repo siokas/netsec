@@ -222,6 +222,43 @@ struct TlsiModelTests {
         #expect(h.model.exchanges.isEmpty && h.model.trust == .unknown)
     }
 
+    @Test func unavailableWhenDisabledIsNotAnOldDaemon() {
+        let h = Harness()
+        // Inspection switched off in the daemon's configuration.
+        h.model.apply(.tlsiStatus(TlsiStatus(ca: .missing, active: false, inactiveReason: "disabled")))
+        h.answer = { _ in .error(ErrorMsg(id: 1, code: "unavailable", message: "TLS inspection is disabled")) }
+        h.model.createCa()
+        #expect(h.model.actionError == TlsiText.inactive("disabled"))
+        h.model.setApps([])
+        #expect(h.model.appsError == TlsiText.inactive("disabled"))
+        // Any other inactive reason (or none): an old daemon.
+        h.model.apply(.tlsiStatus(TlsiStatus(ca: .missing, active: false, inactiveReason: "no_ca")))
+        h.model.createCa()
+        #expect(h.model.actionError == TlsiText.unsupported)
+        let e = RequestError(message: "x", code: .unavailable)
+        #expect(TlsiText.requestError(e) == TlsiText.unsupported)
+        #expect(TlsiText.requestError(e, inactiveReason: "disabled") == TlsiText.inactive("disabled"))
+    }
+
+    /// The Flow inspector finds an exchange filed under the flow's app key.
+    @Test func flowInspectorMatchesExchangeUnderFlowAppKey() throws {
+        guard case .flowsSnapshot(let snap) = try decode("server_flows_snapshot.json"),
+              let flow = snap.flows.first(where: { $0.app != nil && $0.tls?.sni != nil }) else {
+            Issue.record("no TLS flow with an app in the fixture"); return
+        }
+        let key = try #require(flow.app?.statsKey)
+        let host = try #require(flow.tls?.sni)
+        let h = Harness()
+        h.status()
+        h.model.apply(.exchanges(ExchangesReply(id: 1, items: [
+            exchange(1, key: key, host: host.uppercased()),
+            exchange(2, key: "com.apple.WebKit.Networking", host: host),
+            exchange(3, key: key, host: "other.example"),
+        ])))
+        #expect(TlsiModel.exchangeKey(for: flow)?.appKey == key)
+        #expect(h.model.exchanges(for: flow).map(\.id) == [1])
+    }
+
     @Test func textHelpers() {
         #expect(TlsiText.inactive("existing_proxy") == "Another proxy is set on this Mac, so inspection stays off.")
         for r in ["disabled", "no_ca", "no_apps", "listener_failed", "proxy_setting_failed", "x"] {
