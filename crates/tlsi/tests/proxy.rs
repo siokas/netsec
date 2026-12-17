@@ -1046,3 +1046,83 @@ async fn tunnel_half_close() {
         Decision::Tunnel(TunnelReason::NotSelected)
     );
 }
+
+/// Plain TCP "origin" that resets every connection once it has read something.
+async fn resetting_origin() -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = l.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                let mut b = [0u8; 4096];
+                let _ = s.read(&mut b).await;
+                let _ = s.set_zero_linger();
+                drop(s);
+            });
+        }
+    });
+    port
+}
+
+/// One CONNECT + ClientHello to a resetting origin; events up to `Closed`.
+async fn hello_to_resetting(h: &mut H, port: u16) -> Vec<ProxyEvent> {
+    let mut s = connect_via(h.port, port).await;
+    s.write_all(&raw_client_hello()).await.unwrap();
+    let mut b = [0u8; 64];
+    let _ = timeout(WAIT, s.read(&mut b)).await.unwrap();
+    let mut seen = Vec::new();
+    loop {
+        let ev = wait_for(&mut h.events, |_| true).await;
+        let done = matches!(ev, ProxyEvent::Closed { .. });
+        seen.push(ev);
+        if done {
+            return seen;
+        }
+    }
+}
+
+fn tunnelled_after_upstream_failure(seen: &[ProxyEvent]) -> bool {
+    seen.iter().any(|e| {
+        matches!(
+            e,
+            ProxyEvent::Connection {
+                decision: Decision::Tunnel(TunnelReason::UpstreamTlsFailed),
+                ..
+            }
+        )
+    })
+}
+
+#[tokio::test]
+async fn single_upstream_reset_not_remembered() {
+    let mut h = proxy(Opts::default()).await;
+    let port = resetting_origin().await;
+    let seen = hello_to_resetting(&mut h, port).await;
+    // This connection still falls back to a tunnel...
+    assert!(tunnelled_after_upstream_failure(&seen), "{seen:?}");
+    // ...but one transient reset is not remembered.
+    assert!(h.tls_failed.list().is_empty());
+    assert!(
+        !seen
+            .iter()
+            .any(|e| matches!(e, ProxyEvent::UpstreamTlsFailed { .. }))
+    );
+}
+
+#[tokio::test]
+async fn second_upstream_reset_within_window_remembered() {
+    let mut h = proxy(Opts::default()).await;
+    let port = resetting_origin().await;
+    hello_to_resetting(&mut h, port).await;
+    assert!(h.tls_failed.list().is_empty());
+    let seen = hello_to_resetting(&mut h, port).await;
+    assert!(tunnelled_after_upstream_failure(&seen), "{seen:?}");
+    assert!(h.tls_failed.contains("com.test.app.helper", "localhost"));
+    assert!(
+        seen.iter()
+            .any(|e| matches!(e, ProxyEvent::UpstreamTlsFailed { .. }))
+    );
+}

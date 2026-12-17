@@ -202,9 +202,8 @@ impl Proxy {
         let sh = Arc::new(Shared {
             allow_local: deps.upstream.allow_local,
             listen,
-            strikes: Mutex::new(LruCache::new(
-                NonZeroUsize::new(STRIKE_CAP).unwrap_or(NonZeroUsize::MIN),
-            )),
+            strikes: strike_map(),
+            up_strikes: strike_map(),
             leaves: deps.leaves,
             resolver: deps.resolver,
             upstream: Arc::new(upstream),
@@ -263,13 +262,39 @@ fn poll_accept_any(
     Poll::Pending
 }
 
+type StrikeMap = Mutex<LruCache<(String, String), Instant>>;
+
+fn strike_map() -> StrikeMap {
+    Mutex::new(LruCache::new(
+        NonZeroUsize::new(STRIKE_CAP).unwrap_or(NonZeroUsize::MIN),
+    ))
+}
+
+/// Two strikes for the same (app, normalized host) within the window: true.
+fn strike(map: &StrikeMap, app_key: &str, host: &str) -> bool {
+    let key = (app_key.to_string(), norm_host(host));
+    let mut s = map.lock().unwrap_or_else(|p| p.into_inner());
+    match s.get(&key) {
+        Some(t) if t.elapsed() < EOF_STRIKE_WINDOW => {
+            s.pop(&key);
+            true
+        }
+        _ => {
+            s.put(key, Instant::now());
+            false
+        }
+    }
+}
+
 struct Shared {
     /// Loopback/unspecified destinations allowed (tests only).
     allow_local: bool,
     /// Our own listener addresses (canonical), always refused as destinations.
     listen: Vec<SocketAddr>,
-    /// First bare EOF/reset during our handshake, per (app_key, host).
-    strikes: Mutex<LruCache<(String, String), Instant>>,
+    /// First bare EOF/reset during our client handshake, per (app_key, host).
+    strikes: StrikeMap,
+    /// First transient upstream TLS failure, per (app_key, host).
+    up_strikes: StrikeMap,
     leaves: Arc<LeafCache>,
     resolver: Arc<dyn ClientResolver>,
     upstream: Arc<rustls::ClientConfig>,
@@ -281,21 +306,15 @@ struct Shared {
 }
 
 impl Shared {
-    /// Records a bare EOF/reset during our handshake; true on the second
-    /// one for the same pair within the window.
+    /// Records a bare EOF/reset during our client handshake; true on the
+    /// second one for the same pair within the window.
     fn eof_strike(&self, app_key: &str, host: &str) -> bool {
-        let key = (app_key.to_string(), host.to_string());
-        let mut s = self.strikes.lock().unwrap_or_else(|p| p.into_inner());
-        match s.get(&key) {
-            Some(t) if t.elapsed() < EOF_STRIKE_WINDOW => {
-                s.pop(&key);
-                true
-            }
-            _ => {
-                s.put(key, Instant::now());
-                false
-            }
-        }
+        strike(&self.strikes, app_key, host)
+    }
+
+    /// Records a transient upstream failure; true on the second within the window.
+    fn upstream_strike(&self, app_key: &str, host: &str) -> bool {
+        strike(&self.up_strikes, app_key, host)
     }
 
     /// Control events: wait briefly for room, then drop and count.
@@ -859,6 +878,26 @@ fn is_cert_failure(e: &io::Error) -> bool {
     )
 }
 
+/// Upstream TLS is incompatible with how we connect (ALPN `http/1.1` only,
+/// our versions/ciphers): remembered at once. Anything else non-certificate
+/// (resets, EOF, odd errors) may be transient: remembered on a second strike.
+fn is_tls_incompatible(e: &io::Error) -> bool {
+    use rustls::AlertDescription as A;
+    matches!(
+        rustls_error(e),
+        Some(
+            rustls::Error::AlertReceived(
+                A::NoApplicationProtocol
+                    | A::ProtocolVersion
+                    | A::HandshakeFailure
+                    | A::InsufficientSecurity
+                    | A::IllegalParameter
+            ) | rustls::Error::PeerIncompatible(_)
+                | rustls::Error::NoApplicationProtocol
+        )
+    )
+}
+
 enum ClientAbort {
     /// The client sent a certificate-type alert: pin now.
     CertAlert,
@@ -977,13 +1016,16 @@ async fn intercept(
                 None => format!("{:?}", e.kind()),
             };
             debug!(%host, port, %reason, "tlsi: upstream TLS failed; tunnelling");
-            sh.tls_failed.mark(&info.app_key, host);
-            sh.send(ProxyEvent::UpstreamTlsFailed {
-                app_key: info.app_key.clone(),
-                host: host.to_string(),
-                reason,
-            })
-            .await;
+            let remember = is_tls_incompatible(&e) || sh.upstream_strike(&info.app_key, host);
+            if remember {
+                sh.tls_failed.mark(&info.app_key, host);
+                sh.send(ProxyEvent::UpstreamTlsFailed {
+                    app_key: info.app_key.clone(),
+                    host: host.to_string(),
+                    reason,
+                })
+                .await;
+            }
             let Some(mut up) = connect_addrs(c.addrs).await else {
                 return;
             };
@@ -1343,6 +1385,16 @@ mod tests {
             String::from_utf8(head).unwrap(),
             "POST / HTTP/1.0\r\nHost: x.test\r\nConnection: close\r\n\r\n"
         );
+    }
+
+    #[test]
+    fn strikes_use_normalized_host() {
+        let m = strike_map();
+        assert!(!strike(&m, "app", "Example.COM."));
+        assert!(strike(&m, "app", "example.com"));
+        // A pin consumes the strikes; other apps are separate.
+        assert!(!strike(&m, "app", "example.com"));
+        assert!(!strike(&m, "other", "example.com"));
     }
 
     #[tokio::test]
