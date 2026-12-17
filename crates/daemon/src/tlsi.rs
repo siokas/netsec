@@ -463,7 +463,16 @@ struct Running {
     port: u16,
     cancel: CancellationToken,
     task: JoinHandle<()>,
+    started: Instant,
 }
+
+/// A proxy that dies this soon after starting counts as a quick death.
+const QUICK_DEATH: Duration = Duration::from_secs(10);
+/// This many quick deaths in a row start a back-off.
+const QUICK_DEATHS_MAX: u32 = 3;
+/// The first back-off, then every later one in the same crash loop.
+const BACKOFF_FIRST: Duration = Duration::from_secs(60);
+const BACKOFF_LATER: Duration = Duration::from_secs(300);
 
 #[derive(Default)]
 struct Counters {
@@ -487,6 +496,11 @@ struct Actor {
     failure: Option<&'static str>,
     /// The other proxy, in words, when `failure` is `existing_proxy`.
     existing: Option<String>,
+    /// Crash-loop guard: quick deaths in a row, back-offs taken in this
+    /// loop, and when activation may be tried again.
+    quick_deaths: u32,
+    backoffs: u32,
+    backoff_until: Option<Instant>,
     store: ExchangeStore,
     pins: Arc<PinSet>,
     tls_failed: Arc<PinSet>,
@@ -536,7 +550,15 @@ fn build(
     if let Err(why) = &allowed {
         tracing::info!(reason = %why, "TLS inspection is off");
     }
-    let ca = match LocalCa::load(&cfg.ca_dir) {
+    // An existing CA directory must pass the same check as when creating
+    // one: a key in a directory others can write to is not trusted.
+    let ca = match check_dir(&cfg.ca_dir, own_uid()).and_then(|exists| {
+        if exists {
+            LocalCa::load(&cfg.ca_dir).map_err(std::io::Error::other)
+        } else {
+            Ok(None)
+        }
+    }) {
         Ok(ca) => ca.map(Arc::new),
         Err(e) => {
             tracing::error!(error = %e, dir = %cfg.ca_dir.display(), "tlsi: cannot load the CA; treating it as missing");
@@ -566,6 +588,9 @@ fn build(
         running: None,
         failure: None,
         existing: None,
+        quick_deaths: 0,
+        backoffs: 0,
+        backoff_until: None,
         store: ExchangeStore::new(cfg.max_exchanges, cfg.max_bytes),
         pins: Arc::new(PinSet::new()),
         tls_failed: Arc::new(PinSet::new()),
@@ -648,11 +673,20 @@ impl Actor {
             self.stop().await;
             self.failure = None;
             self.existing = None;
+            self.quick_deaths = 0;
+            self.backoffs = 0;
+            self.backoff_until = None;
             return;
         }
         match self.running.as_ref().map(|r| r.port) {
             Some(port) => self.recheck(port).await,
-            None => self.activate().await,
+            None => {
+                if self.backoff_until.is_some_and(|t| Instant::now() < t) {
+                    return;
+                }
+                self.backoff_until = None;
+                self.activate().await
+            }
         }
     }
 
@@ -664,8 +698,32 @@ impl Actor {
             return false;
         }
         tracing::error!("tlsi: the proxy stopped unexpectedly; removing the system proxy entry");
+        let quick = self
+            .running
+            .as_ref()
+            .is_some_and(|r| r.started.elapsed() < QUICK_DEATH);
         self.stop().await;
         self.failure = Some(REASON_LISTENER);
+        if quick {
+            self.quick_deaths += 1;
+        } else {
+            self.quick_deaths = 0;
+            self.backoffs = 0;
+        }
+        if self.quick_deaths >= QUICK_DEATHS_MAX {
+            let wait = if self.backoffs == 0 {
+                BACKOFF_FIRST
+            } else {
+                BACKOFF_LATER
+            };
+            tracing::error!(
+                seconds = wait.as_secs(),
+                "tlsi: the proxy keeps stopping right after it starts; waiting before trying again"
+            );
+            self.backoffs += 1;
+            self.quick_deaths = 0;
+            self.backoff_until = Some(Instant::now() + wait);
+        }
         true
     }
 
@@ -792,7 +850,12 @@ impl Actor {
         match written {
             Ok(()) => {
                 tracing::info!(port, "tlsi: inspection active");
-                self.running = Some(Running { port, cancel, task });
+                self.running = Some(Running {
+                    port,
+                    cancel,
+                    task,
+                    started: Instant::now(),
+                });
                 self.failure = None;
             }
             Err(e) => {
@@ -1133,7 +1196,20 @@ fn own_uid() -> u32 {
 /// one only if it is a real directory owned by `owner` and not writable by
 /// group or others.
 fn ensure_dir(dir: &Path, owner: u32) -> std::io::Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    use std::os::unix::fs::DirBuilderExt;
+    if check_dir(dir, owner)? {
+        return Ok(());
+    }
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o755)
+        .create(dir)
+}
+
+/// Ok(true): `dir` is a real directory owned by `owner` and not writable
+/// by group or others. Ok(false): it does not exist. Err: unsafe.
+fn check_dir(dir: &Path, owner: u32) -> std::io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
     match std::fs::symlink_metadata(dir) {
         Ok(md) => {
             if !md.is_dir() {
@@ -1148,12 +1224,9 @@ fn ensure_dir(dir: &Path, owner: u32) -> std::io::Result<()> {
                     dir.display()
                 )));
             }
-            Ok(())
+            Ok(true)
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o755)
-            .create(dir),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
     }
 }
@@ -1687,6 +1760,103 @@ mod tests {
         };
         let (actor, _ev) = build(&cfg, Ok(()), Some(UID), h, seams);
         (dir, actor, env, rx)
+    }
+
+    /// Kills the running proxy task and lets the actor notice.
+    async fn kill_proxy(a: &mut Actor) {
+        a.running.as_ref().unwrap().task.abort();
+        while !a.running.as_ref().unwrap().task.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        assert!(a.check_proxy_alive().await);
+    }
+
+    #[tokio::test]
+    async fn crash_loop_backs_off() {
+        let (_d, mut a, env, _hub_rx) = test_actor_env();
+        a.call(ClientMessage::CreateCa(p::Simple { id: None }))
+            .await;
+        a.call(ClientMessage::SetInspectedApps(p::SetInspectedApps {
+            id: None,
+            apps: vec![APP.into()],
+        }))
+        .await;
+        for _ in 0..2 {
+            kill_proxy(&mut a).await;
+            a.reconcile().await;
+            assert!(a.running.is_some(), "restarted before the limit");
+        }
+        kill_proxy(&mut a).await;
+        let until = a.backoff_until.expect("backing off");
+        assert!(until > Instant::now() + BACKOFF_FIRST - Duration::from_secs(5));
+        assert!(until <= Instant::now() + BACKOFF_FIRST);
+        let starts = env
+            .calls()
+            .iter()
+            .filter(|c| c.starts_with("start"))
+            .count();
+        a.reconcile().await;
+        assert!(a.running.is_none(), "restarted during the back-off");
+        assert_eq!(
+            env.calls()
+                .iter()
+                .filter(|c| c.starts_with("start"))
+                .count(),
+            starts
+        );
+        assert_eq!(
+            a.status(None).inactive_reason.as_deref(),
+            Some("listener_failed")
+        );
+        // After the back-off it tries again; another crash loop waits longer.
+        a.backoff_until = Some(Instant::now());
+        a.reconcile().await;
+        assert!(a.running.is_some());
+        for _ in 0..2 {
+            kill_proxy(&mut a).await;
+            a.reconcile().await;
+        }
+        kill_proxy(&mut a).await;
+        let until = a.backoff_until.expect("backing off again");
+        assert!(until > Instant::now() + BACKOFF_LATER - Duration::from_secs(5));
+        a.reconcile().await;
+        assert!(a.running.is_none());
+        // A proxy that ran a while before dying restarts at once.
+        a.backoff_until = Some(Instant::now());
+        a.reconcile().await;
+        a.running.as_mut().unwrap().started = Instant::now() - QUICK_DEATH;
+        kill_proxy(&mut a).await;
+        assert!(a.backoff_until.is_none());
+        assert_eq!((a.quick_deaths, a.backoffs), (0, 0));
+        a.reconcile().await;
+        assert!(a.running.is_some());
+        a.stop().await;
+    }
+
+    #[tokio::test]
+    async fn unsafe_ca_dir_not_loaded() {
+        use std::os::unix::fs::PermissionsExt;
+        let (d, mut a, _events) = test_actor();
+        a.call(ClientMessage::CreateCa(p::Simple { id: None }))
+            .await;
+        assert!(a.ca.is_some());
+        a.stop().await;
+        let cfg = test_cfg(d.path());
+        let reload = |cfg: &TlsiConfig| {
+            let (h, _rx, _events) = hub();
+            let seams = Seams {
+                env: Arc::new(FakeEnv::default()),
+                resolver: Arc::new(FakeResolver),
+                upstream: test_upstream(None),
+                net_poll: Duration::from_secs(3600),
+            };
+            build(cfg, Ok(()), Some(UID), h, seams).0
+        };
+        assert!(reload(&cfg).ca.is_some(), "safe dir must load");
+        std::fs::set_permissions(&cfg.ca_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let b = reload(&cfg);
+        assert!(b.ca.is_none(), "group/world-writable CA dir loaded");
+        assert_eq!(b.status(None).inactive_reason.as_deref(), Some("no_ca"));
     }
 
     #[tokio::test]
