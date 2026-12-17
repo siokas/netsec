@@ -434,3 +434,15 @@ The design is in `docs/superpowers/specs/2026-12-16-vuln-assessment-design.md`. 
 - **Flag and configuration.** `--no-assess` and replay mode turn the actor off (requests return `unavailable`). The `[assess]` section holds `enabled`, `rate_per_sec`, `max_in_flight`, `connect_timeout_ms`, `nvd_api_key` and the four paths.
 - **Install.** `make uninstall` removes all assess state with the two directories. `make verify-removed` also checks `cve.db` (and its `-wal` and `-shm` files), `engagements.json`, `assessments.json` and `assess-audit.log` by name, and `make status` reports whether a CVE database is present and its CVE count.
 - **Known limits.** Matches come from reported version text and can be false positives or misses. Credential login is not built in. The CVE database is updated by hand. Only IPv4 devices on an attached network can be assessed. Authenticated scanning and scheduled runs are out of scope.
+
+## 14. Phase 5 as built (2026-12-17)
+
+The design is in `docs/superpowers/specs/2026-12-17-tls-inspection-design.md`.
+
+- **Crate `netsec-tlsi`.** The local CA (ECDSA P-256) and leaf certificates, the CONNECT proxy that either tunnels or intercepts, the HTTP/1.1 exchange parser, body previews and the bounded in-memory exchange store. It has no FFI.
+- **Daemon.** A `tlsi` actor runs the proxy on `127.0.0.1` and `::1` and sets a temporary system proxy entry only while the CA exists and at least one app is selected. If another proxy is in effect, it stays off. The entry disappears when the daemon stops. The hub receives the real app and the ClientHello of proxied connections, so Live Flows, JA4, rules and alerts work as before. A `[tlsi]` section and the flag `--no-tlsi` control it.
+- **Watch-only.** Nothing is modified or blocked. Decrypted content stays in memory and is never written to disk or logs. Credential headers are masked until the user asks for one value.
+- **Trust.** The user trusts the CA in their own login keychain. netsec never changes trust settings.
+- **Protocol.** Still protocol 1: every change is an addition. See `docs/PROTOCOL.md`.
+- **Install and removal.** `make uninstall` removes `tlsi-ca.key`, `tlsi-ca.pem` and `tlsi.json` with the configuration directory. The keychain certificate is removed by the user (`security delete-certificate`). `make verify-removed` checks the files and that no netsec proxy entry is set; `make status` shows whether the CA exists and whether a proxy entry is set. The README lists the steps.
+- **Known limits.** Apps that ignore the system proxy, QUIC and HTTP/3, and HTTP/2-only hosts are not inspected. Roots only in a login keychain are not seen by the daemon's upstream check.

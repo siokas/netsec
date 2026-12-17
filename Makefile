@@ -15,6 +15,10 @@ INVENTORY  := $(CONF_DIR)/inventory.json
 RESOLVER   := $(CONF_DIR)/resolver.json
 CVE_DB     := $(CONF_DIR)/cve.db
 ENGAGEMENTS := $(CONF_DIR)/engagements.json
+TLSI_CA_KEY := $(CONF_DIR)/tlsi-ca.key
+TLSI_CA_PEM := $(CONF_DIR)/tlsi-ca.pem
+TLSI_STATE := $(CONF_DIR)/tlsi.json
+TLSI_PORT  := 8443
 ASSESSMENTS := $(CONF_DIR)/assessments.json
 VAR_DIR    := /usr/local/var/netsec
 ASSESS_AUDIT := $(VAR_DIR)/assess-audit.log
@@ -161,13 +165,18 @@ uninstall: require-root ## Stop the daemon and remove every file and system chan
 verify-removed: ## Check that nothing netsec installed is left behind
 	@ok=1; \
 	for p in $(DAEMON_DST) $(PLIST) $(CONF_DIR) $(LOG_DIR) $(VAR_DIR) $(SOCKET) $(PF_TOKEN) $(APP_DST) \
-		$(CVE_DB) $(CVE_DB)-wal $(CVE_DB)-shm $(ENGAGEMENTS) $(ASSESSMENTS) $(ASSESS_AUDIT); do \
+		$(CVE_DB) $(CVE_DB)-wal $(CVE_DB)-shm $(ENGAGEMENTS) $(ASSESSMENTS) $(ASSESS_AUDIT) \
+		$(TLSI_CA_KEY) $(TLSI_CA_PEM) $(TLSI_STATE); do \
 		if [ -e $$p ]; then echo "still present: $$p"; ok=0; fi; done; \
 	if launchctl print system/$(LABEL) >/dev/null 2>&1; then echo "still loaded: $(LABEL)"; ok=0; fi; \
 	if pgrep -x netsecd >/dev/null; then echo "still running: netsecd"; ok=0; fi; \
 	dnskey=$$(echo "show $(DNS_KEY)" | scutil 2>&1); rc=$$?; \
 	if [ $$rc -ne 0 ] || [ -z "$$dnskey" ]; then echo "cannot read $(DNS_KEY): scutil failed"; ok=0; \
 	elif ! grep -q 'No such key' <<<"$$dnskey"; then echo "netsec's DNS override is still present: $(DNS_KEY)"; ok=0; fi; \
+	proxy=$$(scutil --proxy 2>&1); rc=$$?; \
+	if [ $$rc -ne 0 ] || [ -z "$$proxy" ]; then echo "cannot read proxy settings: scutil failed"; ok=0; \
+	elif grep -Eq '(HTTP|HTTPS)Proxy *: *127\.0\.0\.1' <<<"$$proxy" && grep -Eq '(HTTP|HTTPS)Port *: *$(TLSI_PORT)\b' <<<"$$proxy"; then \
+		echo "a netsec proxy entry (127.0.0.1:$(TLSI_PORT)) is still set (scutil --proxy)"; ok=0; fi; \
 	rules=$$(sudo -n pfctl -a $(PF_ANCHOR) -s rules 2>/dev/null); \
 	if [ -n "$$rules" ]; then echo "pf anchor $(PF_ANCHOR) still has rules"; ok=0; fi; \
 	[ $$ok = 1 ] && echo "netsec is fully removed." || exit 1
@@ -188,6 +197,13 @@ status: ## Show whether the daemon is loaded and running
 	elif [ ! -r $(RESOLVER) ]; then echo "dns: saved choice is root-only (needs sudo: sudo cat $(RESOLVER))"; \
 	elif grep -Eq '"enabled"[[:space:]]*:[[:space:]]*true' $(RESOLVER); then echo "dns: resolver is enabled ($(RESOLVER))"; \
 	else echo "dns: resolver is off ($(RESOLVER))"; fi
+	@if [ -f $(TLSI_CA_PEM) ] || [ -f $(TLSI_CA_KEY) ]; then echo "tlsi: CA present ($(TLSI_CA_PEM))"; \
+	elif [ -d $(CONF_DIR) ] && [ ! -r $(CONF_DIR) ]; then echo "tlsi: cannot tell (config dir is root-only)"; \
+	else echo "tlsi: no CA ($(TLSI_CA_PEM))"; fi
+	@proxy=$$(scutil --proxy 2>/dev/null); \
+	if grep -Eq '(HTTP|HTTPS)Proxy *: *127\.0\.0\.1' <<<"$$proxy" && grep -Eq '(HTTP|HTTPS)Port *: *$(TLSI_PORT)\b' <<<"$$proxy"; then \
+		echo "tlsi: a proxy entry for 127.0.0.1:$(TLSI_PORT) is set (inspection is on)"; \
+	else echo "tlsi: no netsec proxy entry is set"; fi
 	@if [ -f $(PF_TOKEN) ]; then echo "pf: netsec holds an enable reference (block rules installed)"; \
 	else echo "pf: netsec holds no enable reference"; fi
 	@echo "pf rules in $(PF_ANCHOR):"; sudo -n pfctl -a $(PF_ANCHOR) -s rules 2>/dev/null || echo "  (needs sudo: sudo pfctl -a $(PF_ANCHOR) -s rules)"

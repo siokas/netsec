@@ -4,16 +4,18 @@ A network security monitor for your own Mac. A Rust daemon running as root captu
 
 It needs no paid Apple Developer account: no Network Extension, no Endpoint Security, no special entitlements. Everything is signed ad hoc (`codesign -s -`).
 
-**Status: Phase 6 (Phase 5 is not built yet).**
+**Status: Phase 6 and Phase 5 are built.**
 - Phase 1: live flows with process attribution, TLS SNI/ALPN, DNS-based names, and per-app traffic.
 - Phase 2: alerts, network scan detection, JA4 TLS fingerprints, rules that alert on or block traffic, and blocking through a pf anchor.
 - Phase 3: Devices. On demand, it finds the devices on your private Wi-Fi or Ethernet network, scans their ports and inspects the services it finds, read-only. It remembers devices and alerts on changes.
 
 - Phase 4: a local DNS resolver, off until you turn it on. It forwards queries to the network's own DNS servers, keeps a query log in memory, and answers names blocked by your host-only block rules with NXDOMAIN.
 
+- Phase 5: TLS inspection. A watch-only HTTPS proxy, off until you create a local CA, trust it yourself and select apps. It shows the decrypted requests and responses of those apps in memory only. See [TLS inspection](#tls-inspection).
+
 - Phase 6: Assessment. It matches the services found by a Devices scan against a local CVE database, flags devices that are likely exposed to default credentials, optionally confirms a suspected CVE with a safe active check, and produces a BACKLOG-branded report for the client. Every active step is held inside an engagement (scope, time window, authorisation). See [Assessment](#assessment).
 
-The optional TLS proxy is Phase 5 and is not built yet. See [docs/PROPOSAL.md](docs/PROPOSAL.md).
+The design and the phase history are in [docs/PROPOSAL.md](docs/PROPOSAL.md).
 
 ## How it works
 
@@ -53,9 +55,10 @@ The optional TLS proxy is Phase 5 and is not built yet. See [docs/PROPOSAL.md](d
 | `crates/procmap` | socket → pid → executable / bundle / code signature |
 | `crates/scan` | `netsec-scan`: the Devices scanner (target checks, ARP discovery, TCP connect scan, read-only service probes, risk checks, OS guess) |
 | `crates/assess` | `netsec-assess`: the Assessment engine (SQLite CVE store with NVD and CISA KEV updates, version matching, the check plugins `cve.match`, `cred.exposure` and `verify.*`, the engagement gate, the audit log, the HTML report) |
+| `crates/tlsi` | `netsec-tlsi`: the local CA and leaf certificates, the CONNECT proxy (tunnel or intercept), the HTTP/1.1 exchange parser, body previews and the bounded in-memory exchange store. No FFI |
 | `crates/dns` | `netsec-dns`: the forwarder (UDP and TCP on loopback, limits, decision trait) and `sysdns`, the configd session that adds and removes the DNS override |
 | `crates/enforce-pf` | `VerdictSink` over the pf anchor `com.apple/netsec`, with the reference-counted pf enable |
-| `crates/daemon` | `netsecd`: config, logging, threads, hub, rules, alerts, enforcement thread, Devices actor and inventory, DNS actor, Assessment actor, IPC server |
+| `crates/daemon` | `netsecd`: config, logging, threads, hub, rules, alerts, enforcement thread, Devices actor and inventory, DNS actor, TLS inspection actor, Assessment actor, IPC server |
 | `app/` | SwiftUI app (SwiftPM). `NetsecKit` holds the protocol and client code; `NetsecApp` holds the UI |
 | `packaging/` | LaunchDaemon plist template, example config |
 | `scripts/` | app bundling, fixture capture |
@@ -159,6 +162,44 @@ Version matching sends nothing, so it works on the stored inventory without atta
 - Only IPv4 devices on a network this Mac is attached to can be assessed, as in Devices.
 - netsec does not read patch levels from inside a device (no SSH or WinRM), and it does not fix anything.
 
+## TLS inspection
+
+The TLS Inspection page shows the HTTPS requests and responses of apps you select. It is off until you create a local CA, trust it yourself and select at least one app. It is watch-only: nothing is modified, blocked or injected.
+
+**What it does.**
+- A proxy listens on `127.0.0.1` and `::1`, port 8443 by default (`tlsi.port`). While it is on, a temporary system proxy entry points HTTP and HTTPS at it.
+- Only HTTPS from processes of the allowed user (`socket.allowed_uid`) whose app is selected is decrypted. The app is the one macOS reports for the connection, or its responsible app (for example Safari for its WebKit networking helper).
+- Everything else passes through untouched, with the server's own certificate: other apps, other users, hosts on the bypass list, pinned hosts, connections that do not offer `http/1.1`, and connections whose SNI does not match the CONNECT host. Plain HTTP is forwarded and never inspected.
+- The bypass list defaults to `*.apple.com`, `*.icloud.com`, `*.mzstatic.com` and `*.apple-cloudkit.com`. You can edit it in the app.
+
+**The CA.** You create it on the page. Remove it there too. The daemon writes the key `tlsi-ca.key` (root, 0600) and the certificate `tlsi-ca.pem` in `/usr/local/etc/netsec`, with the subject `netsec local inspection CA (<computer name>)`. It is ECDSA P-256, valid 2 years, and can only sign leaf certificates (`pathlen:0`). Leaf certificates last at most 7 days and are cached in memory. netsec never changes trust settings. You trust the certificate yourself: add it to your login keychain and set it to Always Trust. The app checks that it is trusted.
+
+**Turning it on.** Inspection starts when all of this is true:
+- the CA exists;
+- at least one app is selected;
+- `socket.allowed_uid` is set (otherwise the status is "disabled");
+- no other proxy, PAC file, auto-discovery or SOCKS proxy is in effect. If one is, the status says "existing proxy" and inspection stays off. It starts by itself within about 10 seconds after the other proxy is gone.
+
+The proxy setting is temporary. It lives only in the memory of the daemon's configd session, so it disappears when the daemon stops, even after a crash. Apps then connect directly. The setting excludes `localhost`, `127.0.0.1`, `::1`, `*.local` and `169.254/16`.
+
+**Upstream certificates.** netsec checks the server's certificate against the macOS system trust store, as root sees it. A chain that ends at netsec's own CA is rejected. There is no unverified fallback: if the server's certificate is invalid, the app's connection fails.
+
+**What is kept.** Exchanges are kept in memory only: at most 5,000 and 64 MiB (`tlsi.max_exchanges`, `tlsi.max_bytes`), oldest dropped first. A body preview is at most 16 KiB per direction. gzip, deflate and brotli are decompressed for the preview. Brotli with a window over 4 MiB, and zstd, are shown compressed. They are cleared when inspection stops or the daemon restarts. Nothing is written to disk or to the logs. The headers `Authorization`, `Proxy-Authorization`, `Cookie` and `Set-Cookie` are masked until you press Reveal. Exporting a HAR file is your own action.
+
+**Pinned and failing hosts.** An app that rejects netsec's certificate (pinning) is detected and passed through for the rest of the session. A host that cannot do HTTP/1.1 through the proxy (h2 only), or that keeps failing, also falls back to pass-through. These hosts are listed on the page.
+
+**Configuration.** In `[tlsi]` of `netsecd.toml`: `enabled` (default `true`), `port`, `max_exchanges`, `max_bytes`, `max_conns`, `bypass_default`, `proxy_target`, `ca_dir` and `state_path`. `proxy_target` is `"own"` (default: `State:/Network/Service/netsec/Proxies`) or `"primary"` (the primary service's own key, only when it has no proxy value). Use whichever one `scutil --proxy` shows taking effect on your Mac. `--no-tlsi` and replay mode turn the actor off. The selected apps and the bypass list are saved in `tlsi.json`.
+
+**Check it after install (by hand).** Select Safari, trust the CA, then open an https site in Safari. Open Live Flows and confirm the connection shows Safari, not `com.apple.WebKit.Networking`. Use Safari or `nscurl https://example.com` for tests, not `curl`.
+
+**Limits.**
+- Apps that ignore the system proxy are not inspected. `curl` is one of them.
+- QUIC and HTTP/3 are not inspected.
+- Only HTTP/1.1 is parsed. Bodies with a `Transfer-Encoding` other than chunked are not decoded.
+- Plain-HTTP forwarding handles one request per connection and does not strip the headers named in `Connection:`.
+- Live Flows shows the app that the capture reports for the client side. If macOS reports only a helper process, the helper is shown.
+- Roots that exist only in a user's login keychain (for example a corporate root) are not in the system trust store that root sees. Those sites fail and show as certificate errors. Add them to the bypass list.
+
 ## Requirements
 
 - macOS 26 or later, Xcode 26 or later (for Swift 6.2 and the macOS 26 SDK).
@@ -224,6 +265,8 @@ make status
 | Created by the daemon when you add a rule: rules file (root, 0600) | `/usr/local/etc/netsec/rules.json` |
 | Created by the daemon after your first device scan: device inventory (root, 0600) | `/usr/local/etc/netsec/inventory.json` |
 | Created by the daemon when you turn the DNS resolver on or off: the saved choice (root, 0600) | `/usr/local/etc/netsec/resolver.json` |
+| Created by the daemon when you create the TLS inspection CA: key (root, 0600) and certificate | `/usr/local/etc/netsec/tlsi-ca.key`, `/usr/local/etc/netsec/tlsi-ca.pem` |
+| Created by the daemon when you select apps for TLS inspection: selected apps and bypass list (root, 0600) | `/usr/local/etc/netsec/tlsi.json` |
 | Created by the daemon when you use Assessment: engagements (root, 0600) | `/usr/local/etc/netsec/engagements.json` |
 | Created by the daemon when you run an assessment: findings per engagement (root, 0600) | `/usr/local/etc/netsec/assessments.json` |
 | Created by the daemon when you update the CVE database: the CVE store (root, 0600), with SQLite's `cve.db-wal` and `cve.db-shm` beside it while it is open | `/usr/local/etc/netsec/cve.db` |
@@ -290,9 +333,23 @@ sudo pfctl -s References                         # no token owned by netsecd
 
 If pf was off before you installed netsec, `sudo pfctl -s info` shows `Status: Disabled` again once the token is released.
 
-The next phase makes one more system change. It will be added to `make uninstall` and to this checklist:
+TLS inspection (Phase 5) adds two things that `make uninstall` cannot remove for you. First, a CA that you trust yourself in your login keychain. Second, while inspection is on, a temporary proxy entry in the daemon's memory.
 
-- Phase 5: a local CA that you install yourself. The removal steps for it will be listed here.
+Do these in order, before `sudo make uninstall`:
+1. In the app, turn inspection off and remove the CA. Or delete the files by hand:
+   ```bash
+   sudo rm -f /usr/local/etc/netsec/tlsi-ca.key /usr/local/etc/netsec/tlsi-ca.pem /usr/local/etc/netsec/tlsi.json
+   ls /usr/local/etc/netsec/tlsi-* 2>/dev/null     # no output
+   ```
+2. Remove the certificate from your login keychain. It is your own keychain, so no sudo:
+   ```bash
+   security delete-certificate -c "netsec local inspection CA"
+   security find-certificate -c "netsec local inspection CA"   # "could not be found"
+   ```
+   If you created the CA more than once, run the first command again until the second one finds nothing.
+3. Check that no netsec proxy is set: `scutil --proxy` shows no `127.0.0.1` entry with port 8443 (or your `tlsi.port`). The entry is removed when the daemon stops.
+
+`make uninstall` deletes the files in step 1 with the rest of `/usr/local/etc/netsec`, and `make verify-removed` checks them and the proxy entry. It does not touch your keychain: step 2 is yours to do.
 
 One trace stays outside this list. macOS keeps a record of past background items, which you can see under Login Items & Extensions. It disappears on its own once the plist is gone. Do not reset it with `sfltool resetbtm`: that resets the records of every app.
 
@@ -331,4 +388,5 @@ One trace stays outside this list. macOS keeps a record of past background items
 - **Assessment: no credential login and no exploits.** Default-credential findings are exposure only. Whether a default login works is not tested.
 - **Assessment: the CVE database is manual.** It is only as fresh as your last update, and an empty one blocks runs.
 - **Assessment: reports are one frame.** A very large report may need findings acknowledged or resolved, or the scope narrowed. A device inventory older than 24 hours still runs, with a warning.
+- **TLS inspection: your Mac only, selected apps only.** It does not see apps that ignore the system proxy, QUIC or HTTP/3, or HTTP/2-only hosts. See [TLS inspection](#tls-inspection).
 - **Packets pf drops never reach capture**, so blocked connection attempts do not show up as flows.
