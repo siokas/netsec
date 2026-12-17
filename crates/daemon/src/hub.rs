@@ -232,7 +232,17 @@ struct PendingLink {
     expires: Instant,
 }
 
+/// A client endpoint the proxy linked.
+struct LinkedClient {
+    /// Forget it after this (long while the leg is open, a short grace
+    /// once it closed, so a reused ephemeral port starts fresh).
+    until: Instant,
+    /// The leg's attribution; `Pending` until it is known.
+    app: LegApp,
+}
+
 /// What attribution says about a loopback leg's client side.
+#[derive(Clone)]
 enum LegApp {
     Pending,
     /// `None`: no process, or only netsecd's own socket was found.
@@ -445,8 +455,9 @@ pub struct Hub {
     /// client endpoint.
     legs: HashMap<(IpAddr, u16), Leg>,
     leg_ids: HashMap<u64, (IpAddr, u16)>,
-    /// Client endpoints already linked by the proxy → when to forget them.
-    linked_clients: HashMap<(IpAddr, u16), Instant>,
+    /// Client endpoints already linked by the proxy, with the leg's
+    /// attribution once known (reused for the same leg seen again).
+    linked_clients: HashMap<(IpAddr, u16), LinkedClient>,
     /// Flow ids by (local, remote).
     by_tuple: HashMap<Tuple, u64>,
 }
@@ -636,14 +647,17 @@ impl Hub {
         let closed = v.state == netsec_core::flow::FlowState::Closed;
         let now = Instant::now();
         if let Some(&c) = self.leg_ids.get(&v.id) {
-            // Activity keeps an open leg (and its linked mark) alive.
+            // Activity keeps an open leg (and its linked mark) alive; a
+            // closed one keeps neither.
             if let Some(l) = self.legs.get_mut(&c) {
                 l.closed |= closed;
-                if !l.closed {
+                if l.closed {
+                    self.unlink_client(c, now);
+                } else {
                     l.expires = now + PROXY_LINK_TTL;
-                }
-                if l.linked {
-                    self.mark_linked(c, now);
+                    if l.linked {
+                        self.mark_linked(c, now);
+                    }
                 }
             }
             return;
@@ -664,36 +678,40 @@ impl Hub {
                 self.leg_ids.remove(&l.flow_id);
             }
         }
-        // The link usually arrives before capture shows the leg.
-        let linked = self.linked_clients.get(&client).is_some_and(|t| *t > now);
-        let waiting: Vec<u64> = self
-            .held
-            .iter()
-            .filter(|(_, h)| h.link.as_ref().is_some_and(|l| l.client == client))
-            .map(|(id, _)| *id)
-            .collect();
-        // Attribution is only needed while a linked flow waits for it, or
-        // before the link (a re-seen, already linked leg is not attributed again).
-        let attribute = !linked || !waiting.is_empty();
+        // The link usually arrives before capture shows the leg. A leg seen
+        // again (after its entry expired) reuses its known attribution; a
+        // brand-new leg is always attributed.
+        let known = self.linked_clients.get(&client).filter(|e| e.until > now);
+        let linked = known.is_some();
+        let reuse = known
+            .map(|e| e.app.clone())
+            .filter(|a| matches!(a, LegApp::Done(_)));
+        let attribute = reuse.is_none();
         self.legs.insert(
             client,
             Leg {
                 first_seen_ms: v.first_seen.as_millis(),
                 expires: now + PROXY_LINK_TTL,
-                app: if attribute {
-                    LegApp::Pending
-                } else {
-                    LegApp::Done(None)
-                },
+                app: reuse.unwrap_or(LegApp::Pending),
                 linked,
                 closed,
                 flow_id: v.id,
             },
         );
         self.leg_ids.insert(v.id, client);
+        if closed {
+            self.unlink_client(client, now);
+        }
         if !attribute {
+            self.finish_waiting_on(client);
             return;
         }
+        let waiting: Vec<u64> = self
+            .held
+            .iter()
+            .filter(|(_, h)| h.link.as_ref().is_some_and(|l| l.client == client))
+            .map(|(id, _)| *id)
+            .collect();
         for id in waiting {
             if let Some(h) = self.held.get_mut(&id) {
                 h.until = now + PROXY_LEG_WAIT;
@@ -709,23 +727,40 @@ impl Hub {
         });
     }
 
-    /// Remembers that the proxy linked `client` (bounded).
+    /// Remembers that the proxy linked `client` (bounded), with the leg's
+    /// attribution if it is known.
     fn mark_linked(&mut self, client: (IpAddr, u16), now: Instant) {
         if self.linked_clients.len() >= PROXY_LINKED_MAX
             && !self.linked_clients.contains_key(&client)
         {
-            self.linked_clients.retain(|_, t| *t > now);
+            self.linked_clients.retain(|_, e| e.until > now);
             if self.linked_clients.len() >= PROXY_LINKED_MAX
                 && let Some(oldest) = self
                     .linked_clients
                     .iter()
-                    .min_by_key(|(_, t)| **t)
+                    .min_by_key(|(_, e)| e.until)
                     .map(|(k, _)| *k)
             {
                 self.linked_clients.remove(&oldest);
             }
         }
-        self.linked_clients.insert(client, now + PROXY_LINKED_TTL);
+        let leg_app = self.legs.get(&client).map(|l| l.app.clone());
+        let e = self.linked_clients.entry(client).or_insert(LinkedClient {
+            until: now,
+            app: LegApp::Pending,
+        });
+        e.until = now + PROXY_LINKED_TTL;
+        if let Some(app @ LegApp::Done(_)) = leg_app {
+            e.app = app;
+        }
+    }
+
+    /// The client's connection closed: forget it after a short grace, so a
+    /// reused ephemeral port is not taken for the old, linked one.
+    fn unlink_client(&mut self, client: (IpAddr, u16), now: Instant) {
+        if let Some(e) = self.linked_clients.get_mut(&client) {
+            e.until = e.until.min(now + PROXY_UNLINK_GRACE);
+        }
     }
 
     fn expire_legs(&mut self, now: Instant) {
@@ -830,8 +865,12 @@ impl Hub {
         if let Some(&client) = self.leg_ids.get(&r.flow_id) {
             let own = self.own_pid;
             let app = r.app.filter(|a| a.pid != own && a.pid != 0);
+            let done = LegApp::Done(app.map(Box::new));
+            if let Some(e) = self.linked_clients.get_mut(&client) {
+                e.app = done.clone();
+            }
             if let Some(l) = self.legs.get_mut(&client) {
-                l.app = LegApp::Done(app.map(Box::new));
+                l.app = done;
             }
             self.finish_waiting_on(client);
             return;
@@ -947,6 +986,7 @@ impl Hub {
         if let Some(l) = self.legs.get_mut(&c) {
             l.closed = true;
         }
+        self.unlink_client(c, Instant::now());
     }
 
     /// The link for flow `id` is known: apply it now if the leg's
@@ -1087,7 +1127,7 @@ impl Hub {
         self.pending_links.retain(|_, l| l.expires > now);
         self.release_held(false);
         self.expire_legs(now);
-        self.linked_clients.retain(|_, t| *t > now);
+        self.linked_clients.retain(|_, e| e.until > now);
         if self
             .proxy_port_linger
             .is_some_and(|(_, until)| now >= until)
@@ -2798,6 +2838,94 @@ mod tests {
         assert_eq!(f2.app.as_ref().unwrap().name, "Unknown");
     }
 
+    /// Whatever the order of the proxy's link, the captured leg and the
+    /// captured upstream flow, the upstream flow shows the leg's pktap app
+    /// (Safari), not the proxy resolver's (WebKit).
+    #[test]
+    fn link_leg_upstream_uses_pktap_app() {
+        #[derive(Debug, Clone, Copy)]
+        enum Step {
+            Link,
+            Leg,
+            Up,
+        }
+        use Step::*;
+        let hello = rustls_hello("client.example");
+        for order in [[Link, Leg, Up], [Leg, Link, Up], [Link, Up, Leg]] {
+            let mut t = test_hub(p::EnforcementState::Idle, 100);
+            t.hub.own_pid = 777;
+            t.hub.on_request(HubReq::ProxyActive { port: Some(8443) });
+            for step in order {
+                match step {
+                    Link => t.hub.on_request(link_with(&hello, Some(webkit_app()))),
+                    Leg => t.hub.on_delta(delta(vec![leg_view(Some((42, "Safari")))])),
+                    Up => {
+                        t.hub.on_delta(delta(vec![upstream_view(1)]));
+                        t.hub.on_attrib(AttribRes {
+                            flow_id: 1,
+                            app: Some(netsecd_app(777)),
+                        });
+                    }
+                }
+            }
+            let reqs = attrib_reqs(&t);
+            assert!(
+                reqs.iter().any(|r| r.0 == LEG_ID),
+                "{order:?}: leg not attributed"
+            );
+            t.hub.on_attrib(AttribRes {
+                flow_id: LEG_ID,
+                app: Some(safari()),
+            });
+            let flows = get_flows(&mut t.hub);
+            let up = flows.iter().find(|f| f.id == 1).unwrap();
+            assert_eq!(up.app.as_ref().unwrap().name, "Safari", "{order:?}");
+        }
+    }
+
+    /// A closed client connection is forgotten after a short grace, so a new
+    /// connection that reuses the ephemeral port is not taken as linked.
+    #[test]
+    fn reused_client_port_after_close_not_linked() {
+        let mut t = test_hub(p::EnforcementState::Idle, 100);
+        t.hub.own_pid = 777;
+        t.hub.on_request(HubReq::ProxyActive { port: Some(8443) });
+        t.hub.on_delta(delta(vec![leg_view(None)]));
+        t.hub
+            .on_request(link_with(&rustls_hello("a.example"), Some(client_app())));
+        let client = canon("127.0.0.1".parse().unwrap(), 55000);
+        assert!(t.hub.linked_clients[&client].until > Instant::now() + PROXY_LINK_TTL);
+        // The leg's closing delta does not refresh it; ProxyUnlink cuts it.
+        let mut closed = leg_view(None);
+        closed.state = netsec_core::flow::FlowState::Closed;
+        t.hub.on_delta(delta(vec![closed]));
+        assert!(t.hub.linked_clients[&client].until <= Instant::now() + PROXY_UNLINK_GRACE);
+        t.hub.on_request(HubReq::ProxyUnlink {
+            client_local: CLIENT_LOCAL.parse().unwrap(),
+        });
+        assert!(t.hub.linked_clients[&client].until <= Instant::now() + PROXY_UNLINK_GRACE);
+        // After the grace, and the old leg gone, the port is reused.
+        t.hub.linked_clients.get_mut(&client).unwrap().until = Instant::now();
+        t.hub.legs.get_mut(&client).unwrap().expires = Instant::now();
+        t.hub.expire_proxy();
+        assert!(t.hub.linked_clients.is_empty());
+        attrib_reqs(&t);
+        let mut fresh = leg_view(None);
+        fresh.id = LEG_ID + 1;
+        t.hub.on_delta(delta(vec![fresh]));
+        assert!(!t.hub.legs[&client].linked);
+        assert_eq!(attrib_reqs(&t).len(), 1, "new connection not attributed");
+        // Until the proxy links it, a later netsecd-owned flow waits.
+        let mut v = upstream_view(2);
+        v.first_seen = netsec_core::Timestamp(10_000_000);
+        t.hub.on_delta(delta(vec![v]));
+        t.hub.on_attrib(AttribRes {
+            flow_id: 2,
+            app: Some(netsecd_app(777)),
+        });
+        assert!(t.hub.held.contains_key(&2));
+    }
+
     #[test]
     fn long_lived_leg_stays_linked() {
         let mut t = test_hub(p::EnforcementState::Idle, 100);
@@ -2810,6 +2938,10 @@ mod tests {
             client_local: CLIENT_LOCAL.parse().unwrap(),
             app: Some(client_app()),
             client_hello: None,
+        });
+        t.hub.on_attrib(AttribRes {
+            flow_id: LEG_ID,
+            app: Some(safari()),
         });
         attrib_reqs(&t);
         let client = canon("127.0.0.1".parse().unwrap(), 55000);
@@ -2826,6 +2958,8 @@ mod tests {
         t.hub.on_delta(delta(vec![leg_view(None)]));
         assert!(t.hub.legs[&client].linked);
         assert!(attrib_reqs(&t).is_empty());
+        // ... and keeps its pktap app for later links.
+        assert!(matches!(&t.hub.legs[&client].app, LegApp::Done(Some(a)) if a.name == "Safari"));
         // Nothing is held because of it.
         t.hub.on_delta(delta(vec![upstream_view(1)]));
         t.hub.on_attrib(AttribRes {
