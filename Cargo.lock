@@ -1465,6 +1465,7 @@ dependencies = [
 name = "netsec-assess"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "futures",
  "netsec-proto",
  "netsec-scan",

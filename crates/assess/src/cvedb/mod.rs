@@ -1,5 +1,6 @@
 //! SQLite-backed CVE store.
 
+pub mod epss;
 pub mod kev;
 pub mod r#match;
 pub mod nvd;
