@@ -1404,6 +1404,15 @@
           "format": "uint64",
           "minimum": 0
         },
+        "eta_secs": {
+          "description": "Estimated seconds until the NVD download finishes, from the rate seen so far.\nAbsent until there is enough to estimate from.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
         "id": {
           "type": [
             "integer",
@@ -1437,6 +1446,24 @@
             "string",
             "null"
           ]
+        },
+        "progress_done": {
+          "description": "NVD records fetched so far in the running update.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "progress_total": {
+          "description": "NVD records the running update expects so far. During an incremental update over\nseveral date windows this grows as each window reports its own total.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
         },
         "updating": {
           "type": "boolean"

@@ -848,6 +848,9 @@ pub fn server_messages() -> Vec<(&'static str, ServerMessage)> {
                 kev_last_ms: Some(1_765_700_100_000),
                 updating: true,
                 progress: Some("NVD 2000/9000".into()),
+                progress_done: Some(2000),
+                progress_total: Some(9000),
+                eta_secs: Some(25),
             }),
         ),
         (

@@ -818,6 +818,17 @@ pub struct CveDbStatus {
     /// Human-readable progress while `updating`, for example `"NVD 2000/9000"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progress: Option<String>,
+    /// NVD records fetched so far in the running update.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress_done: Option<u64>,
+    /// NVD records the running update expects so far. During an incremental update over
+    /// several date windows this grows as each window reports its own total.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress_total: Option<u64>,
+    /// Estimated seconds until the NVD download finishes, from the rate seen so far.
+    /// Absent until there is enough to estimate from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eta_secs: Option<u64>,
 }
 
 /// The HTML report. The daemon returns the content and never writes a client path.

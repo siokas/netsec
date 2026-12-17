@@ -203,8 +203,17 @@ struct AssessView: View {
                 LabeledContent("Last updated") {
                     if let ms = db.nvdLastMs { Text(Date(ms: ms), format: .dateTime) } else { Text("Never") }
                 }
-                if db.updating, let p = db.progress {
-                    HStack { ProgressView().controlSize(.small); Text(p).monospacedDigit() }
+                if db.updating {
+                    VStack(alignment: .leading, spacing: 4) {
+                        if let f = AssessText.updateFraction(db), db.progress?.hasPrefix("NVD") == true {
+                            ProgressView(value: f)
+                        } else {
+                            ProgressView().progressViewStyle(.linear)
+                        }
+                        if let detail = AssessText.updateDetail(db) {
+                            Text(detail).font(.caption).foregroundStyle(.secondary).monospacedDigit()
+                        }
+                    }
                 }
             } else {
                 HStack { ProgressView().controlSize(.small); Text("Reading the CVE database…") }

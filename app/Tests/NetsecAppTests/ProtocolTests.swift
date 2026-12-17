@@ -125,6 +125,7 @@ struct ProtocolTests {
             Issue.record("cve"); return
         }
         #expect(c.cves == 241000 && c.updating && c.progress == "NVD 2000/9000")
+        #expect(c.progressDone == 2000 && c.progressTotal == 9000 && c.etaSecs == 25)
         guard case .report(let r) = try ServerMessage.decode(try fixture("server_report.json")) else {
             Issue.record("report"); return
         }

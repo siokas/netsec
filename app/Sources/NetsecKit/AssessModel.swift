@@ -47,6 +47,37 @@ public enum AssessText {
         f.dateFormat = "yyyy-MM-dd"
         return "BACKLOG-Assessment-\(slug.prefix(60))-\(f.string(from: date)).\(ext)"
     }
+
+    /// Fraction of the NVD download done (0...1), when the daemon reported counts.
+    public static func updateFraction(_ db: CveDbStatus) -> Double? {
+        guard db.updating, let done = db.progressDone, let total = db.progressTotal, total > 0 else { return nil }
+        return min(Double(done) / Double(total), 1)
+    }
+
+    /// One line under the progress bar, for example "2,000 of 9,000 vulnerabilities · about 3 min left".
+    public static func updateDetail(_ db: CveDbStatus) -> String? {
+        guard db.updating else { return nil }
+        switch db.progress {
+        case "KEV": return "Downloading the CISA KEV list…"
+        case "finishing": return "Finishing…"
+        default: break
+        }
+        guard let done = db.progressDone, let total = db.progressTotal else {
+            return db.progress == "starting" ? "Contacting NVD…" : db.progress
+        }
+        let counts = "\(done.formatted()) of \(total.formatted()) vulnerabilities"
+        guard let eta = db.etaSecs else { return "\(counts) · estimating time left…" }
+        return "\(counts) · \(timeLeft(eta))"
+    }
+
+    /// "under a minute left", "about 12 min left", "about 1 h 5 min left".
+    public static func timeLeft(_ secs: UInt64) -> String {
+        if secs < 60 { return "under a minute left" }
+        let mins = (secs + 59) / 60
+        if mins < 60 { return "about \(mins) min left" }
+        let (h, m) = (mins / 60, mins % 60)
+        return m == 0 ? "about \(h) h left" : "about \(h) h \(m) min left"
+    }
 }
 
 /// An intrusive check the user can opt in to for an engagement, with what it sends.

@@ -40,6 +40,27 @@ private final class Harness {
 @MainActor
 @Suite("Assess model")
 struct AssessModelTests {
+    @Test func cveUpdateProgressAndTimeLeft() {
+        let idle = CveDbStatus(cves: 1, kev: 0)
+        #expect(AssessText.updateFraction(idle) == nil && AssessText.updateDetail(idle) == nil)
+        let starting = CveDbStatus(cves: 0, kev: 0, updating: true, progress: "starting")
+        #expect(AssessText.updateFraction(starting) == nil)
+        #expect(AssessText.updateDetail(starting) == "Contacting NVD…")
+        let first = CveDbStatus(cves: 0, kev: 0, updating: true, progress: "NVD 200/800",
+                                progressDone: 200, progressTotal: 800)
+        #expect(AssessText.updateFraction(first) == 0.25)
+        #expect(AssessText.updateDetail(first) == "200 of 800 vulnerabilities · estimating time left…")
+        var later = first
+        later.progressDone = 400; later.etaSecs = 125
+        #expect(AssessText.updateDetail(later) == "400 of 800 vulnerabilities · about 3 min left")
+        later.progress = "KEV"
+        #expect(AssessText.updateDetail(later) == "Downloading the CISA KEV list…")
+        #expect(AssessText.timeLeft(30) == "under a minute left")
+        #expect(AssessText.timeLeft(60) == "about 1 min left")
+        #expect(AssessText.timeLeft(3600) == "about 1 h left")
+        #expect(AssessText.timeLeft(3900) == "about 1 h 5 min left")
+    }
+
     @Test func groupsConfirmedAndLikelyApartFromPotential() {
         let h = Harness()
         h.model.apply(.assessFindings(AssessFindings(id: nil, engagementId: "e1", items: [

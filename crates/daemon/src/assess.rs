@@ -379,6 +379,48 @@ struct RunJob {
 struct UpdateJob {
     cancel: CancellationToken,
     progress: String,
+    /// NVD records fetched / expected, once the first page has arrived.
+    done: Option<u64>,
+    total: Option<u64>,
+    /// When the first NVD page arrived and how many records it brought: the rate is
+    /// measured from here so the first request's latency does not skew it.
+    first_page: Option<(Instant, u64)>,
+    eta_secs: Option<u64>,
+}
+
+impl UpdateJob {
+    fn new(cancel: CancellationToken) -> Self {
+        Self {
+            cancel,
+            progress: "starting".into(),
+            done: None,
+            total: None,
+            first_page: None,
+            eta_secs: None,
+        }
+    }
+
+    fn on_page(&mut self, done: u64, total: u64, now: Instant) {
+        self.progress = format!("NVD {done}/{total}");
+        self.done = Some(done);
+        self.total = Some(total);
+        let (t0, d0) = *self.first_page.get_or_insert((now, done));
+        self.eta_secs = eta_secs(
+            now.saturating_duration_since(t0),
+            done.saturating_sub(d0),
+            total.saturating_sub(done),
+        );
+    }
+}
+
+/// Seconds left at the rate `gained` records per `elapsed`, rounded up; `None` until
+/// something was gained.
+fn eta_secs(elapsed: Duration, gained: u64, remaining: u64) -> Option<u64> {
+    if gained == 0 || elapsed.is_zero() {
+        return None;
+    }
+    let secs = elapsed.as_secs_f64() * remaining as f64 / gained as f64;
+    Some(secs.ceil() as u64)
 }
 
 #[derive(Default, Clone, Copy)]
@@ -730,6 +772,9 @@ impl Actor {
                 .as_ref()
                 .map(|u| u.progress.clone())
                 .or_else(|| self.last_note.clone()),
+            progress_done: self.upd.as_ref().and_then(|u| u.done),
+            progress_total: self.upd.as_ref().and_then(|u| u.total),
+            eta_secs: self.upd.as_ref().and_then(|u| u.eta_secs),
         }
     }
 
@@ -1066,10 +1111,7 @@ impl Actor {
         }
         self.counts = db_counts(&self.cve_path);
         self.last_note = None;
-        self.upd = Some(UpdateJob {
-            cancel,
-            progress: "starting".into(),
-        });
+        self.upd = Some(UpdateJob::new(cancel));
         tracing::info!("CVE update started");
         ServerMessage::CveDbStatus(self.cve_status(id))
     }
@@ -1414,11 +1456,19 @@ impl Actor {
             }
             JobMsg::Update(p) => {
                 if let Some(u) = &mut self.upd {
-                    u.progress = match p {
-                        UpdateProgress::NvdPage { done, total } => format!("NVD {done}/{total}"),
-                        UpdateProgress::Kev => "KEV".into(),
-                        UpdateProgress::Done => "finishing".into(),
-                    };
+                    match p {
+                        UpdateProgress::NvdPage { done, total } => {
+                            u.on_page(done, total, Instant::now());
+                        }
+                        UpdateProgress::Kev => {
+                            u.progress = "KEV".into();
+                            u.eta_secs = None;
+                        }
+                        UpdateProgress::Done => {
+                            u.progress = "finishing".into();
+                            u.eta_secs = None;
+                        }
+                    }
                 }
                 self.publish(&ServerMessage::CveDbStatus(self.cve_status(None)));
             }
@@ -1510,6 +1560,27 @@ mod tests {
     const IN_SCOPE: &str = "192.168.77.5";
     const OUT_OF_SCOPE: &str = "192.168.77.50";
     const SECRET: &str = "NVD-KEY-DO-NOT-LEAK";
+
+    #[test]
+    fn eta_from_rate_after_first_page() {
+        assert_eq!(eta_secs(Duration::ZERO, 2000, 8000), None);
+        assert_eq!(eta_secs(Duration::from_secs(6), 0, 8000), None);
+        // 2000 records per 6 s, 8000 left -> 24 s
+        assert_eq!(eta_secs(Duration::from_secs(6), 2000, 8000), Some(24));
+        assert_eq!(eta_secs(Duration::from_secs(6), 2000, 0), Some(0));
+
+        let t0 = Instant::now();
+        let mut u = UpdateJob::new(CancellationToken::new());
+        u.on_page(2000, 10_000, t0);
+        // One page tells nothing about the rate yet.
+        assert_eq!(
+            (u.done, u.total, u.eta_secs),
+            (Some(2000), Some(10_000), None)
+        );
+        u.on_page(4000, 10_000, t0 + Duration::from_secs(6));
+        assert_eq!(u.eta_secs, Some(18));
+        assert_eq!(u.progress, "NVD 4000/10000");
+    }
 
     struct FakeEnv {
         attached: bool,

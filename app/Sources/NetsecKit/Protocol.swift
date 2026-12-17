@@ -1046,11 +1046,18 @@ public struct CveDbStatus: Codable, Sendable, Hashable {
     public var kevLastMs: Int64?
     public var updating: Bool
     public var progress: String?
+    /// NVD records fetched / expected so far in the running update.
+    public var progressDone: UInt64?
+    public var progressTotal: UInt64?
+    /// Estimated seconds until the NVD download finishes.
+    public var etaSecs: UInt64?
 
     public init(id: UInt64? = nil, cves: UInt64, kev: UInt64, nvdLastMs: Int64? = nil, kevLastMs: Int64? = nil,
-                updating: Bool = false, progress: String? = nil) {
+                updating: Bool = false, progress: String? = nil,
+                progressDone: UInt64? = nil, progressTotal: UInt64? = nil, etaSecs: UInt64? = nil) {
         self.id = id; self.cves = cves; self.kev = kev; self.nvdLastMs = nvdLastMs
         self.kevLastMs = kevLastMs; self.updating = updating; self.progress = progress
+        self.progressDone = progressDone; self.progressTotal = progressTotal; self.etaSecs = etaSecs
     }
 }
 public struct ReportReply: Codable, Sendable { public var id: UInt64?; public var html: String }
