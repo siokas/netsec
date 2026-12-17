@@ -51,6 +51,8 @@ impl Check for CveMatch {
                     f.cve_id = Some(m.cve_id);
                     f.cvss = m.cvss;
                     f.kev = m.kev;
+                    f.epss = m.epss;
+                    f.epss_percentile = m.epss_percentile;
                     f.confidence = Confidence::Potential;
                     f
                 })

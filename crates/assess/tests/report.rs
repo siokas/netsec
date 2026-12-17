@@ -41,6 +41,8 @@ fn f(title: &str, sev: Severity, conf: Confidence, kev: bool, cvss: Option<f32>)
             kev,
             confidence: conf,
             sources: vec!["cve-match".into(), "banner".into()],
+            epss: None,
+            epss_percentile: None,
         },
         state: "open".into(),
         first_seen_ms: 0,
@@ -55,6 +57,7 @@ fn asm(findings: Vec<StoredFinding>) -> Assessment {
         finished_ms: Some(1_796_500_600_000),
         state: "done".into(),
         findings,
+        epss_info: None,
     }
 }
 
@@ -212,4 +215,47 @@ fn empty_report_renders() {
     assert!(h.contains("</html>"));
     assert!(h.contains("No findings in this category."));
     assert!(h.contains("1970-01-01"));
+}
+
+fn with_epss(title: &str, epss: Option<f32>) -> StoredFinding {
+    let mut x = f(title, Severity::High, Confidence::Likely, false, None);
+    x.finding.epss = epss;
+    x
+}
+
+#[test]
+fn epss_badge_is_shown() {
+    let a = asm(vec![with_epss("E", Some(0.94358))]);
+    let h = render(&eng("X"), &a);
+    assert!(h.contains("<span class=\"badge epss\">EPSS 94.4%</span>"));
+}
+
+#[test]
+fn epss_summary_counts_notable() {
+    let a = asm(vec![
+        with_epss("A", Some(0.5)),
+        with_epss("B", Some(0.10)),
+        with_epss("C", Some(0.09)),
+    ]);
+    let h = render(&eng("X"), &a);
+    assert!(h.contains("<strong>2</strong> finding(s) have an EPSS score of 10% or more"));
+}
+
+#[test]
+fn epss_attribution_with_and_without_date() {
+    let mut a = asm(vec![with_epss("A", Some(0.5))]);
+    a.epss_info = Some("#model_version:v1,score_date:2026-12-16T00:00:00+0000".into());
+    let h = render(&eng("X"), &a);
+    assert!(h.contains("EPSS scores: FIRST.org, score date 2026-12-16"));
+    a.epss_info = None;
+    let h = render(&eng("X"), &a);
+    assert!(h.contains("EPSS scores: FIRST.org"));
+    assert!(!h.contains("score date"));
+}
+
+#[test]
+fn no_epss_means_no_epss_text() {
+    let a = asm(vec![with_epss("A", None)]);
+    let h = render(&eng("X"), &a);
+    assert!(!h.contains("EPSS"));
 }

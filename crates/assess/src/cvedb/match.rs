@@ -21,6 +21,10 @@ pub struct CveMatch {
     pub severity: Severity,
     pub kev: bool,
     pub confidence: Confidence,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epss: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epss_percentile: Option<f32>,
 }
 
 /// (banner prefix, vendor, product). Longer/more specific prefixes first.
@@ -127,6 +131,8 @@ pub fn match_cves(
             severity: cve.severity,
             kev: cve.kev,
             confidence: Confidence::Potential,
+            epss: cve.epss,
+            epss_percentile: cve.epss_percentile,
         });
     }
     Ok(out)
@@ -239,6 +245,20 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn match_carries_epss() {
+        let mut s = seeded();
+        s.set_epss(&[crate::cvedb::epss::EpssRow {
+            cve_id: "CVE-2021-41773".into(),
+            score: 0.5,
+            percentile: 0.9,
+        }])
+        .unwrap();
+        let m = match_cves(&s, "Apache", "2.4.49").unwrap();
+        assert_eq!(m[0].epss, Some(0.5));
+        assert_eq!(m[0].epss_percentile, Some(0.9));
     }
 
     #[test]

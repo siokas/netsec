@@ -10,6 +10,7 @@ use std::fmt::Write;
 use netsec_proto::v1::Severity;
 
 use crate::audit::AuditEntry;
+use crate::cvedb::epss::score_date;
 use crate::cvedb::r#match::Confidence;
 use crate::engagement::Engagement;
 use crate::run::{Assessment, StoredFinding};
@@ -48,6 +49,14 @@ fn conf_name(c: Confidence) -> &'static str {
     }
 }
 
+/// Findings with at least this EPSS score are counted in the summary.
+pub const EPSS_NOTABLE: f32 = 0.10;
+
+/// EPSS score as a percentage with one decimal: `0.94358` gives `94.4%`.
+pub fn epss_pct(score: f32) -> String {
+    format!("{:.1}%", score * 100.0)
+}
+
 /// UTC civil date (YYYY-MM-DD) from epoch milliseconds.
 fn date(ms: i64) -> String {
     let z = ms.div_euclid(86_400_000) + 719_468;
@@ -76,12 +85,16 @@ fn datetime(ms: i64) -> String {
 fn sort_findings(v: &mut [&StoredFinding]) {
     v.sort_by(|a, b| {
         let (a, b) = (&a.finding, &b.finding);
-        b.severity.cmp(&a.severity).then(b.kev.cmp(&a.kev)).then(
-            b.cvss
-                .unwrap_or(0.0)
-                .partial_cmp(&a.cvss.unwrap_or(0.0))
-                .unwrap_or(std::cmp::Ordering::Equal),
-        )
+        let cmp_f32 = |x: Option<f32>, y: Option<f32>| {
+            y.unwrap_or(0.0)
+                .partial_cmp(&x.unwrap_or(0.0))
+                .unwrap_or(std::cmp::Ordering::Equal)
+        };
+        b.severity
+            .cmp(&a.severity)
+            .then(b.kev.cmp(&a.kev))
+            .then_with(|| cmp_f32(a.epss, b.epss))
+            .then_with(|| cmp_f32(a.cvss, b.cvss))
     });
 }
 
@@ -97,6 +110,9 @@ fn card(o: &mut String, sf: &StoredFinding) {
     );
     if f.kev {
         o.push_str("<span class=\"badge kev\">KEV: known exploited</span>");
+    }
+    if let Some(e) = f.epss {
+        let _ = write!(o, "<span class=\"badge epss\">EPSS {}</span>", epss_pct(e));
     }
     let _ = write!(
         o,
@@ -176,6 +192,7 @@ h1{margin:.4em 0 .2em;font-size:1.9rem}h2{margin-top:2.2em;font-size:1.35rem}h3{
 .badge{display:inline-block;padding:2px 10px;border-radius:999px;font-size:.78rem;font-weight:700;margin-right:6px;background:#2a3b63;color:var(--text)}\
 .b-critical{background:#ff4d6a;color:#1a0710}.b-high{background:#ff8a3d;color:#1f0f02}.b-medium{background:#f2c94c;color:#221b02}.b-low{background:#4da3ff;color:#02172e}\
 .kev{background:#fff;color:#a0001f}\
+.epss{background:#fff;color:#0b1f3a}\
 dl{display:grid;grid-template-columns:110px 1fr;gap:6px 14px;margin:0}dt{color:var(--muted)}dd{margin:0}\
 pre{margin:0;white-space:pre-wrap;word-break:break-word;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.85rem;background:#0b1730;padding:8px;border-radius:6px}\
 table{width:100%;border-collapse:collapse;font-size:.85rem;margin-top:12px}th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);vertical-align:top;word-break:break-word}\
@@ -290,6 +307,25 @@ Confirmed: {}, Likely: {}, Potential: {}.</p>",
         count_conf(Confidence::Likely),
         count_conf(Confidence::Potential)
     );
+    let with_epss = findings.iter().filter(|f| f.finding.epss.is_some()).count();
+    if with_epss > 0 {
+        let notable = findings
+            .iter()
+            .filter(|f| f.finding.epss.is_some_and(|e| e >= EPSS_NOTABLE))
+            .count();
+        let date = a
+            .epss_info
+            .as_deref()
+            .and_then(score_date)
+            .map(|d| format!(", score date {d}"))
+            .unwrap_or_default();
+        let _ = write!(
+            o,
+            "<p><strong>{notable}</strong> {} EPSS (Exploit Prediction Scoring System) estimates the probability that a vulnerability is exploited in the next 30 days. {}</p>",
+            esc("finding(s) have an EPSS score of 10% or more."),
+            esc(&format!("EPSS scores: FIRST.org{date}"))
+        );
+    }
     let _ = write!(
         o,
         "<p class=\"muted\">Methodology: the device inventory was last scanned on {}. Checks were run \
@@ -364,4 +400,55 @@ Page numbers are added when printed.</footer></main></body></html>",
         esc(&eng.client)
     );
     o
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::checks::AssessFinding;
+
+    #[test]
+    fn epss_pct_formats() {
+        assert_eq!(epss_pct(0.94358), "94.4%");
+        assert_eq!(epss_pct(0.00043), "0.0%");
+    }
+
+    fn sf(epss: Option<f32>, cvss: f32, title: &str) -> StoredFinding {
+        StoredFinding {
+            finding: AssessFinding {
+                check_id: "cve.match".into(),
+                port: Some(80),
+                severity: Severity::High,
+                title: title.into(),
+                evidence: String::new(),
+                remediation: String::new(),
+                device_ip: "10.0.0.5".into(),
+                device_mac: String::new(),
+                cve_id: None,
+                cvss: Some(cvss),
+                kev: false,
+                confidence: Confidence::Potential,
+                sources: vec![],
+                epss,
+                epss_percentile: None,
+            },
+            state: "open".into(),
+            first_seen_ms: 0,
+            last_seen_ms: 0,
+        }
+    }
+
+    #[test]
+    fn sort_is_severity_kev_epss_cvss() {
+        let all = [
+            sf(None, 9.0, "none"),
+            sf(Some(0.1), 5.0, "low"),
+            sf(Some(0.8), 1.0, "high"),
+            sf(Some(0.1), 7.0, "low-cvss7"),
+        ];
+        let mut v: Vec<&StoredFinding> = all.iter().collect();
+        sort_findings(&mut v);
+        let order: Vec<&str> = v.iter().map(|f| f.finding.title.as_str()).collect();
+        assert_eq!(order, ["high", "low-cvss7", "low", "none"]);
+    }
 }

@@ -70,6 +70,10 @@ pub struct AssessFinding {
     pub kev: bool,
     pub confidence: Confidence,
     pub sources: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epss: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epss_percentile: Option<f32>,
 }
 
 pub trait Check: Send + Sync {
@@ -124,6 +128,8 @@ impl AssessFinding {
             kev: false,
             confidence: Confidence::Potential,
             sources: vec![],
+            epss: None,
+            epss_percentile: None,
         }
     }
 }

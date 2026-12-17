@@ -36,6 +36,9 @@ pub struct Assessment {
     pub finished_ms: Option<i64>,
     pub state: String,
     pub findings: Vec<StoredFinding>,
+    /// Header line of the EPSS file the scores came from, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epss_info: Option<String>,
 }
 
 /// Persisted assessments, one per engagement.
@@ -137,6 +140,10 @@ fn fold(base: &mut AssessFinding, inc: AssessFinding) {
         (a, b) => a.or(b),
     };
     base.kev |= inc.kev;
+    if inc.epss.is_some() {
+        base.epss = inc.epss;
+        base.epss_percentile = inc.epss_percentile;
+    }
     if !inc.evidence.is_empty() && !base.evidence.contains(&inc.evidence) {
         if !base.evidence.is_empty() {
             base.evidence.push('\n');
@@ -245,6 +252,7 @@ pub fn merge(
         finished_ms: Some(now_ms),
         state: "done".into(),
         findings,
+        epss_info: None,
     }
 }
 
@@ -345,6 +353,10 @@ pub async fn run_assessment_detailed(
     let none = RanSet::new();
     let ran = if cancelled { &none } else { &summary.ran_on };
     let mut a = merge(&eng.id, existing, found, ran, started, end);
+    a.epss_info = store
+        .meta_get(crate::cvedb::epss::META_EPSS_INFO)
+        .ok()
+        .flatten();
     if cancelled {
         a.state = "cancelled".into();
     }
@@ -398,6 +410,8 @@ mod tests {
             kev: false,
             confidence: conf,
             sources: vec![check.into()],
+            epss: None,
+            epss_percentile: None,
         }
     }
 
@@ -417,6 +431,7 @@ mod tests {
             finished_ms: Some(2),
             state: "done".into(),
             findings,
+            epss_info: None,
         }
     }
 
@@ -1046,6 +1061,80 @@ mod tests {
             .unwrap();
         assert_eq!(kept.state, "open");
         assert_eq!(kept.last_seen_ms, 20);
+    }
+
+    #[test]
+    fn fold_takes_newest_epss() {
+        let mut base = f("cve.match", 80, Some("CVE-1"), Confidence::Potential);
+        base.epss = Some(0.9);
+        base.epss_percentile = Some(0.99);
+        let mut inc = f("cve.match", 80, Some("CVE-1"), Confidence::Potential);
+        inc.epss = Some(0.2);
+        inc.epss_percentile = Some(0.5);
+        fold(&mut base, inc);
+        assert_eq!((base.epss, base.epss_percentile), (Some(0.2), Some(0.5)));
+
+        let mut base = f("cve.match", 80, Some("CVE-1"), Confidence::Potential);
+        base.epss = Some(0.9);
+        base.epss_percentile = Some(0.99);
+        let inc = f("cve.match", 80, Some("CVE-1"), Confidence::Potential);
+        fold(&mut base, inc);
+        assert_eq!((base.epss, base.epss_percentile), (Some(0.9), Some(0.99)));
+    }
+
+    #[test]
+    fn stored_finding_gets_new_epss_on_rerun() {
+        let mut old_f = f("cve.match", 80, Some("CVE-1"), Confidence::Potential);
+        old_f.epss = Some(0.9);
+        old_f.epss_percentile = Some(0.99);
+        let old = prior(vec![stored(old_f, "open", 10, 20)]);
+        let mut fresh = f("cve.match", 80, Some("CVE-1"), Confidence::Potential);
+        fresh.epss = Some(0.2);
+        fresh.epss_percentile = Some(0.5);
+        let a = merge("e1", Some(&old), vec![fresh], &RanSet::new(), 100, 200);
+        assert_eq!(a.findings.len(), 1);
+        assert_eq!(a.findings[0].finding.epss, Some(0.2));
+        assert_eq!(a.findings[0].finding.epss_percentile, Some(0.5));
+    }
+
+    #[test]
+    fn assessments_file_from_before_epss_loads() {
+        let json = r#"{"assessments":[{"engagement_id":"e1","started_ms":1,"finished_ms":2,
+            "state":"done","findings":[{"check_id":"cve.match","port":80,"severity":"high",
+            "title":"t","evidence":"e","remediation":"r","device_ip":"10.0.0.5",
+            "device_mac":"aa","cve_id":"CVE-1","cvss":7.5,"kev":false,"confidence":"potential",
+            "sources":["cve.match"],"state":"open","first_seen_ms":1,"last_seen_ms":2}]}]}"#;
+        let all: Assessments = serde_json::from_str(json).unwrap();
+        let a = &all.assessments[0];
+        assert_eq!(a.epss_info, None);
+        assert_eq!(a.findings[0].finding.epss, None);
+        assert_eq!(a.findings[0].finding.epss_percentile, None);
+    }
+
+    #[tokio::test]
+    async fn run_stamps_epss_info() {
+        let env = Env::new("epssinfo");
+        let mut st = store();
+        let info = "#model_version:v1,score_date:2026-12-16T00:00:00+0000";
+        st.meta_set(crate::cvedb::epss::META_EPSS_INFO, info)
+            .unwrap();
+        let a = run_assessment_detailed(
+            vec![apache_dev()],
+            &builtin_checks(),
+            &eng("10.0.0.0/24", vec![]),
+            None,
+            KEY,
+            &st,
+            &FakeConnector::default(),
+            &env.audit,
+            &|| 1_000,
+            &|_| {},
+            &CancellationToken::new(),
+            None,
+        )
+        .await
+        .0;
+        assert_eq!(a.epss_info.as_deref(), Some(info));
     }
 
     #[tokio::test]

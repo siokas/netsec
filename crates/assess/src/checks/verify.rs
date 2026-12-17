@@ -63,6 +63,8 @@ fn confirmed(base: &AssessFinding, id: &str, ms: Vec<CveMatch>, how: &str) -> Ve
             cve_id: Some(m.cve_id),
             cvss: m.cvss,
             kev: m.kev,
+            epss: m.epss,
+            epss_percentile: m.epss_percentile,
             confidence: Confidence::Confirmed,
             sources: vec![id.to_string()],
             ..base.clone()
