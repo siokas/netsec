@@ -60,6 +60,8 @@ tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring
 x509-parser = "0.18.1"
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem", "x509-parser"] }
 flate2 = "1.1.11"
+regex = "1"
+roxmltree = "0.21"
 brotli = { version = "9.1.6", default-features = false, features = ["std"] }
 rustls-platform-verifier = "0.7.1"
 
