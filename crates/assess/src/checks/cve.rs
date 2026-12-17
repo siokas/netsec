@@ -22,7 +22,9 @@ impl Check for CveMatch {
         "nothing (passive lookup of the detected version in the local CVE store)"
     }
     fn applies(&self, _: &DeviceDetail, port: &PortDetail) -> bool {
-        !recognise(port).is_empty()
+        // Any evidence at all: the check must run (and resolve stale findings) even when
+        // nothing is recognised any more; `run` then returns nothing.
+        port.version.is_some() || port.banner.is_some() || port.http.is_some()
     }
     fn run<'a>(&'a self, ctx: &'a CheckCtx<'a>) -> BoxFuture<'a, Vec<AssessFinding>> {
         // CveStore (SQLite) is not Sync, so the lookup runs here, before the future is built.
@@ -281,5 +283,17 @@ mod tests {
         assert!(CveMatch.applies(&d, &p));
         let q = port(8080, "http");
         assert!(!CveMatch.applies(&d, &q));
+    }
+
+    #[test]
+    fn applies_to_a_version_nothing_recognises() {
+        let mut p = port(80, "http");
+        p.version = Some("Foo 2.0".into());
+        let d = dev(vec![p.clone()]);
+        assert!(recognise(&p).is_empty());
+        assert!(CveMatch.applies(&d, &p));
+        let mut b = port(21, "ftp");
+        b.banner = Some("hello".into());
+        assert!(CveMatch.applies(&d, &b));
     }
 }

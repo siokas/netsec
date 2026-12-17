@@ -1072,6 +1072,88 @@ mod tests {
         assert!(a.findings.iter().any(|x| x.finding.cve_id.as_deref() == Some("CVE-2021-41773") && x.state == "open"));
     }
 
+    fn server_dev(server: &str) -> DeviceDetail {
+        let mut p = port(80, "http");
+        p.http = Some(netsec_proto::v1::PortHttp {
+            status: 200,
+            server: Some(server.into()),
+            title: None,
+            auth_scheme: None,
+            location: None,
+            password_form: false,
+        });
+        dev(vec![p])
+    }
+
+    #[tokio::test]
+    async fn recog_finding_resolves_when_the_server_header_hides_the_version() {
+        let env = Env::new("hide-version");
+        let conn = FakeConnector {
+            forbid: true,
+            ..Default::default()
+        };
+        let e = eng("10.0.0.0/24", vec![]);
+        let (first, _) = go_with(
+            &e,
+            vec![server_dev("Apache/2.4.49")],
+            None,
+            None,
+            &conn,
+            &env,
+        )
+        .await;
+        let row = first
+            .findings
+            .iter()
+            .find(|x| x.finding.cve_id.as_deref() == Some("CVE-2021-41773"))
+            .unwrap();
+        assert!(row.finding.sources.contains(&"recog".to_string()));
+        assert_eq!(row.state, "open");
+        let (second, s) = go_with(
+            &e,
+            vec![server_dev("Apache")],
+            Some(&first),
+            None,
+            &conn,
+            &env,
+        )
+        .await;
+        assert!(
+            s.ran_on
+                .contains(&("10.0.0.5".into(), 80, "cve.match".into()))
+        );
+        let row = second
+            .findings
+            .iter()
+            .find(|x| x.finding.cve_id.as_deref() == Some("CVE-2021-41773"))
+            .unwrap();
+        assert_eq!(row.state, "resolved");
+    }
+
+    #[tokio::test]
+    async fn unrecognised_version_resolves_an_older_finding() {
+        let env = Env::new("foo-version");
+        let conn = FakeConnector {
+            forbid: true,
+            ..Default::default()
+        };
+        let old = cve_prior("CVE-2021-41773", Confidence::Potential, "cve.match");
+        let mut p = port(80, "http");
+        p.version = Some("Foo 2.0".into());
+        let (a, s) = go_with(
+            &eng("10.0.0.0/24", vec![]),
+            vec![dev(vec![p])],
+            Some(&old),
+            None,
+            &conn,
+            &env,
+        )
+        .await;
+        assert!(s.ran.contains_key("cve.match"));
+        assert_eq!(a.findings.len(), 1);
+        assert_eq!(a.findings[0].state, "resolved");
+    }
+
     #[tokio::test]
     async fn family_opt_in_allows_verify_and_audits_engagement() {
         let env = Env::new("family");
