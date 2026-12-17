@@ -15,6 +15,8 @@ netsec-procmap.workspace = true
 netsec-scan.workspace = true
 netsec-dns.workspace = true
 netsec-assess.workspace = true
+# Production: no `test-util` (UpstreamTls::for_tests must stay unreachable).
+netsec-tlsi.workspace = true
 pcap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -34,6 +36,10 @@ tracing-appender.workspace = true
 tempfile.workspace = true
 pcap-file.workspace = true
 etherparse.workspace = true
+# Test-only constructors for the loopback proxy test (dev builds only).
+netsec-tlsi = { workspace = true, features = ["test-util"] }
+rustls.workspace = true
+tokio-rustls.workspace = true
 
 [lints]
 workspace = true

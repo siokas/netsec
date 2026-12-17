@@ -143,10 +143,10 @@ TLS inspection is additive: nothing in v1 changed. It is watch-only and opt-in p
 | Client → daemon | Notes |
 |---|---|
 | `get_tlsi_status` | replies `tlsi_status` |
-| `create_ca` | creates the local CA; replies `tlsi_status`. If a CA already exists it is kept and the status is returned |
+| `create_ca` | creates the local CA; replies `tlsi_status`. If a CA already exists it is kept and the status is returned. `unavailable` when inspection is `disabled` |
 | `remove_ca` | deletes the CA key and certificate and stops inspection; replies `tlsi_status`. Removing trust from the keychain is the user's step |
 | `export_ca_cert` | replies `ca_cert`; `ca_missing` when there is no CA |
-| `set_inspected_apps` `{apps}` | replaces the list. At most 64 app keys, each 1..=512 printable characters. Replies `tlsi_status`; `ca_missing` when the list is not empty and there is no CA, `existing_proxy` when another proxy is configured on this Mac |
+| `set_inspected_apps` `{apps}` | replaces the list. At most 64 app keys, each 1..=512 printable characters. Replies `tlsi_status`; `ca_missing` when the list is not empty and there is no CA (nothing is changed), `existing_proxy` when another proxy is configured on this Mac (the list is saved; inspection starts once the other proxy is gone, checked every 10 s) |
 | `set_bypass_domains` `{domains}` | replaces the list of hosts that are never decrypted. At most 256 entries, each a hostname or `*.suffix`. Replies `tlsi_status` |
 | `get_exchanges` `{app_key?, host?, since_id?, limit}` | `limit` 1..=1000; `since_id` returns only exchanges with a greater id. Replies `exchanges`, oldest first |
 | `reveal_header` `{exchange_id, name}` | `name` is a header token. Replies `header_value`; `not_found` when the exchange or header is gone |
@@ -160,7 +160,7 @@ TLS inspection is additive: nothing in v1 changed. It is watch-only and opt-in p
 | `header_value` `{exchange_id, name, value}` | reply to `reveal_header` only. Never pushed on a topic |
 
 `inactive_reason` is set when `active` is false and is one of:
-- `disabled`: inspection is switched off in the daemon configuration, or replay mode.
+- `disabled`: inspection is switched off in the daemon configuration (`tlsi.enabled = false`, `--no-tlsi`, or no `socket.allowed_uid`), or replay mode.
 - `no_ca`: there is no CA yet.
 - `no_apps`: no app is selected.
 - `existing_proxy`: another proxy is configured on this Mac; netsec does not override it.

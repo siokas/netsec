@@ -3,6 +3,9 @@
 use serde::Deserialize;
 use std::path::PathBuf;
 
+/// Where the daemon keeps its configuration and state (root-owned).
+pub const CONF_DIR: &str = "/usr/local/etc/netsec";
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Config {
@@ -17,6 +20,62 @@ pub struct Config {
     pub devices: DevicesConfig,
     pub dns: DnsConfig,
     pub assess: AssessConfig,
+    pub tlsi: TlsiConfig,
+}
+
+/// Which dynamic-store key carries the temporary system proxy entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProxyTargetConfig {
+    /// `State:/Network/Service/netsec/Proxies` (our own service id).
+    Own,
+    /// `State:/Network/Service/<primary service>/Proxies`, only when that
+    /// service has no proxy value of its own.
+    Primary,
+}
+
+/// TLS inspection (the `tlsi` actor). Watch-only and opt-in per app: it is
+/// inactive until a CA exists and at least one app is selected in the app.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct TlsiConfig {
+    /// `false` (or `--no-tlsi`, or replay mode): inspection never starts.
+    pub enabled: bool,
+    /// Loopback port of the proxy (`127.0.0.1` and `::1` only).
+    pub port: u16,
+    pub max_exchanges: usize,
+    pub max_bytes: usize,
+    pub max_conns: usize,
+    /// Bypass list used until the user edits it in the app.
+    pub bypass_default: Vec<String>,
+    pub proxy_target: ProxyTargetConfig,
+    /// CA key (0600) and certificate.
+    pub ca_dir: PathBuf,
+    /// Selected apps and bypass list, written by the daemon (root, 0600).
+    pub state_path: PathBuf,
+}
+
+impl Default for TlsiConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            port: 8443,
+            max_exchanges: 5000,
+            max_bytes: 64 << 20,
+            max_conns: 512,
+            bypass_default: [
+                "*.apple.com",
+                "*.icloud.com",
+                "*.mzstatic.com",
+                "*.apple-cloudkit.com",
+            ]
+            .map(String::from)
+            .to_vec(),
+            proxy_target: ProxyTargetConfig::Own,
+            ca_dir: CONF_DIR.into(),
+            state_path: PathBuf::from(CONF_DIR).join("tlsi.json"),
+        }
+    }
 }
 
 /// The local DNS resolver. Whether it is on is the user's saved choice
@@ -464,6 +523,35 @@ impl Config {
             dn.marker_path.is_absolute(),
             "dns.marker_path must be absolute"
         );
+        let t = &self.tlsi;
+        anyhow::ensure!(t.port >= 1024, "tlsi.port must be 1024..=65535");
+        anyhow::ensure!(
+            (1..=100_000).contains(&t.max_exchanges),
+            "tlsi.max_exchanges must be 1..=100000"
+        );
+        anyhow::ensure!(
+            ((1 << 20)..=(1 << 30)).contains(&t.max_bytes),
+            "tlsi.max_bytes must be 1 MiB..=1 GiB"
+        );
+        anyhow::ensure!(
+            (1..=4096).contains(&t.max_conns),
+            "tlsi.max_conns must be 1..=4096"
+        );
+        anyhow::ensure!(
+            t.bypass_default.len() <= 256,
+            "tlsi.bypass_default holds at most 256 entries"
+        );
+        for b in &t.bypass_default {
+            anyhow::ensure!(
+                crate::tlsi::valid_bypass(b),
+                "tlsi.bypass_default: {b:?} is not a hostname or *.suffix"
+            );
+        }
+        anyhow::ensure!(t.ca_dir.is_absolute(), "tlsi.ca_dir must be absolute");
+        anyhow::ensure!(
+            t.state_path.is_absolute(),
+            "tlsi.state_path must be absolute"
+        );
         for a in &sc.allow {
             anyhow::ensure!(
                 a.parse::<std::net::IpAddr>().is_ok(),
@@ -509,6 +597,17 @@ mod tests {
         assert_eq!(cfg.assess.audit_path, d.audit_path);
         assert_eq!(cfg.assess.rate_per_sec, d.rate_per_sec);
         assert!(cfg.assess.nvd_api_key.is_empty());
+        let d = TlsiConfig::default();
+        assert!(text.contains("[tlsi]"));
+        assert_eq!(cfg.tlsi.enabled, d.enabled);
+        assert_eq!(cfg.tlsi.port, d.port);
+        assert_eq!(cfg.tlsi.max_exchanges, d.max_exchanges);
+        assert_eq!(cfg.tlsi.max_bytes, d.max_bytes);
+        assert_eq!(cfg.tlsi.max_conns, d.max_conns);
+        assert_eq!(cfg.tlsi.bypass_default, d.bypass_default);
+        assert_eq!(cfg.tlsi.proxy_target, d.proxy_target);
+        assert_eq!(cfg.tlsi.ca_dir, d.ca_dir);
+        assert_eq!(cfg.tlsi.state_path, d.state_path);
     }
 
     #[test]
@@ -623,6 +722,50 @@ mod tests {
             toml::from_str("[dns]\nallowed = false\nmax_in_flight = 1\nlog_len = 100").unwrap();
         cfg.validate().unwrap();
         assert!(!cfg.dns.allowed);
+    }
+
+    #[test]
+    fn tlsi_defaults_and_limits() {
+        let cfg: Config = toml::from_str("").unwrap();
+        let t = &cfg.tlsi;
+        assert!(t.enabled);
+        assert_eq!(t.port, 8443);
+        assert_eq!(t.max_exchanges, 5000);
+        assert_eq!(t.max_bytes, 64 * 1024 * 1024);
+        assert_eq!(t.max_conns, 512);
+        assert_eq!(
+            t.bypass_default,
+            [
+                "*.apple.com",
+                "*.icloud.com",
+                "*.mzstatic.com",
+                "*.apple-cloudkit.com"
+            ]
+        );
+        assert_eq!(t.proxy_target, ProxyTargetConfig::Own);
+        assert_eq!(t.ca_dir, PathBuf::from("/usr/local/etc/netsec"));
+        assert_eq!(
+            t.state_path,
+            PathBuf::from("/usr/local/etc/netsec/tlsi.json")
+        );
+        cfg.validate().unwrap();
+        for bad in [
+            "port = 80",
+            "max_exchanges = 0",
+            "max_bytes = 1",
+            "max_conns = 0",
+            "bypass_default = [\"bad host\"]",
+            "ca_dir = \"ca\"",
+            "state_path = \"tlsi.json\"",
+            "proxy_target = \"other\"",
+        ] {
+            let ok = toml::from_str::<Config>(&format!("[tlsi]\n{bad}"))
+                .map(|c| c.validate().is_ok())
+                .unwrap_or(false);
+            assert!(!ok, "{bad} accepted");
+        }
+        let cfg: Config = toml::from_str("[tlsi]\nproxy_target = \"primary\"").unwrap();
+        assert_eq!(cfg.tlsi.proxy_target, ProxyTargetConfig::Primary);
     }
 
     #[test]

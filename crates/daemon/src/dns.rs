@@ -270,7 +270,7 @@ fn utc(ms: i64) -> String {
 
 /// Writes `body` atomically (temp file + rename, mode 0600), creating the
 /// parent directory if needed.
-fn write_private(path: &Path, body: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_private(path: &Path, body: &[u8]) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }

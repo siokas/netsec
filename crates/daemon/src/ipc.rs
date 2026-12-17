@@ -11,6 +11,7 @@ use crate::devices::DevicesHandle;
 use crate::dns::DnsHandle;
 use crate::frames::fit_flows_snapshot;
 use crate::hub::{HubHandle, HubReq};
+use crate::tlsi::TlsiHandle;
 use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
 use netsec_proto::frame::MAX_FRAME_LEN;
@@ -76,6 +77,7 @@ pub async fn serve(
     devices: DevicesHandle,
     dns: DnsHandle,
     assess: AssessHandle,
+    tlsi: TlsiHandle,
 ) {
     let slots = Arc::new(Semaphore::new(cfg.max_clients));
     loop {
@@ -108,9 +110,16 @@ pub async fn serve(
         let devices = devices.clone();
         let dns = dns.clone();
         let assess = assess.clone();
+        let tlsi = tlsi.clone();
         tokio::spawn(async move {
             let started = Instant::now();
-            match session(stream, hub, devices, dns, assess).await {
+            let actors = Actors {
+                devices,
+                dns,
+                assess,
+                tlsi,
+            };
+            match session(stream, hub, actors).await {
                 Ok(()) => tracing::info!(
                     uid,
                     secs = started.elapsed().as_secs(),
@@ -219,6 +228,7 @@ async fn handshake(conn: &mut Conn) -> anyhow::Result<()> {
             "devices".into(),
             "resolver".into(),
             "assess".into(),
+            "tlsi".into(),
         ],
     });
     send_msg(conn, &welcome).await
@@ -256,15 +266,22 @@ async fn ask<T>(
     Ok(rx.await?)
 }
 
+/// The actors a session talks to besides the hub.
+struct Actors {
+    devices: DevicesHandle,
+    dns: DnsHandle,
+    assess: AssessHandle,
+    tlsi: TlsiHandle,
+}
+
 async fn snapshot(
     conn: &mut Conn,
     hub: &HubHandle,
-    devices: &DevicesHandle,
-    dns: &DnsHandle,
-    assess: &AssessHandle,
+    a: &Actors,
     topic: Topic,
     id: Option<u64>,
 ) -> anyhow::Result<()> {
+    let (devices, dns, assess) = (&a.devices, &a.dns, &a.assess);
     match topic {
         Topic::Flows => {
             let flows = ask(hub, |reply| HubReq::Flows {
@@ -334,28 +351,17 @@ async fn snapshot(
             }
             Ok(())
         }
-        // Temporary stub until the `tlsi` actor lands.
+        // The current status; changes are pushed by the tlsi actor.
         Topic::Tlsi => {
-            send_msg(
-                conn,
-                &error(
-                    id,
-                    ErrorCode::Unavailable,
-                    "TLS inspection is not available",
-                ),
-            )
-            .await
+            for m in a.tlsi.snapshot(id).await {
+                send_msg(conn, &m).await?;
+            }
+            Ok(())
         }
     }
 }
 
-async fn session(
-    stream: UnixStream,
-    hub: HubHandle,
-    devices: DevicesHandle,
-    dns: DnsHandle,
-    assess: AssessHandle,
-) -> anyhow::Result<()> {
+async fn session(stream: UnixStream, hub: HubHandle, actors: Actors) -> anyhow::Result<()> {
     let mut conn = Framed::new(stream, codec());
     handshake(&mut conn).await?;
     // Subscribe to the broadcast before any snapshot so no update is missed
@@ -387,14 +393,14 @@ async fn session(
                         continue;
                     }
                 };
-                handle(&mut conn, &hub, &devices, &dns, &assess, &mut topics, msg).await?;
+                handle(&mut conn, &hub, &actors, &mut topics, msg).await?;
             }
             ev = events.recv() => match ev {
                 Ok(ev) => if topics.contains(&ev.topic) { send(&mut conn, ev.payload).await? },
                 Err(broadcast::error::RecvError::Lagged(n)) => {
                     tracing::debug!(missed = n, "client lagging; resending snapshots");
                     for t in topics.clone() {
-                        snapshot(&mut conn, &hub, &devices, &dns, &assess, t, None).await?;
+                        snapshot(&mut conn, &hub, &actors, t, None).await?;
                     }
                 }
                 Err(broadcast::error::RecvError::Closed) => return Ok(()),
@@ -406,13 +412,12 @@ async fn session(
 async fn handle(
     conn: &mut Conn,
     hub: &HubHandle,
-    devices: &DevicesHandle,
-    dns: &DnsHandle,
-    assess: &AssessHandle,
+    actors: &Actors,
     topics: &mut HashSet<Topic>,
     msg: ClientMessage,
 ) -> anyhow::Result<()> {
     let id = msg.id();
+    let (devices, dns, assess) = (&actors.devices, &actors.dns, &actors.assess);
     match msg {
         ClientMessage::Hello(_) => {
             send_msg(
@@ -424,7 +429,7 @@ async fn handle(
         ClientMessage::Subscribe(s) => {
             for t in s.topics {
                 if topics.insert(t) {
-                    snapshot(conn, hub, devices, dns, assess, t, id).await?;
+                    snapshot(conn, hub, actors, t, id).await?;
                 }
             }
             Ok(())
@@ -469,9 +474,7 @@ async fn handle(
             .await?;
             send_msg(conn, &ServerMessage::DnsEvents(p::DnsEvents { id, events })).await
         }
-        ClientMessage::GetStatus(_) => {
-            snapshot(conn, hub, devices, dns, assess, Topic::Status, id).await
-        }
+        ClientMessage::GetStatus(_) => snapshot(conn, hub, actors, Topic::Status, id).await,
         ClientMessage::GetTools(_) => {
             let tools = vec![
                 p::ToolInfo {
@@ -546,9 +549,8 @@ async fn handle(
         | ClientMessage::CancelCveUpdate(_)
         | ClientMessage::GetCveDbStatus(_)
         | ClientMessage::GetReport(_)) => send_msg(conn, &assess.call(m).await).await,
-        // Phase 5: TLS inspection. Temporary stub until the `tlsi` actor lands; every
-        // request is named so a new one cannot be silently swallowed.
-        ClientMessage::GetTlsiStatus(_)
+        // Phase 5: TLS inspection. Every request is named so a new one cannot be silently swallowed.
+        m @ (ClientMessage::GetTlsiStatus(_)
         | ClientMessage::CreateCa(_)
         | ClientMessage::RemoveCa(_)
         | ClientMessage::ExportCaCert(_)
@@ -556,16 +558,6 @@ async fn handle(
         | ClientMessage::SetBypassDomains(_)
         | ClientMessage::GetExchanges(_)
         | ClientMessage::RevealHeader(_)
-        | ClientMessage::ClearExchanges(_) => {
-            send_msg(
-                conn,
-                &error(
-                    id,
-                    ErrorCode::Unavailable,
-                    "TLS inspection is not available",
-                ),
-            )
-            .await
-        }
+        | ClientMessage::ClearExchanges(_)) => send_msg(conn, &actors.tlsi.call(m).await).await,
     }
 }

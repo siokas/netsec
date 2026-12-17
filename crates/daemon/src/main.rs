@@ -18,6 +18,7 @@ mod inventory;
 mod ipc;
 mod logging;
 mod rules;
+mod tlsi;
 
 use clap::Parser;
 use config::Config;
@@ -73,6 +74,9 @@ struct Args {
     /// Override assess.engagements_path (development).
     #[arg(long)]
     engagements: Option<PathBuf>,
+    /// Never start TLS inspection (never listen on the proxy port, never set a system proxy).
+    #[arg(long)]
+    no_tlsi: bool,
 }
 
 fn load_config(args: &Args) -> anyhow::Result<Config> {
@@ -260,6 +264,24 @@ async fn run(cfg: Config, args: Args) -> anyhow::Result<()> {
         std::sync::Arc::new(netsec_scan::SystemEnv),
     );
 
+    // TLS inspection changes the Mac's proxy setting: never from a replay, and only when allowed.
+    let tlsi_allowed = if replaying {
+        Err("replay mode".to_string())
+    } else if args.no_tlsi {
+        Err("started with --no-tlsi".to_string())
+    } else if !cfg.tlsi.enabled {
+        Err("tlsi.enabled = false".to_string())
+    } else {
+        Ok(())
+    };
+    let (tlsi, tlsi_task) = tlsi::start(
+        &cfg.tlsi,
+        tlsi_allowed,
+        cfg.socket.allowed_uid,
+        handle.clone(),
+        tlsi::system_seams(cfg.tlsi.proxy_target),
+    );
+
     let socket_path = server_cfg.path.clone();
     let server = tokio::spawn(ipc::serve(
         listener,
@@ -268,6 +290,7 @@ async fn run(cfg: Config, args: Args) -> anyhow::Result<()> {
         devices.clone(),
         dns.clone(),
         assess.clone(),
+        tlsi.clone(),
     ));
 
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -285,6 +308,14 @@ async fn run(cfg: Config, args: Args) -> anyhow::Result<()> {
     {
         tracing::warn!("DNS actor did not stop in time");
     }
+    // The proxy entry is removed before the proxy listener closes.
+    if tokio::time::timeout(std::time::Duration::from_secs(5), tlsi.shutdown())
+        .await
+        .is_err()
+    {
+        tracing::warn!("tlsi actor did not stop in time");
+    }
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), tlsi_task).await;
     server.abort();
     ipc::remove_socket(&socket_path);
     // A running assessment stops first (it reads the device inventory) and saves its partial result.

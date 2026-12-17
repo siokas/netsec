@@ -314,6 +314,15 @@ fn rules_alerts_and_scan_detection() {
         _ => None,
     });
     assert!(w.capabilities.iter().any(|c| c == "rules"));
+    assert!(w.capabilities.iter().any(|c| c == "tlsi"), "{w:?}");
+    // Replay never inspects TLS.
+    send_raw(&mut s, br#"{"type":"get_tlsi_status","id":90}"#);
+    let t = wait_for(&mut s, 5, |m| match m {
+        ServerMessage::TlsiStatus(t) if t.id == Some(90) => Some(t),
+        _ => None,
+    });
+    assert!(!t.active);
+    assert_eq!(t.inactive_reason.as_deref(), Some("disabled"));
 
     send_raw(
         &mut s,

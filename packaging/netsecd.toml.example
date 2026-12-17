@@ -97,3 +97,30 @@ connect_timeout_ms = 3000  # 200..=10000
 # file. The installed file is root-only (0600). Prefer entering the key on the
 # app's Assessment page (sent once, never stored). Leave unset to update without one.
 # nvd_api_key = ""
+
+[tlsi]
+# TLS inspection: a watch-only HTTPS proxy on 127.0.0.1 and ::1 for the apps
+# you select in the app, using a local CA you trust yourself. It stays off
+# until the CA exists and at least one app is selected; while it is on, a
+# temporary system proxy entry points HTTP and HTTPS at the proxy, and that
+# entry disappears if netsecd stops. If another proxy (or PAC) is already
+# configured, inspection does not start. Decrypted content is kept in memory
+# only, never on disk or in logs.
+# false (or --no-tlsi, or replay mode): inspection never starts.
+enabled = true
+port = 8443               # loopback port of the proxy (1024..=65535)
+max_exchanges = 5000      # exchanges kept in memory (1..=100000)
+max_bytes = 67108864      # memory for kept exchanges, 64 MiB (1 MiB..=1 GiB)
+max_conns = 512           # proxied connections at once (1..=4096)
+# Hosts never decrypted until you edit the list in the app (hostnames or *.suffix).
+bypass_default = ["*.apple.com", "*.icloud.com", "*.mzstatic.com", "*.apple-cloudkit.com"]
+# Where the temporary proxy entry is written:
+#   "own"     State:/Network/Service/netsec/Proxies (our own service id; default)
+#   "primary" State:/Network/Service/<primary service>/Proxies, only when that
+#             service has no proxy value of its own
+# Use whichever one `scutil --proxy` shows taking effect on your Mac.
+proxy_target = "own"
+# CA key (tlsi-ca.key, root-only 0600) and certificate (tlsi-ca.pem).
+ca_dir = "/usr/local/etc/netsec"
+# Selected apps and bypass list, written by the daemon (root, mode 0600).
+state_path = "/usr/local/etc/netsec/tlsi.json"

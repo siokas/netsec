@@ -17,6 +17,8 @@ netsec-procmap = { path = "crates/procmap" }
 netsec-scan = { path = "crates/scan" }
 netsec-dns = { path = "crates/dns" }
 netsec-assess = { path = "crates/assess" }
+# Never with the `test-util` feature outside dev-dependencies.
+netsec-tlsi = { path = "crates/tlsi" }
 
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"

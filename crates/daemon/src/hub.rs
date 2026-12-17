@@ -38,6 +38,18 @@ const RESOLVER_WINDOW_MS: i64 = 2_000;
 const RESOLVER_RECENT_MAX: usize = 8_192;
 /// Closed flows stay visible this long so the UI can show them finishing.
 const CLOSED_VISIBLE: Duration = Duration::from_secs(10);
+/// A proxy link waits this long for its upstream flow to be captured, and a
+/// netsecd-owned TCP flow waits this long for its link while the TLS
+/// inspection proxy runs (the proxy reports a connection only after the
+/// client's hello and, when intercepting, the upstream handshake).
+const PROXY_LINK_TTL: Duration = Duration::from_secs(30);
+/// After the proxy reports the client connection closed, a pending link is
+/// kept only this much longer (capture may still be behind).
+const PROXY_UNLINK_GRACE: Duration = Duration::from_secs(5);
+/// Bounds on pending links and held flows.
+const PROXY_PENDING_MAX: usize = 4096;
+/// Loopback legs to a stopped proxy's port stay hidden this long.
+const PROXY_PORT_LINGER: Duration = Duration::from_secs(30);
 
 /// A message for every subscriber of `topic`, already encoded.
 #[derive(Clone, Debug)]
@@ -86,6 +98,104 @@ pub enum HubReq {
         active: bool,
         upstreams: Vec<SocketAddr>,
     },
+    /// The TLS inspection proxy listens on this loopback port (`None`:
+    /// stopped). Loopback legs to it are hidden; netsecd's own TCP flows
+    /// wait briefly for a [`HubReq::ProxyLink`].
+    ProxyActive {
+        port: Option<u16>,
+    },
+    /// The proxy opened `upstream_local → upstream_remote` for the client at
+    /// `client_local`: that flow is the client app's, and its TLS info comes
+    /// from the client's own ClientHello (raw handshake message), never
+    /// from netsecd's upstream handshake.
+    ProxyLink {
+        upstream_local: SocketAddr,
+        upstream_remote: SocketAddr,
+        client_local: SocketAddr,
+        app: p::AppRef,
+        client_hello: Option<Vec<u8>>,
+    },
+    /// The proxied client connection closed.
+    ProxyUnlink {
+        client_local: SocketAddr,
+    },
+}
+
+type Tuple = ((IpAddr, u16), (IpAddr, u16));
+
+/// IPv4-mapped IPv6 addresses compare as IPv4; scope and flow info ignored.
+fn canon(ip: IpAddr, port: u16) -> (IpAddr, u16) {
+    let ip = match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        v4 => v4,
+    };
+    (ip, port)
+}
+
+fn tuple(local: (IpAddr, u16), remote: (IpAddr, u16)) -> Tuple {
+    (canon(local.0, local.1), canon(remote.0, remote.1))
+}
+
+/// TLS info of a proxied flow, taken from the client's own ClientHello.
+#[derive(Clone)]
+struct LinkTls {
+    /// `None`: no parsable hello; the flow shows no TLS info rather than
+    /// netsecd's.
+    tls: Option<p::TlsInfo>,
+}
+
+impl LinkTls {
+    fn from_hello(hello: Option<&[u8]>) -> Self {
+        use netsec_core::parse::tls::{parse_client_hello, version_str};
+        let tls = hello.and_then(parse_client_hello).map(|ch| p::TlsInfo {
+            ja4: Some(netsec_core::parse::ja4::ja4(&ch, false)),
+            sni: ch.sni.clone(),
+            alpn: ch.alpn.to_vec(),
+            version: version_str(ch.max_version).map(str::to_owned),
+        });
+        LinkTls { tls }
+    }
+
+    /// Replaces the flow's TLS info and SNI-derived name. `dns_name`: the
+    /// capture's DNS name for the remote, used when the client sent no SNI.
+    fn apply(&self, f: &mut p::Flow, dns_name: Option<&str>) {
+        f.tls = self.tls.clone();
+        match self.tls.as_ref().and_then(|t| t.sni.clone()) {
+            Some(sni) => {
+                f.remote_name = p::RemoteName {
+                    name: Some(sni),
+                    source: p::NameSource::Sni,
+                }
+            }
+            None if f.remote_name.source == p::NameSource::Sni => {
+                f.remote_name = match dns_name {
+                    Some(d) => p::RemoteName {
+                        name: Some(d.to_owned()),
+                        source: p::NameSource::Dns,
+                    },
+                    None => p::RemoteName {
+                        name: None,
+                        source: p::NameSource::None,
+                    },
+                }
+            }
+            None => {}
+        }
+    }
+}
+
+struct PendingLink {
+    app: p::AppRef,
+    tls: LinkTls,
+    client_local: (IpAddr, u16),
+    expires: Instant,
+}
+
+/// A netsecd-owned flow waiting for its proxy link.
+struct Held {
+    until: Instant,
+    /// What attribution found (netsecd), used if no link arrives.
+    app: Option<p::AppRef>,
 }
 
 /// Values remembered for [`RESOLVER_WINDOW_MS`]; the newest value per key wins.
@@ -171,6 +281,9 @@ struct FlowEntry {
     matched: Vec<u64>,
     /// `seq` of the resolver answer that led to this flow, until its app is known.
     dns_seq: Option<u64>,
+    tuple: Tuple,
+    /// Set for an upstream leg of the TLS inspection proxy.
+    link_tls: Option<LinkTls>,
 }
 
 struct AppAgg {
@@ -259,6 +372,16 @@ pub struct Hub {
     resolver_queries: Recent<(String, String)>,
     /// Addresses in recent resolver answers → seq.
     resolver_answers: Recent<IpAddr>,
+    /// This process; its flows can be proxy upstream legs.
+    own_pid: i32,
+    proxy_port: Option<u16>,
+    /// A stopped proxy's port, hidden until the instant.
+    proxy_port_linger: Option<(u16, Instant)>,
+    /// Links whose upstream flow has not been captured yet.
+    pending_links: HashMap<Tuple, PendingLink>,
+    held: HashMap<u64, Held>,
+    /// Flow ids by (local, remote).
+    by_tuple: HashMap<Tuple, u64>,
 }
 
 fn now_ms() -> i64 {
@@ -313,6 +436,12 @@ impl Hub {
             resolver_upstreams: Vec::new(),
             resolver_queries: Recent::new(),
             resolver_answers: Recent::new(),
+            own_pid: i32::try_from(std::process::id()).unwrap_or(-1),
+            proxy_port: None,
+            proxy_port_linger: None,
+            pending_links: HashMap::new(),
+            held: HashMap::new(),
+            by_tuple: HashMap::new(),
         };
         hub.send_policy();
         (
@@ -410,13 +539,34 @@ impl Hub {
         );
     }
 
+    /// A loopback connection to the TLS inspection proxy's listener: the
+    /// client's side of a proxied connection, never shown.
+    fn is_proxy_leg(&self, v: &FlowView) -> bool {
+        if v.kind != L4Kind::Tcp || !v.local.0.is_loopback() || !v.remote.0.is_loopback() {
+            return false;
+        }
+        let hit = |port: u16| v.local.1 == port || v.remote.1 == port;
+        self.proxy_port.is_some_and(hit)
+            || self
+                .proxy_port_linger
+                .is_some_and(|(port, until)| Instant::now() < until && hit(port))
+    }
+
     fn apply_view(&mut self, v: &FlowView) {
         let id = v.id;
         let is_new = !self.flows.contains_key(&id);
+        if is_new && self.is_proxy_leg(v) {
+            return;
+        }
         let existing_app = self.flows.get(&id).and_then(|e| e.flow.app.clone());
-        let flow = convert::flow(v, &self.names, existing_app);
+        let mut flow = convert::flow(v, &self.names, existing_app);
+        if let Some(lt) = self.flows.get(&id).and_then(|e| e.link_tls.as_ref()) {
+            lt.apply(&mut flow, v.dns_name.as_deref());
+        }
         if is_new {
             let dns_seq = self.resolver_answers.get(&v.remote.0, now_ms());
+            let t = tuple(v.local, v.remote);
+            self.by_tuple.insert(t, id);
             self.flows.insert(
                 id,
                 FlowEntry {
@@ -428,8 +578,19 @@ impl Hub {
                     rule_sig: None,
                     matched: Vec::new(),
                     dns_seq,
+                    tuple: t,
+                    link_tls: None,
                 },
             );
+            if let Some(pl) = self.pending_links.remove(&t) {
+                // The proxy already said whose connection this is.
+                self.apply_link(id, pl.app, pl.tls, v.dns_name.as_deref());
+                if v.state == netsec_core::flow::FlowState::Closed {
+                    self.mark_closed(id);
+                }
+                self.credit(id);
+                return;
+            }
             let proto = match v.kind {
                 L4Kind::Tcp => Some(SockProto::Tcp),
                 L4Kind::Udp => Some(SockProto::Udp),
@@ -467,6 +628,173 @@ impl Hub {
         self.credit(id);
     }
 
+    // ------------------------------------------------------------ TLS inspection proxy
+
+    /// Attribution result. While the proxy runs, a TCP flow attributed to
+    /// netsecd itself may be a proxy upstream leg: it waits for its link (or
+    /// [`PROXY_LINK_TTL`]) so rules never see it as netsecd's first.
+    fn on_attrib(&mut self, r: AttribRes) {
+        let hold = self.proxy_port.is_some()
+            && r.app.as_ref().is_some_and(|a| a.pid == self.own_pid)
+            && self.held.len() < PROXY_PENDING_MAX
+            && self.flows.get(&r.flow_id).is_some_and(|e| {
+                e.app_key.is_none() && e.flow.proto == p::L4Proto::Tcp && e.link_tls.is_none()
+            });
+        if hold {
+            self.held.insert(
+                r.flow_id,
+                Held {
+                    until: Instant::now() + PROXY_LINK_TTL,
+                    app: r.app,
+                },
+            );
+            return;
+        }
+        self.assign_app(r.flow_id, r.app);
+        self.evaluate(r.flow_id, now_ms());
+    }
+
+    fn on_proxy_active(&mut self, port: Option<u16>) {
+        if port.is_none()
+            && let Some(old) = self.proxy_port
+        {
+            self.proxy_port_linger = Some((old, Instant::now() + PROXY_PORT_LINGER));
+        }
+        self.proxy_port = port;
+        if port.is_none() {
+            self.release_held(true);
+        }
+    }
+
+    fn on_proxy_link(
+        &mut self,
+        upstream_local: SocketAddr,
+        upstream_remote: SocketAddr,
+        client_local: SocketAddr,
+        app: p::AppRef,
+        client_hello: Option<Vec<u8>>,
+    ) {
+        let t = tuple(
+            (upstream_local.ip(), upstream_local.port()),
+            (upstream_remote.ip(), upstream_remote.port()),
+        );
+        let tls = LinkTls::from_hello(client_hello.as_deref());
+        if let Some(&id) = self.by_tuple.get(&t)
+            && self.flows.contains_key(&id)
+        {
+            self.apply_link(id, app, tls, None);
+            return;
+        }
+        if self.pending_links.len() >= PROXY_PENDING_MAX {
+            let now = Instant::now();
+            self.pending_links.retain(|_, l| l.expires > now);
+            if self.pending_links.len() >= PROXY_PENDING_MAX
+                && let Some(oldest) = self
+                    .pending_links
+                    .iter()
+                    .min_by_key(|(_, l)| l.expires)
+                    .map(|(k, _)| *k)
+            {
+                self.pending_links.remove(&oldest);
+            }
+        }
+        self.pending_links.insert(
+            t,
+            PendingLink {
+                app,
+                tls,
+                client_local: canon(client_local.ip(), client_local.port()),
+                expires: Instant::now() + PROXY_LINK_TTL,
+            },
+        );
+    }
+
+    fn on_proxy_unlink(&mut self, client_local: SocketAddr) {
+        let c = canon(client_local.ip(), client_local.port());
+        let soon = Instant::now() + PROXY_UNLINK_GRACE;
+        for l in self.pending_links.values_mut() {
+            if l.client_local == c && l.expires > soon {
+                l.expires = soon;
+            }
+        }
+    }
+
+    /// Makes flow `id` the client app's, with the client's TLS info, and runs
+    /// the rules on it.
+    fn apply_link(&mut self, id: u64, app: p::AppRef, tls: LinkTls, dns_name: Option<&str>) {
+        self.held.remove(&id);
+        let Some(e) = self.flows.get_mut(&id) else {
+            return;
+        };
+        tls.apply(&mut e.flow, dns_name);
+        e.link_tls = Some(tls);
+        let new_key = convert::app_key(&app);
+        match e.app_key.clone() {
+            None => self.assign_app(id, Some(app)),
+            Some(old) if old == new_key => {
+                e.flow.app = Some(app);
+                self.reattributed.push(id);
+            }
+            Some(old) => {
+                self.unassign_app(id, &old);
+                self.assign_app(id, Some(app));
+            }
+        }
+        self.evaluate(id, now_ms());
+    }
+
+    /// Takes flow `id` (attributed to `key`) back out of that app's totals.
+    fn unassign_app(&mut self, id: u64, key: &str) {
+        let Some(e) = self.flows.get_mut(&id) else {
+            return;
+        };
+        let (cin, cout, active) = (e.credited_in, e.credited_out, e.closed_at.is_none());
+        e.app_key = None;
+        e.credited_in = 0;
+        e.credited_out = 0;
+        if let Some(a) = self.apps.get_mut(key) {
+            a.bytes_in = a.bytes_in.saturating_sub(cin);
+            a.bytes_out = a.bytes_out.saturating_sub(cout);
+            a.flows_total = a.flows_total.saturating_sub(1);
+            if active {
+                a.flows_active = a.flows_active.saturating_sub(1);
+            }
+            self.apps_dirty.insert(key.to_owned());
+        }
+    }
+
+    /// Gives held flows the app attribution found: all of them (`all`), or
+    /// those whose wait is over.
+    fn release_held(&mut self, all: bool) {
+        let now = Instant::now();
+        let due: Vec<u64> = self
+            .held
+            .iter()
+            .filter(|(_, h)| all || h.until <= now)
+            .map(|(id, _)| *id)
+            .collect();
+        let ms = now_ms();
+        for id in due {
+            if let Some(h) = self.held.remove(&id) {
+                self.assign_app(id, h.app);
+                self.evaluate(id, ms);
+            }
+        }
+    }
+
+    /// Expires pending links and held flows (called every second).
+    fn expire_proxy(&mut self) {
+        let now = Instant::now();
+        self.pending_links.retain(|_, l| l.expires > now);
+        self.release_held(false);
+        if self
+            .proxy_port_linger
+            .is_some_and(|(_, until)| now >= until)
+        {
+            self.proxy_port_linger = None;
+        }
+    }
+
     fn mark_closed(&mut self, id: u64) {
         let Some(e) = self.flows.get_mut(&id) else {
             return;
@@ -498,12 +826,18 @@ impl Hub {
         }
         // Drop flows that have been closed for a while.
         let now = Instant::now();
+        let by_tuple = &mut self.by_tuple;
+        let held = &mut self.held;
         self.flows.retain(|id, e| {
             let keep = e
                 .closed_at
                 .is_none_or(|t| now.duration_since(t) < CLOSED_VISIBLE);
             if !keep {
                 removed.push(*id);
+                if by_tuple.get(&e.tuple) == Some(id) {
+                    by_tuple.remove(&e.tuple);
+                }
+                held.remove(id);
             }
             keep
         });
@@ -1093,6 +1427,21 @@ impl Hub {
                 self.resolver_active = active;
                 self.resolver_upstreams = upstreams;
             }
+            HubReq::ProxyActive { port } => self.on_proxy_active(port),
+            HubReq::ProxyLink {
+                upstream_local,
+                upstream_remote,
+                client_local,
+                app,
+                client_hello,
+            } => self.on_proxy_link(
+                upstream_local,
+                upstream_remote,
+                client_local,
+                app,
+                client_hello,
+            ),
+            HubReq::ProxyUnlink { client_local } => self.on_proxy_unlink(client_local),
         }
     }
 
@@ -1124,13 +1473,11 @@ impl Hub {
                     Some(d) => self.on_delta(d),
                     None => break,
                 },
-                Some(r) = attrib.recv() => {
-                    self.assign_app(r.flow_id, r.app);
-                    self.evaluate(r.flow_id, now_ms());
-                }
+                Some(r) = attrib.recv() => self.on_attrib(r),
                 Some(r) = reqs.recv() => self.on_request(r),
                 Some(()) = enforce_changed.recv() => self.on_enforce_changed(),
                 _ = apps_tick.tick() => {
+                    self.expire_proxy();
                     self.publish_apps();
                     self.flush_rules();
                 }
@@ -1691,5 +2038,314 @@ mod tests {
             .map(|e| e.query)
             .collect();
         assert_eq!(names, vec!["n4.example", "n3.example", "n2.example"]);
+    }
+
+    // ------------------------------------------------------------ TLS inspection proxy
+
+    /// A real ClientHello handshake message (no record header) from rustls.
+    fn rustls_hello(sni: &str) -> Vec<u8> {
+        use netsec_core::parse::tls::{Extract, extract_handshake};
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let mut cfg = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
+        cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+        let name = rustls::pki_types::ServerName::try_from(sni.to_string()).unwrap();
+        let mut conn = rustls::ClientConnection::new(Arc::new(cfg), name).unwrap();
+        let mut rec = Vec::new();
+        conn.write_tls(&mut rec).unwrap();
+        match extract_handshake(&rec) {
+            Extract::Done(m) => m.into_owned(),
+            _ => panic!("no ClientHello"),
+        }
+    }
+
+    fn client_app() -> p::AppRef {
+        p::AppRef {
+            name: "Client App".into(),
+            pid: 4242,
+            exe_path: Some("/Applications/Client.app/Contents/MacOS/Client".into()),
+            ..convert::unknown_app()
+        }
+    }
+
+    fn netsecd_app(pid: i32) -> p::AppRef {
+        p::AppRef {
+            name: "netsecd".into(),
+            pid,
+            exe_path: Some("/usr/local/sbin/netsecd".into()),
+            ..convert::unknown_app()
+        }
+    }
+
+    const UP_LOCAL: &str = "192.168.1.2:61000";
+    const UP_REMOTE: &str = "93.184.216.34:443";
+    const CLIENT_LOCAL: &str = "127.0.0.1:55000";
+
+    /// netsecd's own upstream leg as capture sees it, with netsecd's hello.
+    fn upstream_view(id: u64) -> FlowView {
+        let l: SocketAddr = UP_LOCAL.parse().unwrap();
+        let r: SocketAddr = UP_REMOTE.parse().unwrap();
+        FlowView {
+            local: (l.ip(), l.port()),
+            remote: (r.ip(), r.port()),
+            sni: Some("upstream.example".into()),
+            ja4: Some("t13d_netsecd_own".into()),
+            alpn: vec!["http/1.1".to_string()].into(),
+            tls_version: Some(0x0304),
+            ..flow_view(id, "93.184.216.34")
+        }
+    }
+
+    fn link(hello: &[u8]) -> HubReq {
+        HubReq::ProxyLink {
+            upstream_local: UP_LOCAL.parse().unwrap(),
+            upstream_remote: UP_REMOTE.parse().unwrap(),
+            client_local: CLIENT_LOCAL.parse().unwrap(),
+            app: client_app(),
+            client_hello: Some(hello.to_vec()),
+        }
+    }
+
+    fn alert_rule(name: &str, m: p::RuleMatch) -> p::RuleSpec {
+        p::RuleSpec {
+            rule_id: None,
+            name: name.into(),
+            enabled: true,
+            action: p::RuleAction::Alert,
+            severity: p::Severity::Low,
+            matcher: m,
+        }
+    }
+
+    fn get_flows(hub: &mut Hub) -> Vec<p::Flow> {
+        let (tx, mut rx) = oneshot::channel();
+        hub.on_request(HubReq::Flows {
+            filter: None,
+            limit: 1000,
+            reply: tx,
+        });
+        rx.try_recv().unwrap()
+    }
+
+    fn rule_alerts(hub: &Hub, rule_id: u64) -> usize {
+        hub.alerts
+            .list(100, None)
+            .iter()
+            .filter(|a| a.rule_id == Some(rule_id))
+            .count()
+    }
+
+    #[test]
+    fn proxy_link_relabels_flow_and_tls() {
+        let hello = rustls_hello("client.example");
+        let ch = netsec_core::parse::tls::parse_client_hello(&hello).unwrap();
+        let client_ja4 = netsec_core::parse::ja4::ja4(&ch, false);
+        assert_ne!(client_ja4, "t13d_netsecd_own");
+
+        for link_first in [true, false] {
+            let mut t = test_hub(p::EnforcementState::Idle, 100);
+            t.hub.own_pid = 777;
+            let by_ja4 = save_rule(
+                &mut t.hub,
+                alert_rule(
+                    "client fingerprint",
+                    p::RuleMatch {
+                        app: Some("Client App".into()),
+                        ja4: Some(client_ja4.clone()),
+                        ..Default::default()
+                    },
+                ),
+            )
+            .rule_id;
+            let as_netsecd = save_rule(
+                &mut t.hub,
+                alert_rule(
+                    "netsecd",
+                    p::RuleMatch {
+                        app: Some("netsecd".into()),
+                        ..Default::default()
+                    },
+                ),
+            )
+            .rule_id;
+            let own_hello = save_rule(
+                &mut t.hub,
+                alert_rule(
+                    "netsecd hello",
+                    p::RuleMatch {
+                        ja4: Some("t13d_netsecd_own".into()),
+                        ..Default::default()
+                    },
+                ),
+            )
+            .rule_id;
+            t.hub.on_request(HubReq::ProxyActive { port: Some(8443) });
+            if link_first {
+                t.hub.on_request(link(&hello));
+                t.hub.on_delta(delta(vec![upstream_view(1)]));
+            } else {
+                t.hub.on_delta(delta(vec![upstream_view(1)]));
+                // Attribution finds netsecd's own socket: held, not shown as netsecd.
+                t.hub.on_attrib(AttribRes {
+                    flow_id: 1,
+                    app: Some(netsecd_app(777)),
+                });
+                let f = &get_flows(&mut t.hub)[0];
+                assert!(f.app.is_none(), "held flow shown as {:?}", f.app);
+                assert_eq!(rule_alerts(&t.hub, as_netsecd), 0);
+                t.hub.on_request(link(&hello));
+            }
+            // A later capture update with netsecd's hello does not undo it.
+            t.hub.on_delta(delta(vec![upstream_view(1)]));
+            // Attribution arriving late does not undo it either.
+            t.hub.on_attrib(AttribRes {
+                flow_id: 1,
+                app: Some(netsecd_app(777)),
+            });
+            let flows = get_flows(&mut t.hub);
+            assert_eq!(flows.len(), 1);
+            let f = &flows[0];
+            assert_eq!(
+                f.app.as_ref().unwrap().name,
+                "Client App",
+                "link_first={link_first}"
+            );
+            let tls = f.tls.as_ref().unwrap();
+            assert_eq!(tls.ja4.as_deref(), Some(client_ja4.as_str()));
+            assert_eq!(tls.sni.as_deref(), Some("client.example"));
+            assert_eq!(tls.alpn, vec!["h2".to_string(), "http/1.1".to_string()]);
+            assert_eq!(tls.version.as_deref(), Some("1.3"));
+            assert_eq!(f.remote_name.name.as_deref(), Some("client.example"));
+            // Rules saw the client app and the client's JA4, never netsecd's.
+            assert_eq!(rule_alerts(&t.hub, by_ja4), 1, "link_first={link_first}");
+            assert_eq!(rule_alerts(&t.hub, as_netsecd), 0);
+            assert_eq!(rule_alerts(&t.hub, own_hello), 0);
+            let key = convert::app_key(&client_app());
+            assert_eq!(t.hub.flows[&1].app_key.as_deref(), Some(key.as_str()));
+            assert!(t.hub.apps.contains_key(&key));
+            assert!(!t.hub.apps.contains_key("/usr/local/sbin/netsecd"));
+        }
+    }
+
+    #[test]
+    fn link_relabels_flow_already_attributed_to_netsecd() {
+        let hello = rustls_hello("client.example");
+        let mut t = test_hub(p::EnforcementState::Idle, 100);
+        t.hub.own_pid = 777;
+        // Proxy not active yet when attribution came back: assigned at once.
+        t.hub.on_delta(delta(vec![upstream_view(1)]));
+        t.hub.on_attrib(AttribRes {
+            flow_id: 1,
+            app: Some(netsecd_app(777)),
+        });
+        assert_eq!(
+            get_flows(&mut t.hub)[0].app.as_ref().unwrap().name,
+            "netsecd"
+        );
+        t.hub.on_request(link(&hello));
+        let f = &get_flows(&mut t.hub)[0];
+        assert_eq!(f.app.as_ref().unwrap().name, "Client App");
+        let netsecd = &t.hub.apps["/usr/local/sbin/netsecd"];
+        assert_eq!((netsecd.flows_total, netsecd.flows_active), (0, 0));
+    }
+
+    #[test]
+    fn held_flow_released_without_link() {
+        let mut t = test_hub(p::EnforcementState::Idle, 100);
+        t.hub.own_pid = 777;
+        t.hub.on_request(HubReq::ProxyActive { port: Some(8443) });
+        t.hub.on_delta(delta(vec![upstream_view(1)]));
+        t.hub.on_attrib(AttribRes {
+            flow_id: 1,
+            app: Some(netsecd_app(777)),
+        });
+        assert!(get_flows(&mut t.hub)[0].app.is_none());
+        t.hub.held.get_mut(&1).unwrap().until = Instant::now();
+        t.hub.expire_proxy();
+        assert_eq!(
+            get_flows(&mut t.hub)[0].app.as_ref().unwrap().name,
+            "netsecd"
+        );
+        // Other apps' flows are never held.
+        t.hub.on_delta(delta(vec![flow_view(2, "93.184.216.35")]));
+        t.hub.on_attrib(AttribRes {
+            flow_id: 2,
+            app: Some(safari()),
+        });
+        let flows = get_flows(&mut t.hub);
+        let f2 = flows.iter().find(|f| f.id == 2).unwrap();
+        assert_eq!(f2.app.as_ref().unwrap().name, "Safari");
+    }
+
+    #[test]
+    fn pending_links_are_bounded_and_expire() {
+        let mut t = test_hub(p::EnforcementState::Idle, 100);
+        for i in 0..(PROXY_PENDING_MAX + 10) {
+            t.hub.on_request(HubReq::ProxyLink {
+                upstream_local: SocketAddr::from(([192, 168, 1, 2], (i % 60000) as u16 + 1)),
+                upstream_remote: SocketAddr::from(([10, 0, (i / 60000) as u8, 1], 443)),
+                client_local: CLIENT_LOCAL.parse().unwrap(),
+                app: client_app(),
+                client_hello: None,
+            });
+        }
+        assert!(t.hub.pending_links.len() <= PROXY_PENDING_MAX);
+        t.hub.on_request(HubReq::ProxyUnlink {
+            client_local: CLIENT_LOCAL.parse().unwrap(),
+        });
+        assert!(
+            t.hub
+                .pending_links
+                .values()
+                .all(|l| l.expires <= Instant::now() + PROXY_UNLINK_GRACE)
+        );
+        for l in t.hub.pending_links.values_mut() {
+            l.expires = Instant::now();
+        }
+        t.hub.expire_proxy();
+        assert!(t.hub.pending_links.is_empty());
+    }
+
+    #[test]
+    fn loopback_proxy_leg_hidden() {
+        let mut t = test_hub(p::EnforcementState::Idle, 100);
+        t.hub.on_request(HubReq::ProxyActive { port: Some(8443) });
+        let leg = |id: u64, local: &str, remote: &str| {
+            let l: SocketAddr = local.parse().unwrap();
+            let r: SocketAddr = remote.parse().unwrap();
+            FlowView {
+                local: (l.ip(), l.port()),
+                remote: (r.ip(), r.port()),
+                ..flow_view(id, "127.0.0.1")
+            }
+        };
+        t.hub.on_delta(delta(vec![
+            leg(1, "127.0.0.1:55000", "127.0.0.1:8443"),
+            leg(2, "127.0.0.1:8443", "127.0.0.1:55001"),
+            leg(3, "[::1]:55002", "[::1]:8443"),
+            // Not the proxy: shown.
+            leg(4, "127.0.0.1:55003", "127.0.0.1:53"),
+        ]));
+        let ids: Vec<u64> = get_flows(&mut t.hub).iter().map(|f| f.id).collect();
+        assert_eq!(ids, vec![4]);
+        let mut pushed = Vec::new();
+        while let Ok(ev) = t.events.try_recv() {
+            if ev.topic != Topic::Flows {
+                continue;
+            }
+            if let ServerMessage::FlowsDelta(d) = serde_json::from_slice(&ev.payload).unwrap() {
+                pushed.extend(d.upserts.iter().map(|f| f.id));
+            }
+        }
+        assert_eq!(pushed, vec![4]);
+        // After the proxy stops, closing legs stay hidden for a while.
+        t.hub.on_request(HubReq::ProxyActive { port: None });
+        t.hub
+            .on_delta(delta(vec![leg(5, "127.0.0.1:55004", "127.0.0.1:8443")]));
+        assert!(get_flows(&mut t.hub).iter().all(|f| f.id != 5));
     }
 }
