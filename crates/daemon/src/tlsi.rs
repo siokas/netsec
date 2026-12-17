@@ -36,6 +36,7 @@ use tokio_util::sync::CancellationToken;
 /// Re-check of an existing proxy and of our entry while inspection is wanted.
 pub const NET_POLL: Duration = Duration::from_secs(10);
 const LEAF_CACHE: usize = 1024;
+/// Idle timeout of intercepted relays only; tunnels have none (TCP keepalive).
 const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const EVENT_QUEUE: usize = 1024;
 const CERT_ERRORS_MAX: usize = 50;
@@ -250,6 +251,7 @@ impl ClientResolver for ProcClientResolver {
         let uid = netsec_procmap::uid_of(pid)?;
         let app_keys = netsec_procmap::app_keys_for(&mut st.pm, pid);
         let info = st.pm.app_info(pid, "unknown");
+        let app_names = key_names(&mut st.pm, pid, &app_keys, &info);
         let app = convert::app(&info);
         let app_key = app_keys
             .first()
@@ -268,8 +270,52 @@ impl ClientResolver for ProcClientResolver {
             app_key,
             app_keys,
             app_name: info.name,
+            app_names,
         })
     }
+}
+
+/// Display names parallel to `keys` (from `app_keys_for`: own key, then the
+/// responsible process's, then the outermost bundle's): the own process's
+/// name, the responsible process's name when its key matches, else the
+/// bundle's name (`Foo` for `/Applications/Foo.app`), else the key's last
+/// path component.
+fn key_names(
+    pm: &mut ProcMap,
+    pid: i32,
+    keys: &[String],
+    own: &netsec_procmap::AppInfo,
+) -> Vec<String> {
+    let own_key = netsec_procmap::app_key(own);
+    let responsible = netsec_procmap::responsible_pid(pid)
+        .filter(|r| *r != pid)
+        .map(|r| pm.app_info(r, "unknown"));
+    let bundle = own
+        .exe_path
+        .as_deref()
+        .and_then(netsec_procmap::outermost_bundle);
+    keys.iter()
+        .map(|k| {
+            if *k == own_key {
+                return own.name.clone();
+            }
+            if let Some(r) = &responsible
+                && netsec_procmap::app_key(r) == *k
+            {
+                return r.name.clone();
+            }
+            if let Some(b) = &bundle {
+                return bundle_name(b);
+            }
+            bundle_name(k)
+        })
+        .collect()
+}
+
+/// `/Applications/Foo.app` → `Foo`; a key that is not a path is kept.
+fn bundle_name(path: &str) -> String {
+    let last = path.rsplit('/').find(|c| !c.is_empty()).unwrap_or(path);
+    last.strip_suffix(".app").unwrap_or(last).to_string()
 }
 
 impl AppResolver for ProcClientResolver {
@@ -825,6 +871,7 @@ impl Actor {
             pins: self.pins.clone(),
             tls_failed: self.tls_failed.clone(),
             max_conns: self.cfg.max_conns,
+            max_tunnels: self.cfg.max_tunnels,
             idle_timeout: IDLE_TIMEOUT,
             dropped_events: self.dropped.clone(),
         };
@@ -1303,7 +1350,8 @@ mod tests {
             uid: UID,
             app_key: "com.test.client.helper".into(),
             app_keys: vec!["com.test.client.helper".into(), APP.into()],
-            app_name: "Client".into(),
+            app_name: "Client Helper".into(),
+            app_names: vec!["Client Helper".into(), "Client".into()],
         }
     }
 
@@ -2294,6 +2342,9 @@ mod tests {
         }
         assert_eq!(items.len(), 1, "no exchange recorded");
         assert_eq!(items[0].target, "/private/PATH-SECRET-ABC?q=QUERY-SECRET");
+        // Recorded under the selected app (the helper key differs), named after it.
+        assert_eq!(items[0].app_key, APP);
+        assert_eq!(items[0].app_name, "Client");
         let m = t
             .handle
             .call(ClientMessage::RevealHeader(p::RevealHeader {
@@ -2323,6 +2374,14 @@ mod tests {
         }
     }
 
+    #[test]
+    fn bundle_names() {
+        assert_eq!(bundle_name("/Applications/Safari.app"), "Safari");
+        assert_eq!(bundle_name("/Applications/Foo Bar.app/"), "Foo Bar");
+        assert_eq!(bundle_name("/usr/bin/curl"), "curl");
+        assert_eq!(bundle_name("com.apple.Safari"), "com.apple.Safari");
+    }
+
     /// The real resolver finds this test process behind a loopback connection.
     #[test]
     fn proc_resolver_finds_own_process() {
@@ -2339,6 +2398,8 @@ mod tests {
         assert_eq!(info.pid, i32::try_from(std::process::id()).unwrap());
         assert!(!info.app_keys.is_empty());
         assert_eq!(info.app_key, info.app_keys[0]);
+        assert_eq!(info.app_names.len(), info.app_keys.len());
+        assert_eq!(info.app_names[0], info.app_name);
         assert_eq!(r.app_ref(info.pid).unwrap().pid, info.pid);
     }
 }

@@ -21,8 +21,8 @@ use rustls::pki_types::ServerName;
 use rustls::server::{ClientHello, NoServerSessionStorage, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Semaphore, mpsc, watch};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
@@ -31,7 +31,7 @@ use tracing::{debug, warn};
 
 use crate::decide::{
     ClientInfo, ClientResolver, Decision, PinSet, Policy, TunnelReason, decide, decide_pre,
-    norm_host,
+    norm_host, still_intercepts,
 };
 use crate::upstream::ring_provider;
 use crate::{Exchange, Http1Observer, LeafCache, TlsiError, UpstreamTls};
@@ -43,6 +43,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const EVENT_TIMEOUT: Duration = Duration::from_secs(1);
 const RELAY_BUF: usize = 16 * 1024;
+const LISTEN_BACKLOG: u32 = 1024;
 /// A second bare EOF/reset during our handshake within this window pins.
 const EOF_STRIKE_WINDOW: Duration = Duration::from_secs(5 * 60);
 const STRIKE_CAP: usize = 4096;
@@ -102,7 +103,15 @@ pub struct ProxyDeps {
     pub pins: Arc<PinSet>,
     /// Pairs whose upstream TLS handshake failed (not on certificates).
     pub tls_failed: Arc<PinSet>,
+    /// Intercepted connections at once. A connection that would be
+    /// intercepted beyond this is tunnelled instead (never dropped).
     pub max_conns: usize,
+    /// Every other connection at once: tunnelled ones and those still
+    /// reading their request head or ClientHello. Beyond this, new
+    /// connections are closed.
+    pub max_tunnels: usize,
+    /// Idle timeout of intercepted relays only. Tunnelled relays have none
+    /// (TCP keepalive on both legs reclaims dead peers).
     pub idle_timeout: Duration,
     /// Events dropped because the channel was full (exchanges) or stuck.
     pub dropped_events: Arc<AtomicU64>,
@@ -129,6 +138,8 @@ impl Proxy {
     /// Binds every address; only `127.0.0.1` and `::1` are accepted. A port of
     /// 0 after the first bound address reuses that address's port. An IPv6
     /// address that fails to bind is tolerated when something else bound.
+    /// `SO_REUSEADDR` is off, so a port already in use (on that address or a
+    /// wildcard) fails; `SO_KEEPALIVE` is on and accepted sockets inherit it.
     pub async fn bind(addrs: &[SocketAddr]) -> Result<Proxy, TlsiError> {
         if addrs.is_empty() {
             return Err(TlsiError::Io(io::Error::new(
@@ -149,7 +160,7 @@ impl Proxy {
             if a.port() == 0 && port != 0 {
                 a.set_port(port);
             }
-            match TcpListener::bind(a).await {
+            match listen_on(a) {
                 Ok(l) => {
                     if port == 0 {
                         port = l.local_addr()?.port();
@@ -210,10 +221,11 @@ impl Proxy {
             pins: deps.pins,
             tls_failed: deps.tls_failed,
             idle: deps.idle_timeout,
+            tunnels: Arc::new(Semaphore::new(deps.max_tunnels.max(1))),
+            intercepts: Arc::new(Semaphore::new(deps.max_conns.max(1))),
             dropped: deps.dropped_events,
             events,
         });
-        let sem = Arc::new(Semaphore::new(deps.max_conns.max(1)));
         let mut tasks = JoinSet::new();
         loop {
             let accepted = tokio::select! {
@@ -229,7 +241,7 @@ impl Proxy {
                     continue;
                 }
             };
-            let Ok(permit) = sem.clone().try_acquire_owned() else {
+            let Ok(permit) = sh.tunnels.clone().try_acquire_owned() else {
                 debug!(%peer, "tlsi: connection limit reached, closing");
                 drop(stream);
                 continue;
@@ -238,16 +250,28 @@ impl Proxy {
             let sh = sh.clone();
             let child = cancel.child_token();
             tasks.spawn(async move {
-                let _permit = permit;
+                let slot = Slot(permit);
                 tokio::select! {
                     _ = child.cancelled() => {}
-                    _ = serve(&sh, stream, peer, pol) => {}
+                    _ = serve(&sh, stream, peer, pol, slot) => {}
                 }
             });
         }
         drop(listeners);
         while tasks.join_next().await.is_some() {}
     }
+}
+
+fn listen_on(a: SocketAddr) -> io::Result<TcpListener> {
+    let s = if a.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    s.set_reuseaddr(false)?;
+    s.set_keepalive(true)?;
+    s.bind(a)?;
+    s.listen(LISTEN_BACKLOG)
 }
 
 fn poll_accept_any(
@@ -300,9 +324,40 @@ struct Shared {
     upstream: Arc<rustls::ClientConfig>,
     pins: Arc<PinSet>,
     tls_failed: Arc<PinSet>,
+    /// Idle timeout of intercepted relays.
     idle: Duration,
+    /// `max_tunnels`: taken at accept, kept by tunnelled connections.
+    tunnels: Arc<Semaphore>,
+    /// `max_conns`: taken in exchange for the accept slot when intercepting.
+    intercepts: Arc<Semaphore>,
     dropped: Arc<AtomicU64>,
     events: mpsc::Sender<ProxyEvent>,
+}
+
+/// The connection-limit slot a connection holds: a tunnel slot from accept
+/// until it is intercepted, then an intercept slot.
+struct Slot(OwnedSemaphorePermit);
+
+impl Slot {
+    /// Swaps the tunnel slot for an intercept slot; false (slot unchanged)
+    /// when `max_conns` intercepted connections are open.
+    fn take_intercept(&mut self, sh: &Shared) -> bool {
+        match sh.intercepts.clone().try_acquire_owned() {
+            Ok(p) => {
+                self.0 = p;
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    /// Back to a tunnel slot when one is free (intercept fell back to a
+    /// tunnel); otherwise keeps the intercept slot.
+    fn back_to_tunnel(&mut self, sh: &Shared) {
+        if let Ok(p) = sh.tunnels.clone().try_acquire_owned() {
+            self.0 = p;
+        }
+    }
 }
 
 impl Shared {
@@ -547,10 +602,21 @@ async fn resolve_checked(sh: &Shared, host: &str, port: u16) -> Result<Vec<Socke
     Ok(addrs)
 }
 
+/// Connects with `SO_KEEPALIVE` on (tunnels have no idle timeout).
+async fn connect_one(a: SocketAddr) -> io::Result<TcpStream> {
+    let s = if a.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    s.set_keepalive(true)?;
+    s.connect(a).await
+}
+
 async fn connect_addrs(addrs: &[SocketAddr]) -> Option<TcpStream> {
     let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
     for a in addrs {
-        if let Ok(Ok(s)) = tokio::time::timeout_at(deadline, TcpStream::connect(*a)).await {
+        if let Ok(Ok(s)) = tokio::time::timeout_at(deadline, connect_one(*a)).await {
             let _ = s.set_nodelay(true);
             return Some(s);
         }
@@ -591,6 +657,7 @@ async fn serve(
     mut client: TcpStream,
     peer: SocketAddr,
     policy: watch::Receiver<Arc<Policy>>,
+    slot: Slot,
 ) {
     let _ = client.set_nodelay(true);
     let Ok(local) = client.local_addr() else {
@@ -608,6 +675,8 @@ async fn serve(
         let _ = client.write_all(RESP_400).await;
         return;
     };
+    // Blocking pool: under a burst of new connections resolution may queue
+    // (slower decisions), but the relays themselves never wait on it.
     let resolver = sh.resolver.clone();
     let info = tokio::task::spawn_blocking(move || resolver.resolve(peer, local))
         .await
@@ -618,7 +687,7 @@ async fn serve(
             plain_http(sh, client, peer, info, host, port, head, rest).await;
         }
         Request::Connect { host, port } => {
-            connect(sh, client, peer, info, host, port, rest, &policy).await;
+            connect(sh, client, peer, info, host, port, rest, policy, slot).await;
         }
     }
 }
@@ -647,7 +716,7 @@ async fn plain_http(
     if up.write_all(&head).await.is_err() || up.write_all(&rest).await.is_err() {
         return;
     }
-    relay(client, up, sh.idle, |_| {}, |_| {}).await;
+    relay(client, up, None, |_| {}, |_| {}).await;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -674,6 +743,12 @@ async fn emit_connection(
     .await;
 }
 
+/// SNI present and naming another host than the CONNECT line (both compared
+/// normalized: case, trailing dot).
+fn sni_mismatch(sni: Option<&str>, host: &str) -> bool {
+    sni.map(norm_host).as_deref() != Some(norm_host(host).as_str())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn connect(
     sh: &Shared,
@@ -683,7 +758,8 @@ async fn connect(
     host: String,
     port: u16,
     mut buf: Vec<u8>,
-    policy: &watch::Receiver<Arc<Policy>>,
+    mut policy: watch::Receiver<Arc<Policy>>,
+    mut slot: Slot,
 ) {
     let Some((mut up, addrs)) = open_upstream(sh, &mut client, &host, port).await else {
         return;
@@ -718,40 +794,51 @@ async fn connect(
             sh,
             client_local: peer,
         };
-        relay(client, up, sh.idle, |_| {}, |_| {}).await;
+        relay(client, up, None, |_| {}, |_| {}).await;
         return;
     }
 
     // Candidate for interception: hold the hello until the decision is made.
     let hello = read_hello(&mut client, &mut buf).await;
     let parsed = hello.as_deref().and_then(parse_client_hello);
-    let pol = policy.borrow().clone();
-    let decision = match &parsed {
+    // Marks this policy version seen: a later change wakes the intercept path.
+    let pol = policy.borrow_and_update().clone();
+    let mut decision = match &parsed {
         None => Decision::Tunnel(TunnelReason::NoClientHello),
         Some(ch) => {
             let alpn: Vec<Vec<u8>> = ch.alpn.iter().map(|p| p.as_bytes().to_vec()).collect();
             let d = decide(info.as_ref(), &host, &alpn, &pol, &sh.pins, &sh.tls_failed);
             let sni_present = ch.extensions.contains(&0);
-            if d == Decision::Intercept && sni_present && ch.sni.as_deref() != Some(host.as_str()) {
+            if d == Decision::Intercept && sni_present && sni_mismatch(ch.sni.as_deref(), &host) {
                 Decision::Tunnel(TunnelReason::SniMismatch)
             } else {
                 d
             }
         }
     };
-    match (decision, info) {
-        (Decision::Intercept, Some(info)) => {
+    if decision == Decision::Intercept && !slot.take_intercept(sh) {
+        debug!(%host, port, "tlsi: intercept limit reached; tunnelling");
+        decision = Decision::Tunnel(TunnelReason::Busy);
+    }
+    let matched = info.as_ref().and_then(|i| {
+        i.matched_app(&pol)
+            .map(|(k, n)| (k.to_string(), n.to_string()))
+    });
+    match (decision, info, matched) {
+        (Decision::Intercept, Some(info), Some((app_key, app_name))) => {
             let c = Conn {
                 sh,
                 info: &info,
+                app_key: &app_key,
+                app_name: &app_name,
                 host: &host,
                 port,
                 peer,
                 addrs: &addrs,
             };
-            intercept(c, client, up, buf, hello).await;
+            intercept(c, client, up, buf, hello, policy, slot).await;
         }
-        (decision, info) => {
+        (decision, info, _) => {
             debug!(%host, port, ?decision, "tlsi: connection");
             emit_connection(
                 sh,
@@ -769,7 +856,7 @@ async fn connect(
                 client_local: peer,
             };
             if up.write_all(&buf).await.is_ok() {
-                relay(client, up, sh.idle, |_| {}, |_| {}).await;
+                relay(client, up, None, |_| {}, |_| {}).await;
             }
         }
     }
@@ -933,6 +1020,11 @@ fn client_abort(e: &io::Error) -> ClientAbort {
 struct Conn<'a> {
     sh: &'a Shared,
     info: &'a ClientInfo,
+    /// The selected app this connection is inspected for
+    /// ([`ClientInfo::matched_app`]): exchanges, pins and upstream failures
+    /// are recorded under it.
+    app_key: &'a str,
+    app_name: &'a str,
     host: &'a str,
     port: u16,
     peer: SocketAddr,
@@ -962,16 +1054,42 @@ impl Conn<'_> {
     }
 }
 
+/// Resolves once the policy no longer lets this connection be intercepted
+/// (app deselected, host bypassed, uid changed). Checks the current policy
+/// first, then every change. Never resolves once the policy sender is gone
+/// (the proxy is stopping and cancels the connection itself).
+async fn revoked(
+    policy: &mut watch::Receiver<Arc<Policy>>,
+    info: &ClientInfo,
+    key: &str,
+    host: &str,
+) {
+    loop {
+        let ok = still_intercepts(info, key, host, &policy.borrow_and_update());
+        if !ok {
+            return;
+        }
+        if policy.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn intercept(
     c: Conn<'_>,
     client: TcpStream,
     up: TcpStream,
     hello_bytes: Vec<u8>,
     hello: Option<Vec<u8>>,
+    mut policy: watch::Receiver<Arc<Policy>>,
+    mut slot: Slot,
 ) {
     let Conn {
         sh,
         info,
+        app_key,
+        app_name,
         host,
         port,
         peer,
@@ -1001,7 +1119,7 @@ async fn intercept(
             let reason = upstream_cert_reason(&e).unwrap_or_else(|| e.to_string());
             warn!(%host, port, %reason, "tlsi: upstream certificate rejected");
             sh.send(ProxyEvent::UpstreamCertInvalid {
-                app_key: info.app_key.clone(),
+                app_key: app_key.to_string(),
                 host: host.to_string(),
                 reason,
             })
@@ -1016,16 +1134,17 @@ async fn intercept(
                 None => format!("{:?}", e.kind()),
             };
             debug!(%host, port, %reason, "tlsi: upstream TLS failed; tunnelling");
-            let remember = is_tls_incompatible(&e) || sh.upstream_strike(&info.app_key, host);
+            let remember = is_tls_incompatible(&e) || sh.upstream_strike(app_key, host);
             if remember {
-                sh.tls_failed.mark(&info.app_key, host);
+                sh.tls_failed.mark(app_key, host);
                 sh.send(ProxyEvent::UpstreamTlsFailed {
-                    app_key: info.app_key.clone(),
+                    app_key: app_key.to_string(),
                     host: host.to_string(),
                     reason,
                 })
                 .await;
             }
+            slot.back_to_tunnel(sh);
             let Some(mut up) = connect_addrs(c.addrs).await else {
                 return;
             };
@@ -1036,7 +1155,7 @@ async fn intercept(
                 client_local: peer,
             };
             if up.write_all(&hello_bytes).await.is_ok() {
-                relay(client, up, sh.idle, |_| {}, |_| {}).await;
+                relay(client, up, None, |_| {}, |_| {}).await;
             }
             return;
         }
@@ -1056,78 +1175,91 @@ async fn intercept(
         client_local: peer,
     };
 
-    let leaves = sh.leaves.clone();
-    let h = host.to_string();
-    let leaf = match tokio::task::spawn_blocking(move || leaves.get(&h, SystemTime::now())).await {
-        Ok(Ok(l)) => l,
-        _ => {
-            debug!(%host, "tlsi: no leaf for host");
-            return;
-        }
-    };
-    let Ok(cfg) = server_config(leaf) else {
-        return;
-    };
-    let client_tls = match timeout(
-        HANDSHAKE_TIMEOUT,
-        TlsAcceptor::from(cfg).accept(Rewind::new(hello_bytes, client)),
-    )
-    .await
-    {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => {
-            let pin = match client_abort(&e) {
-                ClientAbort::CertAlert => true,
-                ClientAbort::Eof => sh.eof_strike(&info.app_key, host),
-                ClientAbort::Other => false,
+    let work = async {
+        let leaves = sh.leaves.clone();
+        let h = host.to_string();
+        let leaf =
+            match tokio::task::spawn_blocking(move || leaves.get(&h, SystemTime::now())).await {
+                Ok(Ok(l)) => l,
+                _ => {
+                    debug!(%host, "tlsi: no leaf for host");
+                    return;
+                }
             };
-            if pin {
-                debug!(%host, port, "tlsi: client rejected our certificate; pinning");
-                if sh.pins.mark(&info.app_key, host) {
-                    sh.send(ProxyEvent::Pinned {
-                        app_key: info.app_key.clone(),
-                        host: host.to_string(),
-                    })
-                    .await;
-                }
-            } else {
-                debug!(%host, port, kind = ?e.kind(), "tlsi: client handshake failed");
-            }
+        let Ok(cfg) = server_config(leaf) else {
             return;
-        }
-        Err(_) => return,
-    };
-
-    let obs = Mutex::new(Some(Http1Observer::new(host.to_string(), port)));
-    let feed = |f: &dyn Fn(&mut Http1Observer)| {
-        let mut g = obs.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(o) = g.as_mut() else { return };
-        let ok = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            f(o);
-            o.take_completed()
-        }));
-        match ok {
-            Ok(done) => {
-                for mut ex in done {
-                    ex.app_key = info.app_key.clone();
-                    ex.app_name = info.app_name.clone();
-                    ex.pid = info.pid;
-                    sh.try_send(ProxyEvent::Exchange(ex));
+        };
+        let client_tls = match timeout(
+            HANDSHAKE_TIMEOUT,
+            TlsAcceptor::from(cfg).accept(Rewind::new(hello_bytes, client)),
+        )
+        .await
+        {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => {
+                let pin = match client_abort(&e) {
+                    ClientAbort::CertAlert => true,
+                    ClientAbort::Eof => sh.eof_strike(app_key, host),
+                    ClientAbort::Other => false,
+                };
+                if pin {
+                    debug!(%host, port, "tlsi: client rejected our certificate; pinning");
+                    if sh.pins.mark(app_key, host) {
+                        sh.send(ProxyEvent::Pinned {
+                            app_key: app_key.to_string(),
+                            host: host.to_string(),
+                        })
+                        .await;
+                    }
+                } else {
+                    debug!(%host, port, kind = ?e.kind(), "tlsi: client handshake failed");
                 }
+                return;
             }
-            // Never let the parser affect the relay: stop observing.
-            Err(_) => *g = None,
-        }
+            Err(_) => return,
+        };
+
+        let obs = Mutex::new(Some(Http1Observer::new(host.to_string(), port)));
+        let feed = |f: &dyn Fn(&mut Http1Observer)| {
+            let mut g = obs.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(o) = g.as_mut() else { return };
+            let ok = std::panic::catch_unwind(AssertUnwindSafe(|| {
+                f(o);
+                o.take_completed()
+            }));
+            match ok {
+                Ok(done) => {
+                    for mut ex in done {
+                        ex.app_key = app_key.to_string();
+                        ex.app_name = app_name.to_string();
+                        ex.pid = info.pid;
+                        sh.try_send(ProxyEvent::Exchange(ex));
+                    }
+                }
+                // Never let the parser affect the relay: stop observing.
+                Err(_) => *g = None,
+            }
+        };
+        relay(
+            client_tls,
+            up_tls,
+            Some(sh.idle),
+            |b| feed(&|o| o.client_bytes(b, now_ms())),
+            |b| feed(&|o| o.server_bytes(b, now_ms())),
+        )
+        .await;
+        feed(&|o| o.finish(now_ms()));
     };
-    relay(
-        client_tls,
-        up_tls,
-        sh.idle,
-        |b| feed(&|o| o.client_bytes(b, now_ms())),
-        |b| feed(&|o| o.server_bytes(b, now_ms())),
-    )
-    .await;
-    feed(&|o| o.finish(now_ms()));
+    // Deselecting the app or bypassing the host ends decryption at once:
+    // both legs are dropped without close_notify (the client sees an
+    // abrupt close and reconnects; the new connection is tunnelled).
+    tokio::select! {
+        _ = work => {}
+        _ = revoked(&mut policy, info, app_key, host) => {
+            debug!(%host, port, "tlsi: no longer selected or bypassed; closing");
+        }
+    }
+    drop(slot);
 }
 
 // ---------------------------------------------------------------- relay
@@ -1202,12 +1334,16 @@ impl Activity {
 }
 
 /// Reads; fails with `TimedOut` only when neither direction moved for `idle`.
+/// No idle limit when `idle` is `None`.
 async fn read_idle<R: AsyncRead + Unpin>(
     r: &mut R,
     buf: &mut [u8],
-    idle: Duration,
+    idle: Option<Duration>,
     act: &Activity,
 ) -> io::Result<usize> {
+    let Some(idle) = idle else {
+        return r.read(buf).await;
+    };
     loop {
         let since = act.idle_for();
         if since >= idle {
@@ -1219,11 +1355,19 @@ async fn read_idle<R: AsyncRead + Unpin>(
     }
 }
 
+/// `fut` bounded by `idle` when there is one.
+async fn bounded<T>(idle: Option<Duration>, fut: impl Future<Output = T>) -> Option<T> {
+    match idle {
+        Some(d) => timeout(d, fut).await.ok(),
+        None => Some(fut.await),
+    }
+}
+
 async fn pump<R, W, F>(
     mut r: R,
     mut w: W,
     mut observe: F,
-    idle: Duration,
+    idle: Option<Duration>,
     act: &Activity,
     stop: &CancellationToken,
 ) where
@@ -1253,22 +1397,23 @@ async fn pump<R, W, F>(
         observe(&buf[..n]);
         let wr = tokio::select! {
             _ = stop.cancelled() => return,
-            r = timeout(idle, w.write_all(&buf[..n])) => r,
+            r = bounded(idle, w.write_all(&buf[..n])) => r,
         };
-        if !matches!(wr, Ok(Ok(()))) {
+        if !matches!(wr, Some(Ok(()))) {
             stop.cancel();
             return;
         }
     }
     tokio::select! {
         _ = stop.cancelled() => {}
-        _ = timeout(idle, w.shutdown()) => {}
+        _ = bounded(idle, w.shutdown()) => {}
     }
 }
 
-/// Bidirectional relay with half-close and a shared idle timeout. `a_to_b`
-/// and `b_to_a` see copies of each chunk before it is forwarded.
-async fn relay<A, B, FA, FB>(a: A, b: B, idle: Duration, a_to_b: FA, b_to_a: FB)
+/// Bidirectional relay with half-close and, when `idle` is set, a shared idle
+/// timeout (intercepted relays; tunnels pass `None`). `a_to_b` and `b_to_a`
+/// see copies of each chunk before it is forwarded.
+async fn relay<A, B, FA, FB>(a: A, b: B, idle: Option<Duration>, a_to_b: FA, b_to_a: FB)
 where
     A: AsyncRead + AsyncWrite + Unpin,
     B: AsyncRead + AsyncWrite + Unpin,
@@ -1395,6 +1540,56 @@ mod tests {
         // A pin consumes the strikes; other apps are separate.
         assert!(!strike(&m, "app", "example.com"));
         assert!(!strike(&m, "other", "example.com"));
+    }
+
+    #[test]
+    fn sni_compared_normalized() {
+        assert!(!sni_mismatch(Some("LocalHost"), "localhost"));
+        assert!(!sni_mismatch(Some("Example.COM."), "example.com"));
+        assert!(sni_mismatch(Some("other.test"), "example.com"));
+        assert!(sni_mismatch(None, "example.com"));
+    }
+
+    fn keepalive(s: TcpStream) -> bool {
+        TcpSocket::from_std_stream(s.into_std().unwrap())
+            .keepalive()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn keepalive_on_both_legs() {
+        let p = Proxy::bind(&["127.0.0.1:0".parse().unwrap()])
+            .await
+            .unwrap();
+        let addr = p.local_addrs()[0];
+        let _c = TcpStream::connect(addr).await.unwrap();
+        let (accepted, _) = p.listeners[0].accept().await.unwrap();
+        assert!(
+            keepalive(accepted),
+            "accepted client leg inherits SO_KEEPALIVE"
+        );
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up = connect_addrs(&[l.local_addr().unwrap()]).await.unwrap();
+        assert!(keepalive(up), "upstream leg has SO_KEEPALIVE");
+    }
+
+    #[tokio::test]
+    async fn bind_fails_when_port_in_use() {
+        // Another listener on the same loopback port, or on the wildcard.
+        let busy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = busy.local_addr().unwrap().port();
+        assert!(
+            Proxy::bind(&[SocketAddr::from((Ipv4Addr::LOCALHOST, port))])
+                .await
+                .is_err()
+        );
+        let any = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+        let port = any.local_addr().unwrap().port();
+        assert!(
+            Proxy::bind(&[SocketAddr::from((Ipv4Addr::LOCALHOST, port))])
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]

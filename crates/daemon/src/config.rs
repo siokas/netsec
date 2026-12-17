@@ -45,7 +45,11 @@ pub struct TlsiConfig {
     pub port: u16,
     pub max_exchanges: usize,
     pub max_bytes: usize,
+    /// Intercepted connections at once; beyond it they are tunnelled.
     pub max_conns: usize,
+    /// Tunnelled (and not yet decided) connections at once; beyond it new
+    /// connections are closed.
+    pub max_tunnels: usize,
     /// Bypass list used until the user edits it in the app.
     pub bypass_default: Vec<String>,
     pub proxy_target: ProxyTargetConfig,
@@ -59,10 +63,11 @@ impl Default for TlsiConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            port: 8443,
+            port: 39443,
             max_exchanges: 5000,
             max_bytes: 64 << 20,
             max_conns: 512,
+            max_tunnels: 8192,
             bypass_default: [
                 "*.apple.com",
                 "*.icloud.com",
@@ -538,6 +543,10 @@ impl Config {
             "tlsi.max_conns must be 1..=4096"
         );
         anyhow::ensure!(
+            (1..=65_536).contains(&t.max_tunnels),
+            "tlsi.max_tunnels must be 1..=65536"
+        );
+        anyhow::ensure!(
             t.bypass_default.len() <= 256,
             "tlsi.bypass_default holds at most 256 entries"
         );
@@ -604,6 +613,7 @@ mod tests {
         assert_eq!(cfg.tlsi.max_exchanges, d.max_exchanges);
         assert_eq!(cfg.tlsi.max_bytes, d.max_bytes);
         assert_eq!(cfg.tlsi.max_conns, d.max_conns);
+        assert_eq!(cfg.tlsi.max_tunnels, d.max_tunnels);
         assert_eq!(cfg.tlsi.bypass_default, d.bypass_default);
         assert_eq!(cfg.tlsi.proxy_target, d.proxy_target);
         assert_eq!(cfg.tlsi.ca_dir, d.ca_dir);
@@ -729,10 +739,11 @@ mod tests {
         let cfg: Config = toml::from_str("").unwrap();
         let t = &cfg.tlsi;
         assert!(t.enabled);
-        assert_eq!(t.port, 8443);
+        assert_eq!(t.port, 39443);
         assert_eq!(t.max_exchanges, 5000);
         assert_eq!(t.max_bytes, 64 * 1024 * 1024);
         assert_eq!(t.max_conns, 512);
+        assert_eq!(t.max_tunnels, 8192);
         assert_eq!(
             t.bypass_default,
             [
@@ -754,6 +765,8 @@ mod tests {
             "max_exchanges = 0",
             "max_bytes = 1",
             "max_conns = 0",
+            "max_tunnels = 0",
+            "max_tunnels = 70000",
             "bypass_default = [\"bad host\"]",
             "ca_dir = \"ca\"",
             "state_path = \"tlsi.json\"",

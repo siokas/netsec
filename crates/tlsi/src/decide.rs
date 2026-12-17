@@ -14,11 +14,35 @@ pub struct ClientInfo {
     pub pid: i32,
     /// uid of the connecting process.
     pub uid: u32,
-    /// Primary app key: shown in the UI and used for the pin set.
+    /// The connecting process's own app key (first of `app_keys`).
     pub app_key: String,
     /// Every key that may select this client (its own and its responsible app's).
     pub app_keys: Vec<String>,
+    /// The connecting process's own display name.
     pub app_name: String,
+    /// Display names parallel to `app_keys` (may be shorter: missing entries
+    /// fall back to `app_name`).
+    pub app_names: Vec<String>,
+}
+
+impl ClientInfo {
+    /// The selected app this client is inspected for: the first of its keys
+    /// that `policy` selects, with that key's display name. Exchanges, pins
+    /// and upstream failures are recorded under this key, so they match the
+    /// app the user selected (and the app the flow is shown under), not the
+    /// helper process that opened the socket.
+    pub fn matched_app(&self, policy: &Policy) -> Option<(&str, &str)> {
+        let i = self
+            .app_keys
+            .iter()
+            .position(|k| policy.selected.contains(k))?;
+        let name = self
+            .app_names
+            .get(i)
+            .filter(|n| !n.is_empty())
+            .unwrap_or(&self.app_name);
+        Some((self.app_keys[i].as_str(), name.as_str()))
+    }
 }
 
 /// Maps an accepted loopback connection to the process that opened it.
@@ -48,6 +72,9 @@ pub enum TunnelReason {
     SniMismatch,
     /// No parsable ClientHello arrived (not TLS, too large, or too slow).
     NoClientHello,
+    /// The intercepted-connection limit (`max_conns`) is reached: tunnelled
+    /// instead of dropped.
+    Busy,
     /// Our upstream TLS handshake to this host failed for a reason other
     /// than certificate verification (e.g. no `http/1.1` at the origin).
     UpstreamTlsFailed,
@@ -158,19 +185,27 @@ pub(crate) fn decide_pre(
     if c.uid != policy.allowed_uid {
         return Some(TunnelReason::OtherUser);
     }
-    if !c.app_keys.iter().any(|k| policy.selected.contains(k)) {
+    let Some((key, _)) = c.matched_app(policy) else {
         return Some(TunnelReason::NotSelected);
-    }
+    };
     if bypassed(host, &policy.bypass) {
         return Some(TunnelReason::Bypassed);
     }
-    if pinned.contains(&c.app_key, host) {
+    if pinned.contains(key, host) {
         return Some(TunnelReason::Pinned);
     }
-    if tls_failed.contains(&c.app_key, host) {
+    if tls_failed.contains(key, host) {
         return Some(TunnelReason::UpstreamTlsFailed);
     }
     None
+}
+
+/// The policy rules an open intercepted connection must keep passing: same
+/// uid, the app it is inspected for (`key`, from [`ClientInfo::matched_app`])
+/// still selected, host not bypassed. Pins and upstream failures are only
+/// consulted for new connections.
+pub(crate) fn still_intercepts(c: &ClientInfo, key: &str, host: &str, policy: &Policy) -> bool {
+    c.uid == policy.allowed_uid && policy.selected.contains(key) && !bypassed(host, &policy.bypass)
 }
 
 /// Order: unknown client → other uid → not selected → bypassed → pinned →
@@ -204,7 +239,8 @@ mod tests {
             uid: UID,
             app_key: "com.example.helper".into(),
             app_keys: vec!["com.example.helper".into(), "com.example.app".into()],
-            app_name: "Example".into(),
+            app_name: "Example Helper".into(),
+            app_names: vec!["Example Helper".into(), "Example".into()],
         }
     }
 
@@ -324,7 +360,8 @@ mod tests {
     #[test]
     fn decide_order_pinned() {
         let pins = PinSet::new();
-        pins.mark("com.example.helper", "Example.com");
+        // Pins are kept under the selected (matched) key, not the helper's.
+        pins.mark("com.example.app", "Example.com");
         let d = decide(
             Some(&client()),
             "example.com",
@@ -334,9 +371,12 @@ mod tests {
             &PinSet::new(),
         );
         assert_eq!(d, Decision::Tunnel(TunnelReason::Pinned));
-        // Pins are per app.
-        let mut c = client();
-        c.app_key = "com.example.app".into();
+        // Pins are per app: a pin under the helper's own key does not apply,
+        // nor does one for another selected app.
+        let pins = PinSet::new();
+        pins.mark("com.example.helper", "example.com");
+        pins.mark("com.other", "example.com");
+        let c = client();
         let d = decide(
             Some(&c),
             "example.com",
@@ -379,7 +419,7 @@ mod tests {
     #[test]
     fn decide_order_upstream_tls_failed() {
         let failed = PinSet::new();
-        failed.mark("com.example.helper", "example.com");
+        failed.mark("com.example.app", "example.com");
         let d = decide(
             Some(&client()),
             "example.com",
@@ -391,7 +431,7 @@ mod tests {
         assert_eq!(d, Decision::Tunnel(TunnelReason::UpstreamTlsFailed));
         // Pinned comes first.
         let pins = PinSet::new();
-        pins.mark("com.example.helper", "example.com");
+        pins.mark("com.example.app", "example.com");
         let d = decide(
             Some(&client()),
             "example.com",
@@ -401,6 +441,48 @@ mod tests {
             &failed,
         );
         assert_eq!(d, Decision::Tunnel(TunnelReason::Pinned));
+    }
+
+    #[test]
+    fn matched_app_is_first_selected_key_with_its_name() {
+        let c = client();
+        assert_eq!(
+            c.matched_app(&policy()),
+            Some(("com.example.app", "Example"))
+        );
+        // Own key selected too: it comes first.
+        let mut p = policy();
+        p.selected.insert("com.example.helper".into());
+        assert_eq!(
+            c.matched_app(&p),
+            Some(("com.example.helper", "Example Helper"))
+        );
+        // Missing names fall back to the client's own name.
+        let mut c2 = c.clone();
+        c2.app_names.clear();
+        assert_eq!(
+            c2.matched_app(&policy()),
+            Some(("com.example.app", "Example Helper"))
+        );
+        p.selected.clear();
+        assert_eq!(c.matched_app(&p), None);
+    }
+
+    #[test]
+    fn still_intercepts_follows_selection_uid_and_bypass() {
+        let c = client();
+        let k = "com.example.app";
+        assert!(still_intercepts(&c, k, "example.com", &policy()));
+        assert!(!still_intercepts(&c, k, "www.apple.com", &policy()));
+        let mut p = policy();
+        p.selected.clear();
+        assert!(!still_intercepts(&c, k, "example.com", &p));
+        // Another of its keys selected instead: the matched app is gone.
+        p.selected.insert("com.example.helper".into());
+        assert!(!still_intercepts(&c, k, "example.com", &p));
+        let mut p = policy();
+        p.allowed_uid = 0;
+        assert!(!still_intercepts(&c, k, "example.com", &p));
     }
 
     #[test]

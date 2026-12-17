@@ -49,7 +49,8 @@ fn info() -> ClientInfo {
         uid: UID,
         app_key: "com.test.app.helper".into(),
         app_keys: vec!["com.test.app.helper".into(), APP.into()],
-        app_name: "Test App".into(),
+        app_name: "Test Helper".into(),
+        app_names: vec!["Test Helper".into(), "Test App".into()],
     }
 }
 
@@ -170,6 +171,9 @@ struct Opts {
     /// CA the proxy's upstream verifier trusts (as the "system store").
     upstream_trusts: Option<Arc<LocalCa>>,
     max_conns: usize,
+    max_tunnels: usize,
+    /// Idle timeout of intercepted relays.
+    idle: Duration,
     event_cap: usize,
     /// Allow loopback origins (all tests use them) — the listener itself stays refused.
     allow_local: bool,
@@ -183,6 +187,8 @@ impl Default for Opts {
             bypass: vec![],
             upstream_trusts: None,
             max_conns: 64,
+            max_tunnels: 64,
+            idle: Duration::from_secs(10),
             event_cap: 256,
             allow_local: true,
         }
@@ -226,7 +232,8 @@ async fn proxy(o: Opts) -> H {
         pins: pins.clone(),
         tls_failed: tls_failed.clone(),
         max_conns: o.max_conns,
-        idle_timeout: Duration::from_secs(10),
+        max_tunnels: o.max_tunnels,
+        idle_timeout: o.idle,
         dropped_events: dropped.clone(),
     };
     let policy = Policy {
@@ -439,7 +446,9 @@ async fn intercept_records_exchange() {
     assert_eq!(ex.status, Some(200));
     assert_eq!(ex.host, "localhost");
     assert_eq!(ex.port, port);
-    assert_eq!(ex.app_key, "com.test.app.helper");
+    // Recorded under the selected app (not the connecting helper), named
+    // after it: the key the hub shows the flow under.
+    assert_eq!(ex.app_key, APP);
     assert_eq!(ex.app_name, "Test App");
     assert_eq!(ex.pid, 4242);
     assert_eq!(ex.state, ExchangeState::Complete);
@@ -466,10 +475,7 @@ async fn upstream_invalid_fails_client() {
     let ProxyEvent::UpstreamCertInvalid { app_key, host, .. } = ev else {
         unreachable!()
     };
-    assert_eq!(
-        (app_key.as_str(), host.as_str()),
-        ("com.test.app.helper", "localhost")
-    );
+    assert_eq!((app_key.as_str(), host.as_str()), (APP, "localhost"));
     assert!(h.pins.list().is_empty(), "an upstream failure is not a pin");
 }
 
@@ -501,6 +507,7 @@ async fn upstream_chain_to_own_ca_rejected() {
             pins: Arc::new(PinSet::new()),
             tls_failed: Arc::new(PinSet::new()),
             max_conns: 8,
+            max_tunnels: 8,
             idle_timeout: Duration::from_secs(10),
             dropped_events: Arc::new(AtomicU64::new(0)),
         },
@@ -537,11 +544,8 @@ async fn cert_alert_pins_immediately() {
     let ProxyEvent::Pinned { app_key, host } = ev else {
         unreachable!()
     };
-    assert_eq!(
-        (app_key.as_str(), host.as_str()),
-        ("com.test.app.helper", "localhost")
-    );
-    assert!(h.pins.contains("com.test.app.helper", "localhost"));
+    assert_eq!((app_key.as_str(), host.as_str()), (APP, "localhost"));
+    assert!(h.pins.contains(APP, "localhost"));
 
     // Next time the pair is tunnelled and the client gets the origin itself.
     let s = connect_via(h.port, port).await;
@@ -762,9 +766,9 @@ async fn plain_http_forwarded_without_inspection() {
 }
 
 #[tokio::test]
-async fn max_conns_enforced() {
+async fn max_tunnels_enforced() {
     let h = proxy(Opts {
-        max_conns: 1,
+        max_tunnels: 1,
         ..Default::default()
     })
     .await;
@@ -864,7 +868,7 @@ async fn second_eof_within_window_pins() {
     assert!(h.pins.list().is_empty());
     let seen = hello_then_eof(&mut h, port).await;
     assert!(seen.iter().any(|e| matches!(e, ProxyEvent::Pinned { .. })));
-    assert!(h.pins.contains("com.test.app.helper", "localhost"));
+    assert!(h.pins.contains(APP, "localhost"));
 }
 
 #[tokio::test]
@@ -959,7 +963,7 @@ async fn connect_to_loopback_refused() {
 async fn connect_to_own_port_refused_without_second_permit() {
     // Loopback origins allowed (test mode), but never the proxy itself.
     let h = proxy(Opts {
-        max_conns: 1,
+        max_tunnels: 1,
         ..Default::default()
     })
     .await;
@@ -1001,11 +1005,8 @@ async fn h2_only_origin_falls_back_to_tunnel() {
             let ProxyEvent::UpstreamTlsFailed { app_key, host, .. } = ev else {
                 unreachable!()
             };
-            assert_eq!(
-                (app_key.as_str(), host.as_str()),
-                ("com.test.app.helper", "localhost")
-            );
-            assert!(h.tls_failed.contains("com.test.app.helper", "localhost"));
+            assert_eq!((app_key.as_str(), host.as_str()), (APP, "localhost"));
+            assert!(h.tls_failed.contains(APP, "localhost"));
         }
         assert_eq!(
             decision(&mut h.events).await,
@@ -1120,9 +1121,219 @@ async fn second_upstream_reset_within_window_remembered() {
     assert!(h.tls_failed.list().is_empty());
     let seen = hello_to_resetting(&mut h, port).await;
     assert!(tunnelled_after_upstream_failure(&seen), "{seen:?}");
-    assert!(h.tls_failed.contains("com.test.app.helper", "localhost"));
+    assert!(h.tls_failed.contains(APP, "localhost"));
     assert!(
         seen.iter()
             .any(|e| matches!(e, ProxyEvent::UpstreamTlsFailed { .. }))
     );
+}
+
+/// One `GET /` over `t`, response read in full.
+async fn get_ok<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(t: &mut S) {
+    t.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
+    let mut got = vec![0u8; HTTP_RESP.len()];
+    timeout(WAIT, t.read_exact(&mut got))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got, HTTP_RESP);
+}
+
+/// Reads until the stream ends; the end must be abrupt (no close_notify).
+async fn expect_abrupt_close(t: &mut tokio_rustls::client::TlsStream<TcpStream>) {
+    let mut b = [0u8; 1024];
+    let end = timeout(WAIT, async {
+        loop {
+            match t.read(&mut b).await {
+                Ok(0) => return Ok(()),
+                Ok(_) => {}
+                Err(e) => return Err(e),
+            }
+        }
+    })
+    .await
+    .expect("connection was not closed");
+    let err = end.expect_err("expected an abrupt close, not close_notify");
+    assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+}
+
+/// Events until `Closed`; then anything else that arrives shortly after.
+async fn events_through_closed(h: &mut H) -> Vec<ProxyEvent> {
+    let mut seen = Vec::new();
+    loop {
+        let ev = wait_for(&mut h.events, |_| true).await;
+        let done = matches!(ev, ProxyEvent::Closed { .. });
+        seen.push(ev);
+        if done {
+            break;
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    while let Ok(ev) = h.events.try_recv() {
+        seen.push(ev);
+    }
+    seen
+}
+
+/// An intercepted connection with one exchange recorded, then `change`
+/// applied to the policy: the connection must end abruptly, record nothing
+/// more, and the next connection must be tunnelled with `reason`.
+async fn policy_change_mid_connection(change: impl FnOnce(&mut Policy), reason: TunnelReason) {
+    let mut h = proxy(Opts::default()).await;
+    let (port, der) = origin(&h.origin_ca, &["http/1.1"], Mode::Http).await;
+    let s = connect_via(h.port, port).await;
+    let mut t = tls(s, &h.proxy_ca, "localhost", &["http/1.1"])
+        .await
+        .unwrap();
+    assert_eq!(decision(&mut h.events).await, Decision::Intercept);
+    get_ok(&mut t).await;
+    wait_for(&mut h.events, |e| matches!(e, ProxyEvent::Exchange(_))).await;
+
+    h.policy.send_modify(|p| {
+        let mut np = (**p).clone();
+        change(&mut np);
+        *p = Arc::new(np);
+    });
+    let seen = events_through_closed(&mut h).await;
+    // Anything the client still sends is not decrypted any more.
+    let _ = t
+        .write_all(b"GET /after HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await;
+    expect_abrupt_close(&mut t).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let mut all = seen;
+    while let Ok(ev) = h.events.try_recv() {
+        all.push(ev);
+    }
+    assert!(
+        !all.iter().any(|e| matches!(e, ProxyEvent::Exchange(_))),
+        "{all:?}"
+    );
+
+    // The client reconnects and is tunnelled to the origin itself.
+    let s = connect_via(h.port, port).await;
+    let t = tls(s, &h.origin_ca, "localhost", &["http/1.1"])
+        .await
+        .unwrap();
+    assert_eq!(peer_cert(&t), der.to_vec());
+    assert_eq!(decision(&mut h.events).await, Decision::Tunnel(reason));
+}
+
+#[tokio::test]
+async fn deselect_mid_connection_closes_and_stops_exchanges() {
+    policy_change_mid_connection(|p| p.selected.clear(), TunnelReason::NotSelected).await;
+}
+
+#[tokio::test]
+async fn bypass_added_mid_connection_closes() {
+    policy_change_mid_connection(
+        |p| p.bypass.push("localhost".into()),
+        TunnelReason::Bypassed,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn unrelated_policy_change_keeps_connection() {
+    let mut h = proxy(Opts::default()).await;
+    let (port, _) = origin(&h.origin_ca, &["http/1.1"], Mode::Http).await;
+    let s = connect_via(h.port, port).await;
+    let mut t = tls(s, &h.proxy_ca, "localhost", &["http/1.1"])
+        .await
+        .unwrap();
+    assert_eq!(decision(&mut h.events).await, Decision::Intercept);
+    h.policy.send_modify(|p| {
+        let mut np = (**p).clone();
+        np.selected.insert("com.other".into());
+        np.bypass.push("*.example.org".into());
+        *p = Arc::new(np);
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    get_ok(&mut t).await;
+    wait_for(&mut h.events, |e| matches!(e, ProxyEvent::Exchange(_))).await;
+}
+
+#[tokio::test]
+async fn tunnel_has_no_idle_timeout() {
+    let mut h = proxy(Opts {
+        idle: Duration::from_millis(300),
+        ..Default::default()
+    })
+    .await;
+    let (port, _) = origin(&h.origin_ca, &["h2", "http/1.1"], Mode::Echo).await;
+    // Tunnelled (the client offers h2 only).
+    let s = connect_via(h.port, port).await;
+    let mut tunnel = tls(s, &h.origin_ca, "localhost", &["h2"]).await.unwrap();
+    assert_eq!(
+        decision(&mut h.events).await,
+        Decision::Tunnel(TunnelReason::NoHttp1Alpn)
+    );
+    // Intercepted, same idle timeout in force.
+    let s = connect_via(h.port, port).await;
+    let mut inter = tls(s, &h.proxy_ca, "localhost", &["http/1.1"])
+        .await
+        .unwrap();
+    assert_eq!(decision(&mut h.events).await, Decision::Intercept);
+
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    // The tunnel outlived the intercept idle timeout...
+    echo_roundtrip(&mut tunnel).await;
+    // ...the intercepted relay did not.
+    expect_abrupt_close(&mut inter).await;
+}
+
+#[tokio::test]
+async fn intercept_cap_falls_back_to_tunnel() {
+    let mut h = proxy(Opts {
+        max_conns: 1,
+        ..Default::default()
+    })
+    .await;
+    let (port, der) = origin(&h.origin_ca, &["http/1.1"], Mode::Http).await;
+    let s = connect_via(h.port, port).await;
+    let mut first = tls(s, &h.proxy_ca, "localhost", &["http/1.1"])
+        .await
+        .unwrap();
+    assert_eq!(decision(&mut h.events).await, Decision::Intercept);
+
+    // The only intercept slot is taken: tunnelled, not dropped.
+    let s = connect_via(h.port, port).await;
+    let mut second = tls(s, &h.origin_ca, "localhost", &["http/1.1"])
+        .await
+        .unwrap();
+    assert_eq!(peer_cert(&second), der.to_vec());
+    assert_eq!(
+        decision(&mut h.events).await,
+        Decision::Tunnel(TunnelReason::Busy)
+    );
+    get_ok(&mut second).await;
+    get_ok(&mut first).await;
+
+    // Freeing the slot lets the next one be intercepted.
+    drop(first);
+    wait_for(&mut h.events, |e| matches!(e, ProxyEvent::Closed { .. })).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let s = connect_via(h.port, port).await;
+    let mut third = tls(s, &h.proxy_ca, "localhost", &["http/1.1"])
+        .await
+        .unwrap();
+    assert_eq!(decision(&mut h.events).await, Decision::Intercept);
+    get_ok(&mut third).await;
+}
+
+#[tokio::test]
+async fn upper_case_sni_intercepts() {
+    let mut h = proxy(Opts::default()).await;
+    let (port, _) = origin(&h.origin_ca, &["http/1.1"], Mode::Echo).await;
+    let mut hello = raw_client_hello();
+    let at = hello
+        .windows(9)
+        .position(|w| w == b"localhost")
+        .expect("SNI in hello");
+    hello[at..at + 9].copy_from_slice(b"LOCALHOST");
+    let mut s = connect_via(h.port, port).await;
+    s.write_all(&hello).await.unwrap();
+    assert_eq!(decision(&mut h.events).await, Decision::Intercept);
 }
