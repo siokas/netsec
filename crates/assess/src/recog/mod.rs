@@ -3,10 +3,12 @@
 //!
 //! The files are compiled into the binary and never fetched. Each file is parsed once, on
 //! first use, and each pattern is compiled once, the first time a lookup reaches it:
-//! compiling all 1,400 of them up front takes about 290 MB. Patterns run on the `regex`
-//! crate only (no backtracking), so matching time is linear in the input.
+//! compiling all 1,400 of them up front takes about 290 MB. Patterns are compiled as ASCII
+//! byte regexes (`unicode(false)`): netsec stores banners reduced to printable ASCII, and the
+//! Unicode classes are where the memory goes. They run on the `regex` crate only (no
+//! backtracking), so matching time is linear in the input.
 
-use regex::Regex;
+use regex::bytes::{Regex, RegexBuilder};
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
@@ -135,20 +137,27 @@ struct Fingerprint {
 impl Fingerprint {
     fn regex(&self) -> Option<&Regex> {
         self.re
-            .get_or_init(|| Regex::new(&self.full_pattern).ok())
+            .get_or_init(|| {
+                RegexBuilder::new(&self.full_pattern)
+                    .unicode(false)
+                    .build()
+                    .ok()
+            })
             .as_ref()
     }
 
     fn extract(&self, input: &str) -> Option<BTreeMap<String, String>> {
-        let caps = self.regex()?.captures(input)?;
+        let caps = self.regex()?.captures(input.as_bytes())?;
         let mut raw: BTreeMap<String, String> = BTreeMap::new();
         for p in &self.params {
             let value = match &p.source {
-                Source::Literal(v) => Some(v.as_str()),
-                Source::Group(n) => caps.get(*n).map(|m| m.as_str()),
+                Source::Literal(v) => Some(v.clone()),
+                Source::Group(n) => caps
+                    .get(*n)
+                    .map(|m| String::from_utf8_lossy(m.as_bytes()).into_owned()),
             };
             if let Some(v) = value {
-                raw.insert(p.name.clone(), v.to_string());
+                raw.insert(p.name.clone(), v);
             }
         }
         let mut out = BTreeMap::new();
@@ -268,8 +277,8 @@ fn flag_prefix(flags: Option<&str>) -> Option<String> {
             "" => {}
             "REG_ICASE" => icase = true,
             "REG_DOT_NEWLINE" => dotall = true,
-            // Recog's Ruby reader means "dot matches newline", its Java reader "^ and $ match at
-            // line breaks"; two bundled examples need the latter, so both are applied.
+            // Ruby's `^`/`$` are line anchors and Recog's MULTILINE means dot-all, so both are
+            // applied; netsec's inputs are single-line, so this only matters for two ftp examples.
             "REG_MULTILINE" => {
                 dotall = true;
                 lines = true;
@@ -328,6 +337,7 @@ mod tests {
     #[test]
     fn examples_match_their_fingerprints() {
         let mut checked = 0usize;
+        let mut left_out = 0usize;
         let mut failures = Vec::new();
         for db in Db::ALL {
             let doc = roxmltree::Document::parse(db.xml()).unwrap();
@@ -348,6 +358,10 @@ mod tests {
                         continue;
                     }
                     let text = ex.text().unwrap_or("");
+                    if !text.is_ascii() {
+                        left_out += 1;
+                        continue;
+                    }
                     checked += 1;
                     let Some(params) = fp.extract(text) else {
                         failures.push(format!("{} #{idx}: no match for {text:?}", db.name()));
@@ -367,6 +381,7 @@ mod tests {
                 }
             }
         }
+        eprintln!("{checked} examples checked, {left_out} non-ASCII left out");
         assert!(checked > 1000, "only {checked} examples checked");
         assert!(
             failures.is_empty(),
