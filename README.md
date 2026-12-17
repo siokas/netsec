@@ -167,18 +167,21 @@ Version matching sends nothing, so it works on the stored inventory without atta
 The TLS Inspection page shows the HTTPS requests and responses of apps you select. It is off until you create a local CA, trust it yourself and select at least one app. It is watch-only: nothing is modified, blocked or injected.
 
 **What it does.**
-- A proxy listens on `127.0.0.1` and `::1`, port 8443 by default (`tlsi.port`). While it is on, a temporary system proxy entry points HTTP and HTTPS at it.
-- Only HTTPS from processes of the allowed user (`socket.allowed_uid`) whose app is selected is decrypted. The app is the one macOS reports for the connection, or its responsible app (for example Safari for its WebKit networking helper).
+- A proxy listens on `127.0.0.1` and `::1`, port 39443 by default (`tlsi.port`). If that port is already in use, inspection stays off ("the local proxy could not start"); pick another `tlsi.port`. While it is on, a temporary system proxy entry points HTTP and HTTPS at it.
+- Only HTTPS from processes of the allowed user (`socket.allowed_uid`) whose app is selected is decrypted. The app is the one macOS reports for the connection, or its responsible app (for example Safari for its WebKit networking helper). Exchanges, pinned hosts and failures are filed under the app you selected (Safari), not the helper.
+- Deselecting an app or adding a host to the bypass list takes effect at once, also for connections that are already open: netsec closes them, and the app reconnects without inspection.
 - Everything else passes through untouched, with the server's own certificate: other apps, other users, hosts on the bypass list, pinned hosts, connections that do not offer `http/1.1`, and connections whose SNI does not match the CONNECT host. Plain HTTP is forwarded and never inspected.
 - The bypass list defaults to `*.apple.com`, `*.icloud.com`, `*.mzstatic.com` and `*.apple-cloudkit.com`. You can edit it in the app.
 
 **The CA.** You create it on the page. Remove it there too. The daemon writes the key `tlsi-ca.key` (root, 0600) and the certificate `tlsi-ca.pem` in `/usr/local/etc/netsec`, with the subject `netsec local inspection CA (<computer name>)`. It is ECDSA P-256, valid 2 years, and can only sign leaf certificates (`pathlen:0`). Leaf certificates last at most 7 days and are cached in memory. netsec never changes trust settings. You trust the certificate yourself: add it to your login keychain and set it to Always Trust. The app checks that it is trusted.
 
+**Trusting the CA.** After Create Certificate, use Export Certificate… to save it as a file, then trust it in Keychain Access (the page lists the steps). App selection stays locked until the app sees the CA as trusted; press Check Again after changing the trust setting.
+
 **Turning it on.** Inspection starts when all of this is true:
 - the CA exists;
 - at least one app is selected;
 - `socket.allowed_uid` is set (otherwise the status is "disabled");
-- no other proxy, PAC file, auto-discovery or SOCKS proxy is in effect. If one is, the status says "existing proxy" and inspection stays off. It starts by itself within about 10 seconds after the other proxy is gone.
+- no other proxy, PAC file, auto-discovery or SOCKS proxy is in effect. If one is, the status says "existing proxy" and inspection stays off. It starts by itself within about 10 seconds after the other proxy is gone. If another proxy appears while inspection is on, inspection stops (within about 10 seconds) and leaves the other proxy in charge.
 
 The proxy setting is temporary. It lives only in the memory of the daemon's configd session, so it disappears when the daemon stops, even after a crash. Apps then connect directly. The setting excludes `localhost`, `127.0.0.1`, `::1`, `*.local` and `169.254/16`.
 
@@ -188,7 +191,7 @@ The proxy setting is temporary. It lives only in the memory of the daemon's conf
 
 **Pinned and failing hosts.** An app that rejects netsec's certificate (pinning) is detected and passed through for the rest of the session. A host that cannot do HTTP/1.1 through the proxy (h2 only), or that keeps failing, also falls back to pass-through. These hosts are listed on the page.
 
-**Configuration.** In `[tlsi]` of `netsecd.toml`: `enabled` (default `true`), `port`, `max_exchanges`, `max_bytes`, `max_conns`, `bypass_default`, `proxy_target`, `ca_dir` and `state_path`. `proxy_target` is `"own"` (default: `State:/Network/Service/netsec/Proxies`) or `"primary"` (the primary service's own key, only when it has no proxy value). Use whichever one `scutil --proxy` shows taking effect on your Mac. `--no-tlsi` and replay mode turn the actor off. The selected apps and the bypass list are saved in `tlsi.json`.
+**Configuration.** In `[tlsi]` of `netsecd.toml`: `enabled` (default `true`), `port` (default 39443), `max_exchanges`, `max_bytes`, `max_conns`, `max_tunnels`, `bypass_default`, `proxy_target`, `ca_dir` and `state_path`. `max_conns` (default 512) limits decrypted connections; past it, new connections of selected apps pass through untouched instead of being refused. `max_tunnels` (default 8192) limits the connections passed through untouched (and those not yet decided); past it, new connections are refused. Decrypted connections close after 120 seconds without traffic; connections passed through have no idle limit (TCP keepalive is on for both sides). `proxy_target` is `"own"` (default: `State:/Network/Service/netsec/Proxies`) or `"primary"` (the primary service's own key, only when it has no proxy value). Use whichever one `scutil --proxy` shows taking effect on your Mac. `--no-tlsi` and replay mode turn the actor off. The selected apps and the bypass list are saved in `tlsi.json`.
 
 **Check it after install (by hand).** Select Safari, trust the CA, then open an https site in Safari. Open Live Flows and confirm the connection shows Safari, not `com.apple.WebKit.Networking`. Use Safari or `nscurl https://example.com` for tests, not `curl`.
 
@@ -199,6 +202,9 @@ The proxy setting is temporary. It lives only in the memory of the daemon's conf
 - Plain-HTTP forwarding handles one request per connection and does not strip the headers named in `Connection:`.
 - Live Flows shows the app that the capture reports for the client side. If macOS reports only a helper process, the helper is shown.
 - Roots that exist only in a user's login keychain (for example a corporate root) are not in the system trust store that root sees. Those sites fail and show as certificate errors. Add them to the bypass list.
+- The bypass list takes hostnames and `*.suffix` only. IPv6 literals (a CONNECT to `[2001:db8::1]:443`) cannot be bypassed; IPv4 literals can be added as written.
+- netsec finds the app behind each new proxy connection from the socket table. Under a burst of new connections this lookup can queue, which only delays the decision for new connections; open ones are not affected.
+- When an app closes a connection and opens another from the same local port within about 30 seconds, Live Flows may briefly show the earlier connection's app for it.
 
 ## Requirements
 
@@ -347,7 +353,7 @@ Do these in order, before `sudo make uninstall`:
    security find-certificate -c "netsec local inspection CA"   # "could not be found"
    ```
    If you created the CA more than once, run the first command again until the second one finds nothing.
-3. Check that no netsec proxy is set: `scutil --proxy` shows no `127.0.0.1` entry with port 8443 (or your `tlsi.port`). The entry is removed when the daemon stops.
+3. Check that no netsec proxy is set: `scutil --proxy` shows no `127.0.0.1` or `::1` entry with port 39443 (or your `tlsi.port`). The entry is removed when the daemon stops.
 
 `make uninstall` deletes the files in step 1 with the rest of `/usr/local/etc/netsec`, and `make verify-removed` checks them and the proxy entry. It does not touch your keychain: step 2 is yours to do.
 

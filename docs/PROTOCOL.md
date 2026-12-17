@@ -167,11 +167,12 @@ TLS inspection is additive: nothing in v1 changed. It is watch-only and opt-in p
 - `listener_failed`: the loopback listener could not start.
 - `proxy_setting_failed`: the temporary system proxy entry could not be set.
 
-The proxy listens on `127.0.0.1` and `::1` only, and `port` is the port while `active`. The system proxy entry is temporary: the daemon removes it before it closes the listener, and it disappears if the daemon dies, so apps then connect directly.
+The proxy listens on `127.0.0.1` and `::1` only (`tlsi.port`, 39443 by default; `listener_failed` when that port is in use), and `port` is the port while `active`. The system proxy entry is temporary: the daemon removes it before it closes the listener, and it disappears if the daemon dies, so apps then connect directly.
 
 **Exchange** (`exchanges.items[]`): `id`, `app_key`, `app_name`, `pid`, `host`, `port`, `method`, `target`, `status?`, `req_headers`, `resp_headers`, `req_size`, `resp_size`, `started_ms`, `duration_ms?`, `req_preview`, `resp_preview`, `state`.
 - Headers are arrays of `[name, value]` pairs in wire order. The values of `Authorization`, `Proxy-Authorization`, `Cookie` and `Set-Cookie` are the literal string `"<masked>"`; the real value is only returned by `reveal_header`.
 - `req_preview` / `resp_preview` are `{kind, text?, content_type?, encoding?, truncated}`. `kind` is `none`, `text` (with `text`), `binary` (with `content_type` when known) or `compressed` (with `encoding`, a `Content-Encoding` the daemon could not decode). The preview is at most 16 KiB after decompression; `truncated` is true when it is shorter than the content.
+- `app_key` and `app_name` are the selected app the connection was inspected for (one of the client's keys in `apps`), not necessarily the process that opened the socket (for example a browser's networking helper); the same key is used in `pinned`, `tls_failed` and `cert_errors`, and it matches the `app` key the flow is shown under.
 - `state` is `complete`, `partial` (the connection ended early) or `unparsed` (the bytes were relayed but are not HTTP/1.1 the daemon could parse).
 - `req_size` and `resp_size` are the body bytes seen.
 

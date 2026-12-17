@@ -1,7 +1,7 @@
 //! Spike: does a temporary system-proxy entry work, and vanish on kill?
 //!
 //! Run as root (writing the dynamic store needs it):
-//!   sudo ./target/debug/examples/proxy_override_spike --target own|primary [--port 8443]
+//!   sudo ./target/debug/examples/proxy_override_spike --target own|primary [--port 39443]
 //! Writes the override, prints `scutil --proxy`, and logs the first request
 //! line of every connection to 127.0.0.1:<port> (then closes it). Runs until
 //! Ctrl-C or kill.
@@ -12,7 +12,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 #[tokio::main]
 async fn main() {
     let mut target = None;
-    let mut port: u16 = 8443;
+    let mut port: u16 = 39443;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {

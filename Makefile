@@ -18,7 +18,13 @@ ENGAGEMENTS := $(CONF_DIR)/engagements.json
 TLSI_CA_KEY := $(CONF_DIR)/tlsi-ca.key
 TLSI_CA_PEM := $(CONF_DIR)/tlsi-ca.pem
 TLSI_STATE := $(CONF_DIR)/tlsi.json
-TLSI_PORT  := 8443
+TLSI_PORT  := 39443
+# Shell: sets $$p to the proxy port, `port` from the [tlsi] section of $(CONF)
+# when readable, else $(TLSI_PORT).
+TLSI_PORT_SH = p=$$( [ -r $(CONF) ] && awk '/^[[:space:]]*\[/ { s = ($$0 ~ /^[[:space:]]*\[tlsi\][[:space:]]*(\#.*)?$$/) } s && /^[[:space:]]*port[[:space:]]*=/ { sub(/^[^=]*=[[:space:]]*/, ""); sub(/[[:space:]]*(\#.*)?$$/, ""); print; exit }' $(CONF) 2>/dev/null ); case "$$p" in ''|*[!0-9]*) p=$(TLSI_PORT);; esac
+# Shell: true when $$proxy (scutil --proxy output) has a loopback HTTP(S)
+# proxy (127.0.0.1 or ::1) on port $$p.
+TLSI_ENTRY_SH = grep -Eq '^[[:space:]]*(HTTP|HTTPS)Proxy[[:space:]]*:[[:space:]]*(127\.0\.0\.1|::1)[[:space:]]*$$' <<<"$$proxy" && grep -Eq '^[[:space:]]*(HTTP|HTTPS)Port[[:space:]]*:[[:space:]]*'"$$p"'[[:space:]]*$$' <<<"$$proxy"
 ASSESSMENTS := $(CONF_DIR)/assessments.json
 VAR_DIR    := /usr/local/var/netsec
 ASSESS_AUDIT := $(VAR_DIR)/assess-audit.log
@@ -173,10 +179,11 @@ verify-removed: ## Check that nothing netsec installed is left behind
 	dnskey=$$(echo "show $(DNS_KEY)" | scutil 2>&1); rc=$$?; \
 	if [ $$rc -ne 0 ] || [ -z "$$dnskey" ]; then echo "cannot read $(DNS_KEY): scutil failed"; ok=0; \
 	elif ! grep -q 'No such key' <<<"$$dnskey"; then echo "netsec's DNS override is still present: $(DNS_KEY)"; ok=0; fi; \
+	$(TLSI_PORT_SH); \
 	proxy=$$(scutil --proxy 2>&1); rc=$$?; \
 	if [ $$rc -ne 0 ] || [ -z "$$proxy" ]; then echo "cannot read proxy settings: scutil failed"; ok=0; \
-	elif grep -Eq '(HTTP|HTTPS)Proxy *: *127\.0\.0\.1' <<<"$$proxy" && grep -Eq '(HTTP|HTTPS)Port *: *$(TLSI_PORT)\b' <<<"$$proxy"; then \
-		echo "a netsec proxy entry (127.0.0.1:$(TLSI_PORT)) is still set (scutil --proxy)"; ok=0; fi; \
+	elif $(TLSI_ENTRY_SH); then \
+		echo "a netsec proxy entry (127.0.0.1 or ::1, port $$p) is still set (scutil --proxy)"; ok=0; fi; \
 	rules=$$(sudo -n pfctl -a $(PF_ANCHOR) -s rules 2>/dev/null); \
 	if [ -n "$$rules" ]; then echo "pf anchor $(PF_ANCHOR) still has rules"; ok=0; fi; \
 	[ $$ok = 1 ] && echo "netsec is fully removed." || exit 1
@@ -200,10 +207,11 @@ status: ## Show whether the daemon is loaded and running
 	@if [ -f $(TLSI_CA_PEM) ] || [ -f $(TLSI_CA_KEY) ]; then echo "tlsi: CA present ($(TLSI_CA_PEM))"; \
 	elif [ -d $(CONF_DIR) ] && [ ! -r $(CONF_DIR) ]; then echo "tlsi: cannot tell (config dir is root-only)"; \
 	else echo "tlsi: no CA ($(TLSI_CA_PEM))"; fi
-	@proxy=$$(scutil --proxy 2>/dev/null); \
-	if grep -Eq '(HTTP|HTTPS)Proxy *: *127\.0\.0\.1' <<<"$$proxy" && grep -Eq '(HTTP|HTTPS)Port *: *$(TLSI_PORT)\b' <<<"$$proxy"; then \
-		echo "tlsi: a proxy entry for 127.0.0.1:$(TLSI_PORT) is set (inspection is on)"; \
-	else echo "tlsi: no netsec proxy entry is set"; fi
+	@$(TLSI_PORT_SH); \
+	proxy=$$(scutil --proxy 2>/dev/null); \
+	if $(TLSI_ENTRY_SH); then \
+		echo "tlsi: a loopback proxy entry on port $$p is set (inspection is on)"; \
+	else echo "tlsi: no netsec proxy entry is set (port $$p)"; fi
 	@if [ -f $(PF_TOKEN) ]; then echo "pf: netsec holds an enable reference (block rules installed)"; \
 	else echo "pf: netsec holds no enable reference"; fi
 	@echo "pf rules in $(PF_ANCHOR):"; sudo -n pfctl -a $(PF_ANCHOR) -s rules 2>/dev/null || echo "  (needs sudo: sudo pfctl -a $(PF_ANCHOR) -s rules)"
