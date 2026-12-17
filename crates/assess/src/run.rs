@@ -365,6 +365,19 @@ pub async fn run_assessment_detailed(
     let none = RanSet::new();
     let ran = if cancelled { &none } else { &summary.ran_on };
     let mut a = merge(&eng.id, existing, found, ran, started, end);
+    // Every stored score comes from the store's current EPSS file (one score date in the
+    // report), also for findings this run did not see. No score in the store: keep the value.
+    for s in &mut a.findings {
+        let Some(cve) = s.finding.cve_id.as_deref() else {
+            continue;
+        };
+        if let Ok(Some(row)) = store.get(cve)
+            && row.epss.is_some()
+        {
+            s.finding.epss = row.epss;
+            s.finding.epss_percentile = row.epss_percentile;
+        }
+    }
     a.epss_info = store
         .meta_get(crate::cvedb::epss::META_EPSS_INFO)
         .ok()
@@ -1298,6 +1311,73 @@ mod tests {
         .await
         .0;
         assert_eq!(a.epss_info.as_deref(), Some(info));
+    }
+
+    #[tokio::test]
+    async fn run_refreshes_epss_of_findings_not_seen() {
+        let env = Env::new("epssrefresh");
+        let mut st = store();
+        st.set_epss(&[crate::cvedb::epss::EpssRow {
+            cve_id: "CVE-2021-41773".into(),
+            score: 0.2,
+            percentile: 0.5,
+        }])
+        .unwrap();
+        // Two stored findings on a device this run does not cover: one whose CVE has a new
+        // score in the store, one whose CVE has none (its value stays).
+        let mut scored = f(
+            "cve.match",
+            80,
+            Some("CVE-2021-41773"),
+            Confidence::Potential,
+        );
+        scored.device_ip = "10.0.0.99".into();
+        scored.epss = Some(0.9);
+        scored.epss_percentile = Some(0.99);
+        let mut unscored = f(
+            "cve.match",
+            80,
+            Some("CVE-1999-0001"),
+            Confidence::Potential,
+        );
+        unscored.device_ip = "10.0.0.99".into();
+        unscored.epss = Some(0.7);
+        unscored.epss_percentile = Some(0.8);
+        let old = prior(vec![
+            stored(scored, "open", 10, 20),
+            stored(unscored, "open", 10, 20),
+        ]);
+        let a = run_assessment_detailed(
+            vec![apache_dev()],
+            &builtin_checks(),
+            &eng("10.0.0.0/24", vec![]),
+            None,
+            KEY,
+            &st,
+            &FakeConnector {
+                forbid: true,
+                ..Default::default()
+            },
+            &env.audit,
+            &|| 1_000,
+            &|_| {},
+            &CancellationToken::new(),
+            Some(&old),
+        )
+        .await
+        .0;
+        let of = |ip: &str, cve: &str| {
+            a.findings
+                .iter()
+                .find(|x| x.finding.device_ip == ip && x.finding.cve_id.as_deref() == Some(cve))
+                .unwrap()
+                .finding
+                .clone()
+        };
+        let x = of("10.0.0.99", "CVE-2021-41773");
+        assert_eq!((x.epss, x.epss_percentile), (Some(0.2), Some(0.5)));
+        let y = of("10.0.0.99", "CVE-1999-0001");
+        assert_eq!((y.epss, y.epss_percentile), (Some(0.7), Some(0.8)));
     }
 
     #[tokio::test]

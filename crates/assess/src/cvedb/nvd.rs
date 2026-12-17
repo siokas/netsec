@@ -548,13 +548,10 @@ pub(crate) async fn update_with<F: Fetch>(
     }
     progress(UpdateProgress::Epss);
     let (epss_n, epss_ts_ms, epss_error) = match fetch_epss(store, fetch).await {
-        Ok(n) => (Some(n), Some(now_ms()), None),
+        Ok((n, ts)) => (Some(n), Some(ts), None),
         Err(AssessError::Cancelled) => return Err(AssessError::Cancelled),
         Err(e) => (None, None, Some(e.to_string())),
     };
-    if let Some(ts) = epss_ts_ms {
-        store.meta_set(epss::META_EPSS_TS, &ts.to_string())?;
-    }
     progress(UpdateProgress::Done);
     Ok(UpdateSummary {
         added,
@@ -569,8 +566,10 @@ pub(crate) async fn update_with<F: Fetch>(
 }
 
 /// Download, parse and store the EPSS file. Stores nothing, and keeps the old
-/// scores, unless the file parsed and has at least one score.
-async fn fetch_epss<F: Fetch>(store: &mut CveStore, fetch: &F) -> Result<u64, AssessError> {
+/// scores, unless the file parsed and has at least one score. Returns the number of scores
+/// and the time stamped as `META_EPSS_TS`. Every store write is inside, so a store error here
+/// is an EPSS error, never an update failure.
+async fn fetch_epss<F: Fetch>(store: &mut CveStore, fetch: &F) -> Result<(u64, i64), AssessError> {
     let gz = fetch.get_bytes(epss::EPSS_URL, epss::MAX_GZ).await?;
     let file = epss::parse(&gz)?;
     if file.rows.is_empty() {
@@ -578,7 +577,9 @@ async fn fetch_epss<F: Fetch>(store: &mut CveStore, fetch: &F) -> Result<u64, As
     }
     let n = store.set_epss(&file.rows)? as u64;
     store.meta_set(epss::META_EPSS_INFO, &file.info)?;
-    Ok(n)
+    let ts = now_ms();
+    store.meta_set(epss::META_EPSS_TS, &ts.to_string())?;
+    Ok((n, ts))
 }
 
 #[cfg(test)]
@@ -819,6 +820,28 @@ cve,epss,percentile\nCVE-2021-44228,0.94358,0.99957\nCVE-2014-0160,0.00043,0.081
     #[tokio::test]
     async fn epss_fetch_error_is_soft() {
         assert_soft_epss_failure(Err(AssessError::Http("boom".into()))).await;
+    }
+
+    #[tokio::test]
+    async fn store_error_writing_the_epss_mark_is_soft() {
+        let mut store = CveStore::open_in_memory().unwrap();
+        store
+            .conn
+            .execute_batch(
+                "CREATE TRIGGER no_epss_ts BEFORE INSERT ON meta WHEN NEW.key='epss_ts_ms'
+                 BEGIN SELECT RAISE(ABORT,'boom'); END;",
+            )
+            .unwrap();
+        let s = run(&mut store, &Canned::feeds(Ok(gz(EPSS_SAMPLE))))
+            .await
+            .unwrap();
+        assert_eq!(s.kev, 2);
+        assert_eq!(s.epss, None);
+        assert_eq!(s.epss_ts_ms, None);
+        assert!(s.epss_error.is_some());
+        assert!(store.meta_get(META_NVD_TS).unwrap().is_some());
+        assert!(store.meta_get(META_KEV_TS).unwrap().is_some());
+        assert_eq!(store.meta_get(epss::META_EPSS_TS).unwrap(), None);
     }
 
     #[tokio::test]

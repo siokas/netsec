@@ -9,6 +9,12 @@ pub const EPSS_URL: &str = "https://epss.empiricalsecurity.com/epss_scores-curre
 pub const MAX_GZ: usize = 64 << 20;
 /// Largest accepted CSV after decompression.
 pub const MAX_CSV: usize = 256 << 20;
+/// Most data rows accepted in one file.
+pub const MAX_ROWS: usize = 2_000_000;
+/// Longest `info` comment line kept, in bytes.
+pub const MAX_INFO: usize = 1024;
+/// Longest CVE id accepted; a longer one skips its row.
+pub const MAX_CVE_ID: usize = 32;
 pub const META_EPSS_TS: &str = "epss_ts_ms";
 pub const META_EPSS_INFO: &str = "epss_info";
 
@@ -34,8 +40,12 @@ fn bad(msg: impl Into<String>) -> AssessError {
 
 /// Parse a gzip-compressed EPSS CSV. Columns are found by header name, extra
 /// columns are ignored, bad rows are skipped and counted; more than 1% bad
-/// rows fails.
+/// rows fails, and so do more than `MAX_ROWS` rows.
 pub fn parse(gz: &[u8]) -> Result<EpssFile, AssessError> {
+    parse_with(gz, MAX_ROWS)
+}
+
+fn parse_with(gz: &[u8], max_rows: usize) -> Result<EpssFile, AssessError> {
     if gz.is_empty() {
         return Err(bad("EPSS body is empty"));
     }
@@ -62,7 +72,7 @@ pub fn parse(gz: &[u8]) -> Result<EpssFile, AssessError> {
         if first {
             first = false;
             if line.starts_with('#') {
-                info = line.to_string();
+                info = truncate(line, MAX_INFO).to_string();
                 continue;
             }
         }
@@ -80,6 +90,9 @@ pub fn parse(gz: &[u8]) -> Result<EpssFile, AssessError> {
             cols = Some((find("cve")?, find("epss")?, find("percentile")?));
             continue;
         };
+        if rows.len() as u64 + skipped >= max_rows as u64 {
+            return Err(bad(format!("EPSS file has more than {max_rows} rows")));
+        }
         match parse_row(line, ci, ei, pi) {
             Some(r) => rows.push(r),
             None => skipped += 1,
@@ -104,7 +117,7 @@ pub fn parse(gz: &[u8]) -> Result<EpssFile, AssessError> {
 fn parse_row(line: &str, ci: usize, ei: usize, pi: usize) -> Option<EpssRow> {
     let f: Vec<&str> = line.split(',').map(str::trim).collect();
     let cve_id = *f.get(ci)?;
-    if !cve_id.starts_with("CVE-") {
+    if !cve_id.starts_with("CVE-") || cve_id.len() > MAX_CVE_ID {
         return None;
     }
     let unit = |s: &str| {
@@ -117,6 +130,15 @@ fn parse_row(line: &str, ci: usize, ei: usize, pi: usize) -> Option<EpssRow> {
         score: unit(f.get(ei)?)?,
         percentile: unit(f.get(pi)?)?,
     })
+}
+
+/// `s` cut to at most `max` bytes, on a char boundary.
+fn truncate(s: &str, max: usize) -> &str {
+    let mut end = s.len().min(max);
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 /// `"2026-12-16"` out of `"#model_version:v2026.06.15,score_date:2026-12-16T00:00:00+0000"`.
@@ -208,6 +230,41 @@ cve,epss,percentile\nCVE-2021-44228,0.94358,0.99957\nCVE-2020-0001,0.00043,0.081
     #[test]
     fn oversize_compressed_fails() {
         assert!(parse(&vec![0u8; MAX_GZ + 1]).is_err());
+    }
+    #[test]
+    fn more_than_max_rows_fails() {
+        assert_eq!(
+            parse_with(&gz(&with_good_rows(3, "")), 3)
+                .unwrap()
+                .rows
+                .len(),
+            3
+        );
+        assert!(parse_with(&gz(&with_good_rows(4, "")), 3).is_err());
+    }
+    #[test]
+    fn long_info_is_truncated_on_a_char_boundary() {
+        // "é" is two bytes: 1023 ASCII bytes then "é" crosses the limit.
+        let info = format!("#{}é{}", "a".repeat(1022), "b".repeat(5000));
+        let f = parse(&gz(&format!(
+            "{info}\ncve,epss,percentile\nCVE-2020-0001,0.1,0.5\n"
+        )))
+        .unwrap();
+        assert!(f.info.len() <= MAX_INFO);
+        assert_eq!(f.info, format!("#{}", "a".repeat(1022)));
+        let short = format!("#{}", "c".repeat(MAX_INFO - 1));
+        let f = parse(&gz(&format!(
+            "{short}\ncve,epss,percentile\nCVE-2020-0001,0.1,0.5\n"
+        )))
+        .unwrap();
+        assert_eq!(f.info, short);
+    }
+    #[test]
+    fn overlong_cve_id_is_skipped_and_counted() {
+        let long = format!("CVE-2020-{}", "1".repeat(MAX_CVE_ID));
+        let f = parse(&gz(&with_good_rows(200, &format!("{long},0.1,0.5\n")))).unwrap();
+        assert_eq!((f.rows.len(), f.skipped), (200, 1));
+        assert!(f.rows.iter().all(|r| r.cve_id.len() <= MAX_CVE_ID));
     }
     #[test]
     fn score_date_absent() {
