@@ -80,39 +80,63 @@ fn display_name(vendor: Option<&str>, product: Option<&str>) -> String {
     }
 }
 
+/// The Recog files a piece of text is tried against, and the exact strings fed to each: the
+/// one preparation shared by the stored evidence and by a live reply (`recognise_live`). A
+/// banner goes to the file of the port's service (FTP and SMTP greetings also in brackets), a
+/// `Server` header to the HTTP servers file. Titles are not handled here.
+fn prepared(port: &PortDetail, evidence: Evidence, text: &str) -> Vec<(Db, String)> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    match evidence {
+        Evidence::Banner => {
+            let (db, wrapped) = match port.service.as_str() {
+                "ssh" => (Db::SshBanners, false),
+                "ftp" => (Db::FtpBanners, true),
+                "smtp" => (Db::SmtpBanners, true),
+                "pop3" => (Db::PopBanners, false),
+                "imap" => (Db::ImapBanners, false),
+                "mysql" => (Db::MysqlBanners, false),
+                _ => return Vec::new(),
+            };
+            let mut out = vec![(db, text.to_string())];
+            if wrapped {
+                out.push((db, format!("({text})")));
+            }
+            out
+        }
+        Evidence::Server => vec![(Db::HttpServers, text.to_string())],
+        Evidence::Title => vec![(Db::HtmlTitle, text.to_string())],
+        Evidence::Alias => Vec::new(),
+    }
+}
+
 /// The Recog inputs for a port: file, kind of evidence, text. Only forms the scanner really
 /// stores are fed to Recog (see `.superpowers/sdd/.../task-9-evidence-rows.md`).
 fn inputs(port: &PortDetail) -> Vec<(Db, Evidence, String)> {
     let mut out = Vec::new();
     let version = port.version.as_deref().filter(|v| !v.is_empty());
-    let banner = |out: &mut Vec<_>, db: Db, wrapped: bool| {
-        if let Some(v) = version {
-            out.push((db, Evidence::Banner, v.to_string()));
-            if wrapped {
-                out.push((db, Evidence::Banner, format!("({v})")));
-            }
-        }
-    };
-    match port.service.as_str() {
-        "ssh" => banner(&mut out, Db::SshBanners, false),
-        "ftp" => banner(&mut out, Db::FtpBanners, true),
-        "smtp" => banner(&mut out, Db::SmtpBanners, true),
-        "pop3" => banner(&mut out, Db::PopBanners, false),
-        "imap" => banner(&mut out, Db::ImapBanners, false),
-        "mysql" => banner(&mut out, Db::MysqlBanners, false),
-        _ => {}
-    }
-    if let Some(h) = &port.http {
-        for (db, ev, text) in [
-            (Db::HttpServers, Evidence::Server, h.server.as_deref()),
-            (Db::HtmlTitle, Evidence::Title, h.title.as_deref()),
-        ] {
-            if let Some(t) = text.filter(|t| !t.is_empty()) {
-                out.push((db, ev, t.to_string()));
-            }
+    let http = port.http.as_ref();
+    let stored = [
+        (Evidence::Banner, version),
+        (Evidence::Server, http.and_then(|h| h.server.as_deref())),
+        (Evidence::Title, http.and_then(|h| h.title.as_deref())),
+    ];
+    for (ev, text) in stored {
+        for (db, t) in prepared(port, ev, text.unwrap_or_default()) {
+            out.push((db, ev, t));
         }
     }
     out
+}
+
+/// What a live reply (a `Server` header or a greeting banner) recognises on this port, prepared
+/// exactly like the stored evidence. Used by `verify.*` to confirm a recognition. Sends nothing.
+pub(crate) fn recognise_live(port: &PortDetail, evidence: Evidence, live: &str) -> Vec<Recognised> {
+    prepared(port, evidence, live)
+        .into_iter()
+        .filter_map(|(db, t)| from_recog(db, evidence, &t))
+        .collect()
 }
 
 fn from_recog(db: Db, evidence: Evidence, input: &str) -> Option<Recognised> {

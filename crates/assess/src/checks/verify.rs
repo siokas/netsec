@@ -4,10 +4,10 @@
 use super::{AssessFinding, Check, CheckCtx, device_ip, split_product_version};
 use crate::audit::AuditEntry;
 use crate::cvedb::r#match::Confidence;
-use crate::cvedb::r#match::{CveMatch, match_cves, normalize};
+use crate::cvedb::r#match::{CveMatch, match_cves};
+use crate::recog::recognise::{Evidence, Recognised, recognise, recognise_live};
 use futures::future::BoxFuture;
 use netsec_proto::v1::{DeviceDetail, PortDetail, Severity};
-use std::net::IpAddr;
 
 pub struct VerifyHttpUnauth;
 pub struct VerifyBanner;
@@ -15,16 +15,33 @@ pub struct VerifyBanner;
 /// Raw-print and LPD ports: nothing is sent to them, not even a banner read.
 const CONNECT_ONLY: [u16; 9] = [9100, 9101, 9102, 9103, 9104, 9105, 9106, 9107, 515];
 
-fn target(ctx: &CheckCtx<'_>) -> Option<(IpAddr, String, Vec<CveMatch>)> {
-    let ip = device_ip(ctx.dev)?;
-    let (product, version) = ctx
-        .port
-        .version
-        .as_deref()
-        .and_then(split_product_version)?;
-    let (vendor, prod) = normalize(&product)?;
-    let m = match_cves(ctx.store, &vendor, &prod, &version).ok()?;
-    (!m.is_empty()).then_some((ip, version, m))
+/// Evidence each check may act on. Titles are never used: a page title is too weak a reason to
+/// send anything to a device.
+const HTTP_KINDS: [Evidence; 2] = [Evidence::Alias, Evidence::Server];
+const BANNER_KINDS: [Evidence; 2] = [Evidence::Alias, Evidence::Banner];
+
+/// The port's recognitions of the given kinds that have at least one CVE match.
+fn targets(ctx: &CheckCtx<'_>, kinds: &[Evidence]) -> Vec<(Recognised, Vec<CveMatch>)> {
+    recognise(ctx.port)
+        .into_iter()
+        .filter(|r| kinds.contains(&r.evidence))
+        .filter_map(|r| {
+            let m = match_cves(ctx.store, &r.vendor, &r.product, &r.version).ok()?;
+            (!m.is_empty()).then_some((r, m))
+        })
+        .collect()
+}
+
+/// Is `r` confirmed by the live text? The alias path keeps its old rule (the version appears in
+/// the reply). A Recog recognition needs the reply to give the same vendor, product and version.
+fn is_confirmed(port: &PortDetail, r: &Recognised, live: &str) -> bool {
+    match r.evidence {
+        Evidence::Alias => contains_version(live, &r.version),
+        Evidence::Server | Evidence::Banner => recognise_live(port, r.evidence, live)
+            .iter()
+            .any(|l| (&l.vendor, &l.product, &l.version) == (&r.vendor, &r.product, &r.version)),
+        Evidence::Title => false,
+    }
 }
 
 fn entry(ctx: &CheckCtx<'_>, check: &dyn Check, sent: &str) -> AuditEntry {
@@ -110,45 +127,56 @@ impl Check for VerifyHttpUnauth {
     }
     fn applies(&self, _: &DeviceDetail, port: &PortDetail) -> bool {
         port.http.is_some()
-            && port
+            && (port
                 .version
                 .as_deref()
                 .and_then(split_product_version)
                 .is_some()
+                || recognise(port)
+                    .iter()
+                    .any(|r| HTTP_KINDS.contains(&r.evidence)))
     }
     fn run<'a>(&'a self, ctx: &'a CheckCtx<'a>) -> BoxFuture<'a, Vec<AssessFinding>> {
         // The store is not Sync: resolve everything that needs it before the future is built.
-        let Some((ip, version, ms)) = target(ctx) else {
+        let ip = device_ip(ctx.dev);
+        let ts = targets(ctx, &HTTP_KINDS);
+        let Some(ip) = ip.filter(|_| !ts.is_empty()) else {
             return Box::pin(async { vec![] });
         };
         let (audit, entry) = (
             ctx.audit.clone(),
             entry(ctx, self, "plain HTTP GET / (no body, no credentials)"),
         );
-        let (conn, port) = (ctx.connector, ctx.port.port);
+        let (conn, port) = (ctx.connector, ctx.port);
         let base = AssessFinding::new(ctx, self.id(), Severity::Info);
         Box::pin(async move {
             // Audit first: if it cannot be recorded, nothing is sent.
             if audit.append(&entry).is_err() {
                 return vec![];
             }
-            let raw = conn.get(ip, port, "/").await;
-            match parse_reply(&raw) {
-                Some((status, server))
-                    if !matches!(status, 401 | 403 | 407)
-                        && contains_version(&server, &version) =>
-                {
+            // One probe, whatever the number of recognitions.
+            let raw = conn.get(ip, port.port, "/").await;
+            let Some((status, server)) = parse_reply(&raw) else {
+                return vec![];
+            };
+            if matches!(status, 401 | 403 | 407) {
+                return vec![];
+            }
+            ts.into_iter()
+                .filter(|(r, _)| is_confirmed(port, r, &server))
+                .flat_map(|(r, ms)| {
+                    let version = &r.version;
                     confirmed(
                         &base,
                         self.id(),
                         ms,
                         &format!(
-                            "GET / answered {status} without credentials and the Server header reports version {version}."
+                            "GET / answered {status} without credentials and the Server header reports {} version {version}.",
+                            r.display
                         ),
                     )
-                }
-                _ => vec![],
-            }
+                })
+                .collect()
         })
     }
 }
@@ -169,14 +197,23 @@ impl Check for VerifyBanner {
     fn applies(&self, _: &DeviceDetail, port: &PortDetail) -> bool {
         port.http.is_none()
             && !CONNECT_ONLY.contains(&port.port)
-            && port
+            && (port
                 .version
                 .as_deref()
                 .and_then(split_product_version)
                 .is_some()
+                || recognise(port)
+                    .iter()
+                    .any(|r| BANNER_KINDS.contains(&r.evidence)))
     }
     fn run<'a>(&'a self, ctx: &'a CheckCtx<'a>) -> BoxFuture<'a, Vec<AssessFinding>> {
-        let Some((ip, version, ms)) = target(ctx) else {
+        let ip = device_ip(ctx.dev);
+        let ts = if CONNECT_ONLY.contains(&ctx.port.port) {
+            Vec::new()
+        } else {
+            targets(ctx, &BANNER_KINDS)
+        };
+        let Some(ip) = ip.filter(|_| !ts.is_empty()) else {
             return Box::pin(async { vec![] });
         };
         let (audit, entry) = (
@@ -187,23 +224,39 @@ impl Check for VerifyBanner {
                 "connected and read the greeting banner; sent nothing",
             ),
         );
-        let (conn, port) = (ctx.connector, ctx.port.port);
+        let (conn, port) = (ctx.connector, ctx.port);
         let base = AssessFinding::new(ctx, self.id(), Severity::Info);
         Box::pin(async move {
             if audit.append(&entry).is_err() {
                 return vec![];
             }
-            let raw = conn.banner(ip, port).await;
-            if contains_version(&String::from_utf8_lossy(&raw), &version) {
-                confirmed(
-                    &base,
-                    self.id(),
-                    ms,
-                    &format!("The live banner reports version {version}."),
-                )
-            } else {
-                vec![]
-            }
+            let raw = conn.banner(ip, port.port).await;
+            let text = String::from_utf8_lossy(&raw);
+            // Recog sees the greeting line as the scanner stores it; the alias path keeps
+            // searching the whole reply.
+            let line = text.lines().next().unwrap_or_default().trim();
+            ts.into_iter()
+                .filter(|(r, _)| {
+                    is_confirmed(
+                        port,
+                        r,
+                        if r.evidence == Evidence::Alias {
+                            &text
+                        } else {
+                            line
+                        },
+                    )
+                })
+                .flat_map(|(r, ms)| {
+                    let version = &r.version;
+                    confirmed(
+                        &base,
+                        self.id(),
+                        ms,
+                        &format!("The live banner reports {} version {version}.", r.display),
+                    )
+                })
+                .collect()
         })
     }
 }
@@ -250,7 +303,16 @@ mod tests {
         conn: &FakeConnector,
         tag: &str,
     ) -> (Vec<AssessFinding>, Vec<crate::audit::AuditEntry>) {
-        let store = store();
+        run_on(&store(), c, p, conn, tag).await
+    }
+
+    async fn run_on(
+        store: &crate::cvedb::CveStore,
+        c: &dyn Check,
+        p: PortDetail,
+        conn: &FakeConnector,
+        tag: &str,
+    ) -> (Vec<AssessFinding>, Vec<crate::audit::AuditEntry>) {
         let d = dev(vec![p.clone()]);
         let path =
             std::env::temp_dir().join(format!("netsec-ver-{}-{tag}.log", std::process::id()));
@@ -259,7 +321,7 @@ mod tests {
         let ctx = CheckCtx {
             dev: &d,
             port: &p,
-            store: &store,
+            store,
             connector: conn,
             now_ms: 9,
             audit: &audit,
@@ -358,5 +420,143 @@ mod tests {
             ..Default::default()
         };
         assert!(run(&c, p, &none, "f").await.0.is_empty());
+    }
+
+    /// The Apache CVE plus one for Monit 5.6 (a product only Recog knows), with an EPSS score.
+    fn recog_store() -> crate::cvedb::CveStore {
+        let mut s = store();
+        s.upsert(
+            &[crate::cvedb::CveRow {
+                id: "CVE-2099-0001".into(),
+                published_ms: 1,
+                modified_ms: 1,
+                cvss: Some(9.8),
+                severity: Severity::Critical,
+                summary: "x".into(),
+                kev: false,
+                kev_added_ms: None,
+                epss: None,
+                epss_percentile: None,
+            }],
+            &[crate::cvedb::CpeRange {
+                cve_id: "CVE-2099-0001".into(),
+                vendor: "tildeslash".into(),
+                product: "monit".into(),
+                version_start: Some("5.6".into()),
+                version_end: Some("5.6".into()),
+                start_incl: true,
+                end_incl: true,
+            }],
+        )
+        .unwrap();
+        s.set_epss(&[crate::cvedb::epss::EpssRow {
+            cve_id: "CVE-2099-0001".into(),
+            score: 0.42,
+            percentile: 0.97,
+        }])
+        .unwrap();
+        s
+    }
+
+    fn http_with(server: Option<&str>, title: Option<&str>) -> PortDetail {
+        let mut p = port(80, "http");
+        p.http = Some(netsec_proto::v1::PortHttp {
+            status: 200,
+            server: server.map(Into::into),
+            title: title.map(Into::into),
+            auth_scheme: None,
+            location: None,
+            password_form: false,
+        });
+        p
+    }
+
+    fn reply(server: &str) -> FakeConnector {
+        FakeConnector {
+            get_reply: format!("HTTP/1.1 200 OK\r\nServer: {server}\r\n\r\nhi").into_bytes(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn http_unauth_applies_to_recog_server_port() {
+        let p = http_with(Some("monit 5.6"), None);
+        assert!(p.version.is_none());
+        assert!(VerifyHttpUnauth.applies(&dev(vec![]), &p));
+        // not the banner check: the port speaks HTTP
+        assert!(!VerifyBanner.applies(&dev(vec![]), &p));
+    }
+
+    #[tokio::test]
+    async fn title_only_recognition_never_applies() {
+        let p = http_with(None, Some("monit 5.6"));
+        assert!(!VerifyHttpUnauth.applies(&dev(vec![]), &p));
+        assert!(!VerifyBanner.applies(&dev(vec![]), &p));
+        let conn = FakeConnector::default();
+        let (f, audit) = run_on(&recog_store(), &VerifyHttpUnauth, p.clone(), &conn, "t1").await;
+        assert!(f.is_empty() && audit.is_empty());
+        let (f, audit) = run_on(&recog_store(), &VerifyBanner, p, &conn, "t2").await;
+        assert!(f.is_empty() && audit.is_empty());
+        assert!(conn.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn confirms_when_live_server_header_gives_same_recognition() {
+        let p = http_with(Some("monit 5.6"), None);
+        let conn = reply("monit 5.6");
+        let (f, audit) = run_on(&recog_store(), &VerifyHttpUnauth, p, &conn, "r1").await;
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].cve_id.as_deref(), Some("CVE-2099-0001"));
+        assert_eq!(f[0].confidence, Confidence::Confirmed);
+        assert_eq!(f[0].epss, Some(0.42));
+        assert_eq!(f[0].epss_percentile, Some(0.97));
+        assert_eq!(*conn.calls.lock().unwrap(), vec!["get 80 /".to_string()]);
+        assert_eq!(audit.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn does_not_confirm_when_live_version_differs() {
+        let p = http_with(Some("monit 5.6"), None);
+        let conn = reply("monit 5.7");
+        let (f, audit) = run_on(&recog_store(), &VerifyHttpUnauth, p, &conn, "r2").await;
+        assert!(f.is_empty());
+        assert_eq!(audit.len(), 1, "the probe was still sent and audited");
+    }
+
+    #[tokio::test]
+    async fn does_not_confirm_when_live_product_differs() {
+        let p = http_with(Some("monit 5.6"), None);
+        // the same version number, another recognised product
+        let conn = reply("nginx/5.6");
+        let (f, _) = run_on(&recog_store(), &VerifyHttpUnauth, p, &conn, "r3").await;
+        assert!(f.is_empty());
+    }
+
+    #[tokio::test]
+    async fn two_recognitions_one_probe_one_audit_entry() {
+        let mut p = http_with(Some("monit 5.6"), None);
+        p.version = Some("Apache httpd 2.4.49".into());
+        assert_eq!(crate::recog::recognise::recognise(&p).len(), 2);
+        let conn = reply("Apache/2.4.49 (Unix)");
+        let (f, audit) = run_on(&recog_store(), &VerifyHttpUnauth, p, &conn, "r4").await;
+        // only the recognition the live reply confirms yields a finding
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].cve_id.as_deref(), Some("CVE-2021-41773"));
+        assert_eq!(conn.calls.lock().unwrap().len(), 1);
+        assert_eq!(audit.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn connect_only_port_is_never_probed() {
+        let mut p = port(9100, "ssh");
+        p.version = Some("OpenSSH_8.9p1 Ubuntu-3".into());
+        let conn = FakeConnector {
+            banner_reply: b"SSH-2.0-OpenSSH_8.9p1\r\n".to_vec(),
+            ..Default::default()
+        };
+        assert!(!VerifyBanner.applies(&dev(vec![]), &p));
+        let (f, audit) = run_on(&recog_store(), &VerifyBanner, p, &conn, "r5").await;
+        assert!(f.is_empty() && audit.is_empty());
+        assert!(conn.calls.lock().unwrap().is_empty());
     }
 }
