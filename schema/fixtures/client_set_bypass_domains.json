@@ -1,0 +1,8 @@
+{
+  "type": "set_bypass_domains",
+  "id": 55,
+  "domains": [
+    "bank.example",
+    "*.update.example"
+  ]
+}

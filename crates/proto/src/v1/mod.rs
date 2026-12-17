@@ -61,6 +61,16 @@ pub enum ClientMessage {
     CancelCveUpdate(Simple),
     GetCveDbStatus(Simple),
     GetReport(EngagementRef),
+    // Phase 5: TLS inspection (see `docs/PROTOCOL.md`, "TLS inspection").
+    GetTlsiStatus(Simple),
+    CreateCa(Simple),
+    RemoveCa(Simple),
+    ExportCaCert(Simple),
+    SetInspectedApps(SetInspectedApps),
+    SetBypassDomains(SetBypassDomains),
+    GetExchanges(GetExchanges),
+    RevealHeader(RevealHeader),
+    ClearExchanges(Simple),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -112,6 +122,9 @@ pub enum Topic {
     Devices,
     /// Assessment: `assessment_status` and `cve_db_status` pushes.
     Assess,
+    /// TLS inspection: `tlsi_status` on subscribe, then whenever it changes.
+    /// Exchanges are fetched with `get_exchanges`, never pushed.
+    Tlsi,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -290,6 +303,12 @@ pub enum ServerMessage {
     Findings(AssessFindings),
     CveDbStatus(CveDbStatus),
     Report(Report),
+    // Phase 5: TLS inspection.
+    TlsiStatus(TlsiStatus),
+    CaCert(CaCert),
+    Exchanges(Exchanges),
+    /// Reply to `reveal_header` only.
+    HeaderValue(HeaderValue),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -506,6 +525,11 @@ pub enum ErrorCode {
     NeedsUpdate,
     /// The Mac is no longer on the network the assessment started on.
     NetworkChanged,
+    // Phase 5: TLS inspection.
+    /// Another proxy is already configured on this Mac; inspection will not override it.
+    ExistingProxy,
+    /// The action needs the inspection CA, and none exists: run `create_ca`.
+    CaMissing,
 }
 
 /// Root type used only for JSON Schema export.
@@ -557,6 +581,15 @@ impl ClientMessage {
             Self::StartAssessment(m) => m.id,
             Self::AcknowledgeFinding(m) => m.id,
             Self::UpdateCveDb(m) => m.id,
+            Self::GetTlsiStatus(m)
+            | Self::CreateCa(m)
+            | Self::RemoveCa(m)
+            | Self::ExportCaCert(m)
+            | Self::ClearExchanges(m) => m.id,
+            Self::SetInspectedApps(m) => m.id,
+            Self::SetBypassDomains(m) => m.id,
+            Self::GetExchanges(m) => m.id,
+            Self::RevealHeader(m) => m.id,
         }
     }
 }

@@ -219,12 +219,65 @@
         "finding_count"
       ]
     },
+    "CaCert": {
+      "description": "Reply to `export_ca_cert`: the public certificate only.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "pem": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "pem"
+      ]
+    },
+    "CaState": {
+      "description": "Whether the local inspection CA exists. Never carries key material.",
+      "type": "string",
+      "enum": [
+        "missing",
+        "present"
+      ]
+    },
     "CaptureMode": {
       "type": "string",
       "enum": [
         "pktap",
         "bpf",
         "replay"
+      ]
+    },
+    "CertError": {
+      "description": "An upstream certificate the proxy refused; the client's connection failed.",
+      "type": "object",
+      "properties": {
+        "app_key": {
+          "type": "string"
+        },
+        "at_ms": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "host": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "app_key",
+        "host",
+        "reason",
+        "at_ms"
       ]
     },
     "ClientMessage": {
@@ -1337,6 +1390,254 @@
             "type",
             "engagement_id"
           ]
+        },
+        {
+          "description": "A request with no parameters besides the optional correlation id.",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "get_tlsi_status"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "A request with no parameters besides the optional correlation id.",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "create_ca"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "A request with no parameters besides the optional correlation id.",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "remove_ca"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "A request with no parameters besides the optional correlation id.",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "export_ca_cert"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Selects the apps whose HTTPS traffic is inspected (replaces the list).",
+          "type": "object",
+          "properties": {
+            "apps": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "set_inspected_apps"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "apps"
+          ]
+        },
+        {
+          "description": "Hosts never decrypted (replaces the list): hostnames or `*.suffix`.",
+          "type": "object",
+          "properties": {
+            "domains": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "set_bypass_domains"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "domains"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "app_key": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "host": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "limit": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "since_id": {
+              "description": "Only exchanges with an id greater than this.",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "get_exchanges"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "limit"
+          ]
+        },
+        {
+          "description": "Asks for the unmasked value of one header of one exchange.",
+          "type": "object",
+          "properties": {
+            "exchange_id": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "name": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "reveal_header"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "exchange_id",
+            "name"
+          ]
+        },
+        {
+          "description": "A request with no parameters besides the optional correlation id.",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "clear_exchanges"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
         }
       ]
     },
@@ -2059,6 +2360,16 @@
           "description": "The Mac is no longer on the network the assessment started on.",
           "type": "string",
           "const": "network_changed"
+        },
+        {
+          "description": "Another proxy is already configured on this Mac; inspection will not override it.",
+          "type": "string",
+          "const": "existing_proxy"
+        },
+        {
+          "description": "The action needs the inspection CA, and none exists: run `create_ca`.",
+          "type": "string",
+          "const": "ca_missing"
         }
       ]
     },
@@ -2083,6 +2394,37 @@
       "required": [
         "code",
         "message"
+      ]
+    },
+    "ExchangeStateWire": {
+      "type": "string",
+      "enum": [
+        "complete",
+        "partial",
+        "unparsed"
+      ]
+    },
+    "Exchanges": {
+      "description": "Reply to `get_exchanges`, oldest first.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ProtoExchange"
+          }
+        }
+      },
+      "required": [
+        "items"
       ]
     },
     "Finding": {
@@ -2395,6 +2737,36 @@
         "flows"
       ]
     },
+    "HeaderValue": {
+      "description": "Reply to `reveal_header` only; never pushed on a topic.",
+      "type": "object",
+      "properties": {
+        "exchange_id": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "id": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "name": {
+          "type": "string"
+        },
+        "value": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "exchange_id",
+        "name",
+        "value"
+      ]
+    },
     "InterfaceInfo": {
       "type": "object",
       "properties": {
@@ -2465,6 +2837,22 @@
       },
       "required": [
         "networks"
+      ]
+    },
+    "PinnedHost": {
+      "description": "A host the proxy relays untouched for one app (certificate pinning or a\nserver that cannot speak HTTP/1.1 through the proxy).",
+      "type": "object",
+      "properties": {
+        "app_key": {
+          "type": "string"
+        },
+        "host": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "app_key",
+        "host"
       ]
     },
     "PortDetail": {
@@ -2685,6 +3073,15 @@
         "sha256"
       ]
     },
+    "PreviewKind": {
+      "type": "string",
+      "enum": [
+        "none",
+        "text",
+        "binary",
+        "compressed"
+      ]
+    },
     "ProcessDetails": {
       "type": "object",
       "properties": {
@@ -2791,6 +3188,133 @@
         "state"
       ]
     },
+    "ProtoExchange": {
+      "description": "One HTTP/1.1 request and response seen on an intercepted connection.\nCredential header values (`Authorization`, `Proxy-Authorization`,\n`Cookie`, `Set-Cookie`) are the literal `\"<masked>\"`; `reveal_header`\nreturns one real value.",
+      "type": "object",
+      "properties": {
+        "app_key": {
+          "type": "string"
+        },
+        "app_name": {
+          "type": "string"
+        },
+        "duration_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "host": {
+          "type": "string"
+        },
+        "id": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "method": {
+          "type": "string"
+        },
+        "pid": {
+          "type": "integer",
+          "format": "int32"
+        },
+        "port": {
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "req_headers": {
+          "description": "`[name, value]` pairs in wire order.",
+          "type": "array",
+          "items": {
+            "type": "array",
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "req_preview": {
+          "$ref": "#/$defs/ProtoPreview"
+        },
+        "req_size": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "resp_headers": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "maxItems": 2,
+            "minItems": 2,
+            "prefixItems": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "resp_preview": {
+          "$ref": "#/$defs/ProtoPreview"
+        },
+        "resp_size": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "started_ms": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "state": {
+          "$ref": "#/$defs/ExchangeStateWire"
+        },
+        "status": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "target": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "app_key",
+        "app_name",
+        "pid",
+        "host",
+        "port",
+        "method",
+        "target",
+        "req_headers",
+        "resp_headers",
+        "req_size",
+        "resp_size",
+        "started_ms",
+        "req_preview",
+        "resp_preview",
+        "state"
+      ]
+    },
     "ProtoFinding": {
       "description": "One assessment finding. Never carries any secret.",
       "type": "object",
@@ -2878,6 +3402,44 @@
         "state",
         "first_seen_ms",
         "last_seen_ms"
+      ]
+    },
+    "ProtoPreview": {
+      "description": "A body preview (at most 16 KiB per direction, after decompression).",
+      "type": "object",
+      "properties": {
+        "content_type": {
+          "description": "For `binary`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "encoding": {
+          "description": "For `compressed`: the `Content-Encoding` that could not be shown.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/PreviewKind"
+        },
+        "text": {
+          "description": "The text, for `kind: text`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "truncated": {
+          "description": "The preview is shorter than the full content.",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "kind",
+        "truncated"
       ]
     },
     "RemoteName": {
@@ -3826,6 +4388,59 @@
           "required": [
             "type"
           ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "tlsi_status"
+            }
+          },
+          "$ref": "#/$defs/TlsiStatus",
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "ca_cert"
+            }
+          },
+          "$ref": "#/$defs/CaCert",
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "exchanges"
+            }
+          },
+          "$ref": "#/$defs/Exchanges",
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Reply to `reveal_header` only.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "header_value"
+            }
+          },
+          "$ref": "#/$defs/HeaderValue",
+          "required": [
+            "type"
+          ]
         }
       ]
     },
@@ -3967,6 +4582,129 @@
         "alpn"
       ]
     },
+    "TlsiCounters": {
+      "type": "object",
+      "properties": {
+        "dropped_events": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "exchanges": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "intercepted": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "tunneled": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "intercepted",
+        "tunneled",
+        "exchanges",
+        "dropped_events"
+      ]
+    },
+    "TlsiStatus": {
+      "description": "State of TLS inspection. Reply to `get_tlsi_status` and the CA / app /\nbypass requests; pushed on the `tlsi` topic when it changes.\n\n`inactive_reason` is one of `\"disabled\"`, `\"no_ca\"`, `\"no_apps\"`,\n`\"existing_proxy\"`, `\"listener_failed\"`, `\"proxy_setting_failed\"`.",
+      "type": "object",
+      "properties": {
+        "active": {
+          "description": "The proxy is listening and the system proxy entry is in place.",
+          "type": "boolean"
+        },
+        "apps": {
+          "description": "App keys selected for inspection.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "bypass": {
+          "description": "Bypass entries: hostnames or `*.suffix`.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "ca": {
+          "$ref": "#/$defs/CaState"
+        },
+        "ca_fingerprint": {
+          "description": "SHA-256 of the CA certificate, uppercase hex pairs separated by colons.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cert_errors": {
+          "description": "Recent upstream certificate failures, newest last.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CertError"
+          }
+        },
+        "counters": {
+          "$ref": "#/$defs/TlsiCounters"
+        },
+        "id": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "inactive_reason": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pinned": {
+          "description": "Hosts relayed untouched because they pin their certificate.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PinnedHost"
+          }
+        },
+        "port": {
+          "description": "The loopback port of the proxy while `active`.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "tls_failed": {
+          "description": "Hosts relayed untouched because the server could not speak HTTP/1.1\nthrough the proxy or failed repeatedly.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PinnedHost"
+          }
+        }
+      },
+      "required": [
+        "ca",
+        "active",
+        "apps",
+        "bypass",
+        "pinned",
+        "tls_failed",
+        "cert_errors",
+        "counters"
+      ]
+    },
     "ToolInfo": {
       "type": "object",
       "properties": {
@@ -4038,6 +4776,11 @@
           "description": "Assessment: `assessment_status` and `cve_db_status` pushes.",
           "type": "string",
           "const": "assess"
+        },
+        {
+          "description": "TLS inspection: `tlsi_status` on subscribe, then whenever it changes.\nExchanges are fetched with `get_exchanges`, never pushed.",
+          "type": "string",
+          "const": "tlsi"
         }
       ]
     },

@@ -25,7 +25,7 @@ Every message is a JSON object with a `type`. Requests may carry an `id`, which 
 
 | Client → daemon | Notes |
 |---|---|
-| `subscribe` / `unsubscribe` `{topics}` | topics: `flows`, `apps`, `dns`, `status`, `findings`, `rules`, `devices`. Subscribing sends a snapshot first, then deltas |
+| `subscribe` / `unsubscribe` `{topics}` | topics: `flows`, `apps`, `dns`, `status`, `findings`, `rules`, `devices`, `assess`, `tlsi`. Subscribing sends a snapshot first, then deltas |
 | `get_flows` `{limit 1..5000, filter?}` | filter: `text` (≤128 chars), `proto`, `active_only` |
 | `get_apps` `{window_secs 60..86400}` | the series covers at most the last hour |
 | `get_dns` `{limit 1..5000, since_ms?}` | |
@@ -135,6 +135,49 @@ Vulnerability assessment is additive: nothing in v1 changed. The capability stri
 **Secret.** `nvd_api_key` may appear in the `update_cve_db` request only. It is never returned in any reply, push, finding or report, and never logged.
 
 Error codes added with Assessment: `out_of_scope` (target outside the engagement scope), `not_authorised` (no active engagement covers the action, or it is outside its window), `no_inventory` (scan the network first), `needs_update` (the CVE database is empty or too old) and `network_changed` (the Mac left the network the assessment started on). `busy` and `unavailable` are reused.
+
+### TLS inspection (Phase 5, still protocol 1)
+
+TLS inspection is additive: nothing in v1 changed. It is watch-only and opt-in per app: the daemon runs a loopback CONNECT proxy and decrypts only the HTTPS traffic of the apps the user selected, using a local CA the user trusts themselves. The capability string is `tlsi` and the topic is `tlsi`; clients check `welcome.capabilities`. Subscribing to `tlsi` sends a `tlsi_status` first, then again whenever it changes. Exchanges are never pushed: clients fetch them with `get_exchanges` (use `since_id` to poll).
+
+| Client → daemon | Notes |
+|---|---|
+| `get_tlsi_status` | replies `tlsi_status` |
+| `create_ca` | creates the local CA; replies `tlsi_status`. If a CA already exists it is kept and the status is returned |
+| `remove_ca` | deletes the CA key and certificate and stops inspection; replies `tlsi_status`. Removing trust from the keychain is the user's step |
+| `export_ca_cert` | replies `ca_cert`; `ca_missing` when there is no CA |
+| `set_inspected_apps` `{apps}` | replaces the list. At most 64 app keys, each 1..=512 printable characters. Replies `tlsi_status`; `ca_missing` when the list is not empty and there is no CA, `existing_proxy` when another proxy is configured on this Mac |
+| `set_bypass_domains` `{domains}` | replaces the list of hosts that are never decrypted. At most 256 entries, each a hostname or `*.suffix`. Replies `tlsi_status` |
+| `get_exchanges` `{app_key?, host?, since_id?, limit}` | `limit` 1..=1000; `since_id` returns only exchanges with a greater id. Replies `exchanges`, oldest first |
+| `reveal_header` `{exchange_id, name}` | `name` is a header token. Replies `header_value`; `not_found` when the exchange or header is gone |
+| `clear_exchanges` | drops the stored exchanges; replies `ok` |
+
+| Daemon → client | When |
+|---|---|
+| `tlsi_status` `{ca, ca_fingerprint?, active, inactive_reason?, port?, apps, bypass, pinned, tls_failed, cert_errors, counters}` | reply to the requests above and the `tlsi` topic. `ca` is `missing` or `present`. `pinned` and `tls_failed` are lists of `{app_key, host}` that are relayed untouched (certificate pinning; a server that cannot speak HTTP/1.1 through the proxy or failed repeatedly). `cert_errors` is `{app_key, host, reason, at_ms}`. `counters` is `{intercepted, tunneled, exchanges, dropped_events}` |
+| `ca_cert` `{pem}` | reply to `export_ca_cert`. The public certificate only; the private key never leaves the daemon |
+| `exchanges` `{items}` | reply to `get_exchanges`. See below |
+| `header_value` `{exchange_id, name, value}` | reply to `reveal_header` only. Never pushed on a topic |
+
+`inactive_reason` is set when `active` is false and is one of:
+- `disabled`: inspection is switched off in the daemon configuration, or replay mode.
+- `no_ca`: there is no CA yet.
+- `no_apps`: no app is selected.
+- `existing_proxy`: another proxy is configured on this Mac; netsec does not override it.
+- `listener_failed`: the loopback listener could not start.
+- `proxy_setting_failed`: the temporary system proxy entry could not be set.
+
+The proxy listens on `127.0.0.1` and `::1` only, and `port` is the port while `active`. The system proxy entry is temporary: the daemon removes it before it closes the listener, and it disappears if the daemon dies, so apps then connect directly.
+
+**Exchange** (`exchanges.items[]`): `id`, `app_key`, `app_name`, `pid`, `host`, `port`, `method`, `target`, `status?`, `req_headers`, `resp_headers`, `req_size`, `resp_size`, `started_ms`, `duration_ms?`, `req_preview`, `resp_preview`, `state`.
+- Headers are arrays of `[name, value]` pairs in wire order. The values of `Authorization`, `Proxy-Authorization`, `Cookie` and `Set-Cookie` are the literal string `"<masked>"`; the real value is only returned by `reveal_header`.
+- `req_preview` / `resp_preview` are `{kind, text?, content_type?, encoding?, truncated}`. `kind` is `none`, `text` (with `text`), `binary` (with `content_type` when known) or `compressed` (with `encoding`, a `Content-Encoding` the daemon could not decode). The preview is at most 16 KiB after decompression; `truncated` is true when it is shorter than the content.
+- `state` is `complete`, `partial` (the connection ended early) or `unparsed` (the bytes were relayed but are not HTTP/1.1 the daemon could parse).
+- `req_size` and `resp_size` are the body bytes seen.
+
+**Secrets.** Decrypted content is held in the daemon's memory only (at most 5,000 exchanges / 64 MiB, oldest dropped first); it is never written to disk or logged. Credential header values leave the daemon only in a `header_value` reply.
+
+Error codes added with TLS inspection: `existing_proxy` (another proxy is already configured, so inspection did not start) and `ca_missing` (the action needs the CA and none exists). `unavailable`, `not_found`, `invalid_request` and `busy` are reused.
 
 ### Alerts (`finding`)
 

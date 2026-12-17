@@ -416,3 +416,308 @@ mod assess {
         }
     }
 }
+
+// ---------------------------------------------------------------- Phase 5: TLS inspection
+
+mod tlsi {
+    use super::parse;
+    use netsec_proto::v1::*;
+
+    fn fixture(name: &str) -> String {
+        std::fs::read_to_string(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../schema/fixtures")
+                .join(name),
+        )
+        .unwrap()
+    }
+
+    const CLIENT: [&str; 9] = [
+        "client_get_tlsi_status.json",
+        "client_create_ca.json",
+        "client_remove_ca.json",
+        "client_export_ca_cert.json",
+        "client_set_inspected_apps.json",
+        "client_set_bypass_domains.json",
+        "client_get_exchanges.json",
+        "client_reveal_header.json",
+        "client_clear_exchanges.json",
+    ];
+    const SERVER: [&str; 5] = [
+        "server_tlsi_status.json",
+        "server_tlsi_status_inactive.json",
+        "server_ca_cert.json",
+        "server_exchanges.json",
+        "server_header_value.json",
+    ];
+
+    #[test]
+    fn client_messages_round_trip() {
+        for name in CLIENT {
+            let m = parse(&fixture(name)).unwrap();
+            m.validate().unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(
+                parse(&serde_json::to_string(&m).unwrap()).unwrap(),
+                m,
+                "{name}"
+            );
+        }
+        // Without an id, and the minimal forms.
+        for s in [
+            r#"{"type":"get_tlsi_status"}"#,
+            r#"{"type":"create_ca"}"#,
+            r#"{"type":"set_inspected_apps","apps":[]}"#,
+            r#"{"type":"set_bypass_domains","domains":[]}"#,
+            r#"{"type":"get_exchanges","limit":1}"#,
+        ] {
+            let m = parse(s).unwrap();
+            m.validate().unwrap();
+            assert_eq!(parse(&serde_json::to_string(&m).unwrap()).unwrap(), m);
+        }
+    }
+
+    #[test]
+    fn server_messages_round_trip() {
+        for name in SERVER {
+            let m: ServerMessage = serde_json::from_str(&fixture(name)).unwrap();
+            let again: ServerMessage =
+                serde_json::from_str(&serde_json::to_string(&m).unwrap()).unwrap();
+            assert_eq!(again, m, "{name}");
+        }
+    }
+
+    #[test]
+    fn wire_names() {
+        for (v, s) in [
+            (serde_json::to_value(CaState::Missing).unwrap(), "missing"),
+            (serde_json::to_value(CaState::Present).unwrap(), "present"),
+            (serde_json::to_value(Topic::Tlsi).unwrap(), "tlsi"),
+            (
+                serde_json::to_value(ErrorCode::ExistingProxy).unwrap(),
+                "existing_proxy",
+            ),
+            (
+                serde_json::to_value(ErrorCode::CaMissing).unwrap(),
+                "ca_missing",
+            ),
+        ] {
+            assert_eq!(v, s);
+        }
+        for (name, ty) in [
+            ("client_get_tlsi_status.json", "get_tlsi_status"),
+            ("client_set_inspected_apps.json", "set_inspected_apps"),
+            ("client_reveal_header.json", "reveal_header"),
+            ("server_tlsi_status.json", "tlsi_status"),
+            ("server_ca_cert.json", "ca_cert"),
+            ("server_exchanges.json", "exchanges"),
+            ("server_header_value.json", "header_value"),
+        ] {
+            let v: serde_json::Value = serde_json::from_str(&fixture(name)).unwrap();
+            assert_eq!(v["type"], ty, "{name}");
+        }
+    }
+
+    #[test]
+    fn exchange_wire_shape() {
+        let v: serde_json::Value = serde_json::from_str(&fixture("server_exchanges.json")).unwrap();
+        let items = v["items"].as_array().unwrap();
+        let kinds: Vec<_> = items
+            .iter()
+            .flat_map(|e| [&e["req_preview"]["kind"], &e["resp_preview"]["kind"]])
+            .map(|k| k.as_str().unwrap().to_string())
+            .collect();
+        for k in ["none", "text", "binary", "compressed"] {
+            assert!(kinds.iter().any(|x| x == k), "{k}");
+        }
+        let states: Vec<_> = items.iter().map(|e| e["state"].as_str().unwrap()).collect();
+        assert_eq!(states, ["complete", "partial", "unparsed"]);
+        // Headers are [name, value] pairs.
+        assert_eq!(
+            items[0]["req_headers"][0],
+            serde_json::json!(["Host", "api.example.com"])
+        );
+        // An absent status and duration are omitted.
+        assert!(items[1].get("status").is_none());
+        assert!(items[1].get("duration_ms").is_none());
+    }
+
+    #[test]
+    fn server_fixtures_only_carry_masked_credentials() {
+        let mut checked = 0;
+        for name in SERVER {
+            let v: serde_json::Value = serde_json::from_str(&fixture(name)).unwrap();
+            // The reveal reply is the one place a real value travels.
+            if v["type"] == "header_value" {
+                continue;
+            }
+            scan(&v, &mut checked, name);
+        }
+        assert!(checked >= 3, "the fixture must contain credential headers");
+
+        fn scan(v: &serde_json::Value, checked: &mut u32, name: &str) {
+            match v {
+                serde_json::Value::Array(a) => {
+                    if let [serde_json::Value::String(n), val] = a.as_slice()
+                        && matches!(
+                            n.to_ascii_lowercase().as_str(),
+                            "authorization" | "proxy-authorization" | "cookie" | "set-cookie"
+                        )
+                    {
+                        assert_eq!(val, "<masked>", "{name}: {n}");
+                        *checked += 1;
+                    }
+                    a.iter().for_each(|x| scan(x, checked, name));
+                }
+                serde_json::Value::Object(o) => o.values().for_each(|x| scan(x, checked, name)),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn header_value_is_a_reply_only() {
+        // No status or exchanges message can carry a HeaderValue, and Debug hides the value.
+        let m: ServerMessage = serde_json::from_str(&fixture("server_header_value.json")).unwrap();
+        let ServerMessage::HeaderValue(h) = m else {
+            panic!("not a header_value")
+        };
+        assert!(!format!("{h:?}").contains("example-test-token"));
+        let schema: serde_json::Value = serde_json::from_str(&schema_json()).unwrap();
+        for t in ["TlsiStatus", "Exchanges", "ProtoExchange", "CaCert"] {
+            let def = serde_json::to_string(&schema["$defs"][t]).unwrap();
+            assert!(!def.contains("HeaderValue"), "{t}");
+        }
+    }
+
+    #[test]
+    fn debug_never_shows_exchange_content() {
+        let ServerMessage::Exchanges(e) =
+            serde_json::from_str::<ServerMessage>(&fixture("server_exchanges.json")).unwrap()
+        else {
+            panic!("not exchanges")
+        };
+        let d = format!("{e:?}");
+        assert!(!d.contains("widget"), "{d}");
+        assert!(!d.contains("/v1/items"), "{d}");
+    }
+
+    #[test]
+    fn schema_has_new_types() {
+        let schema = schema_json();
+        for t in [
+            "get_tlsi_status",
+            "set_inspected_apps",
+            "reveal_header",
+            "TlsiStatus",
+            "ProtoExchange",
+            "ProtoPreview",
+            "CaState",
+            "PinnedHost",
+            "CertError",
+            "TlsiCounters",
+            "HeaderValue",
+            "tlsi",
+            "existing_proxy",
+            "ca_missing",
+        ] {
+            assert!(schema.contains(&format!("\"{t}\"")), "{t}");
+        }
+    }
+
+    #[test]
+    fn accepts_edge_inputs() {
+        let apps: Vec<String> = (0..64).map(|i| format!("app{i}")).collect();
+        let m = ClientMessage::SetInspectedApps(SetInspectedApps {
+            id: None,
+            apps: apps.clone(),
+        });
+        m.validate().unwrap();
+        let long = "a".repeat(512);
+        ClientMessage::SetInspectedApps(SetInspectedApps {
+            id: None,
+            apps: vec![long],
+        })
+        .validate()
+        .unwrap();
+        let domains: Vec<String> = (0..256).map(|i| format!("h{i}.example.com")).collect();
+        ClientMessage::SetBypassDomains(SetBypassDomains { id: None, domains })
+            .validate()
+            .unwrap();
+        for limit in [1, 1000] {
+            parse(&format!(r#"{{"type":"get_exchanges","limit":{limit}}}"#))
+                .unwrap()
+                .validate()
+                .unwrap();
+        }
+        for name in ["Authorization", "X-Custom_1", "set-cookie"] {
+            parse(&format!(
+                r#"{{"type":"reveal_header","exchange_id":1,"name":"{name}"}}"#
+            ))
+            .unwrap()
+            .validate()
+            .unwrap();
+        }
+        for d in [
+            "example.com",
+            "*.example.com",
+            "localhost",
+            "xn--bcher-kva.example",
+        ] {
+            parse(&format!(
+                r#"{{"type":"set_bypass_domains","domains":["{d}"]}}"#
+            ))
+            .unwrap()
+            .validate()
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn rejects_bad_input() {
+        let too_many_apps = serde_json::to_string(&serde_json::json!({
+            "type":"set_inspected_apps","apps":(0..65).map(|i| format!("a{i}")).collect::<Vec<_>>()
+        }))
+        .unwrap();
+        let long_app = format!(
+            r#"{{"type":"set_inspected_apps","apps":["{}"]}}"#,
+            "a".repeat(513)
+        );
+        let too_many_bypass = serde_json::to_string(&serde_json::json!({
+            "type":"set_bypass_domains","domains":(0..257).map(|i| format!("h{i}.example")).collect::<Vec<_>>()
+        }))
+        .unwrap();
+        let bad = [
+            too_many_apps.as_str(),
+            long_app.as_str(),
+            too_many_bypass.as_str(),
+            r#"{"type":"set_inspected_apps","apps":[""]}"#,
+            r#"{"type":"set_inspected_apps","apps":["a\nb"]}"#,
+            r#"{"type":"set_inspected_apps","apps":[],"extra":1}"#,
+            r#"{"type":"set_bypass_domains","domains":["exa mple.com"]}"#,
+            r#"{"type":"set_bypass_domains","domains":["*example.com"]}"#,
+            r#"{"type":"set_bypass_domains","domains":["*."]}"#,
+            r#"{"type":"set_bypass_domains","domains":["a..b"]}"#,
+            r#"{"type":"set_bypass_domains","domains":["-a.example"]}"#,
+            r#"{"type":"set_bypass_domains","domains":["https://example.com"]}"#,
+            r#"{"type":"set_bypass_domains","domains":["*.*.example.com"]}"#,
+            r#"{"type":"set_bypass_domains","domains":[""]}"#,
+            r#"{"type":"get_exchanges","limit":0}"#,
+            r#"{"type":"get_exchanges","limit":1001}"#,
+            r#"{"type":"get_exchanges","limit":5,"host":""}"#,
+            r#"{"type":"get_exchanges","limit":5,"app_key":""}"#,
+            r#"{"type":"get_exchanges","limit":5,"since_id":-1}"#,
+            r#"{"type":"reveal_header","exchange_id":1,"name":""}"#,
+            r#"{"type":"reveal_header","exchange_id":1,"name":"Bad Header"}"#,
+            r#"{"type":"reveal_header","exchange_id":1,"name":"a:b"}"#,
+            r#"{"type":"reveal_header","exchange_id":1,"name":"x\r\ny"}"#,
+            r#"{"type":"reveal_header","name":"Cookie"}"#,
+            r#"{"type":"create_ca","extra":1}"#,
+        ];
+        for b in bad {
+            match parse(b) {
+                Err(_) => {}
+                Ok(m) => assert!(m.validate().is_err(), "{b} should fail"),
+            }
+        }
+    }
+}

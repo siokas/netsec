@@ -1,0 +1,7 @@
+{
+  "type": "header_value",
+  "id": 57,
+  "exchange_id": 101,
+  "name": "Authorization",
+  "value": "Bearer example-test-token"
+}

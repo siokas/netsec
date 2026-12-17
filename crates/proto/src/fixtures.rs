@@ -479,6 +479,58 @@ pub fn client_messages() -> Vec<(&'static str, ClientMessage)> {
                 key: "192.168.1.40|80|cve|CVE-2021-41773".into(),
             }),
         ),
+        (
+            "client_get_tlsi_status",
+            ClientMessage::GetTlsiStatus(Simple { id: Some(50) }),
+        ),
+        (
+            "client_create_ca",
+            ClientMessage::CreateCa(Simple { id: Some(51) }),
+        ),
+        (
+            "client_remove_ca",
+            ClientMessage::RemoveCa(Simple { id: Some(52) }),
+        ),
+        (
+            "client_export_ca_cert",
+            ClientMessage::ExportCaCert(Simple { id: Some(53) }),
+        ),
+        (
+            "client_set_inspected_apps",
+            ClientMessage::SetInspectedApps(SetInspectedApps {
+                id: Some(54),
+                apps: vec!["com.apple.Safari".into()],
+            }),
+        ),
+        (
+            "client_set_bypass_domains",
+            ClientMessage::SetBypassDomains(SetBypassDomains {
+                id: Some(55),
+                domains: vec!["bank.example".into(), "*.update.example".into()],
+            }),
+        ),
+        (
+            "client_get_exchanges",
+            ClientMessage::GetExchanges(GetExchanges {
+                id: Some(56),
+                app_key: Some("com.apple.Safari".into()),
+                host: Some("api.example.com".into()),
+                since_id: Some(100),
+                limit: 200,
+            }),
+        ),
+        (
+            "client_reveal_header",
+            ClientMessage::RevealHeader(RevealHeader {
+                id: Some(57),
+                exchange_id: 101,
+                name: "Authorization".into(),
+            }),
+        ),
+        (
+            "client_clear_exchanges",
+            ClientMessage::ClearExchanges(Simple { id: Some(58) }),
+        ),
     ]
 }
 
@@ -858,6 +910,189 @@ pub fn server_messages() -> Vec<(&'static str, ServerMessage)> {
             ServerMessage::Report(Report {
                 id: Some(45),
                 html: "<!doctype html><html><body><h1>Acme Ltd</h1></body></html>".into(),
+            }),
+        ),
+        (
+            "server_tlsi_status",
+            ServerMessage::TlsiStatus(TlsiStatus {
+                id: Some(50),
+                ca: CaState::Present,
+                ca_fingerprint: Some(
+                    "AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89"
+                        .into(),
+                ),
+                active: true,
+                inactive_reason: None,
+                port: Some(49152),
+                apps: vec!["com.apple.Safari".into()],
+                bypass: vec!["bank.example".into()],
+                pinned: vec![PinnedHost {
+                    app_key: "com.apple.Safari".into(),
+                    host: "pinned.example".into(),
+                }],
+                tls_failed: vec![PinnedHost {
+                    app_key: "com.apple.Safari".into(),
+                    host: "legacy.example".into(),
+                }],
+                cert_errors: vec![CertError {
+                    app_key: "com.apple.Safari".into(),
+                    host: "expired.example".into(),
+                    reason: "certificate expired".into(),
+                    at_ms: 1_765_823_500_000,
+                }],
+                counters: TlsiCounters {
+                    intercepted: 12,
+                    tunneled: 40,
+                    exchanges: 87,
+                    dropped_events: 0,
+                },
+            }),
+        ),
+        (
+            "server_tlsi_status_inactive",
+            ServerMessage::TlsiStatus(TlsiStatus {
+                id: None,
+                ca: CaState::Missing,
+                ca_fingerprint: None,
+                active: false,
+                inactive_reason: Some("no_ca".into()),
+                port: None,
+                apps: vec![],
+                bypass: vec![],
+                pinned: vec![],
+                tls_failed: vec![],
+                cert_errors: vec![],
+                counters: TlsiCounters::default(),
+            }),
+        ),
+        (
+            "server_ca_cert",
+            ServerMessage::CaCert(CaCert {
+                id: Some(53),
+                pem: "-----BEGIN CERTIFICATE-----\nMIIBexample\n-----END CERTIFICATE-----\n"
+                    .into(),
+            }),
+        ),
+        (
+            "server_exchanges",
+            ServerMessage::Exchanges(Exchanges {
+                id: Some(56),
+                items: vec![
+                    ProtoExchange {
+                        id: 101,
+                        app_key: "com.apple.Safari".into(),
+                        app_name: "Safari".into(),
+                        pid: 412,
+                        host: "api.example.com".into(),
+                        port: 443,
+                        method: "POST".into(),
+                        target: "/v1/items".into(),
+                        status: Some(200),
+                        req_headers: vec![
+                            ("Host".into(), "api.example.com".into()),
+                            ("Authorization".into(), "<masked>".into()),
+                            ("Cookie".into(), "<masked>".into()),
+                            ("Content-Type".into(), "application/json".into()),
+                        ],
+                        resp_headers: vec![
+                            ("Content-Type".into(), "application/json".into()),
+                            ("Content-Encoding".into(), "gzip".into()),
+                            ("Set-Cookie".into(), "<masked>".into()),
+                        ],
+                        req_size: 18,
+                        resp_size: 2048,
+                        started_ms: 1_765_823_400_000,
+                        duration_ms: Some(42),
+                        req_preview: ProtoPreview {
+                            kind: PreviewKind::Text,
+                            text: Some("{\"name\":\"widget\"}".into()),
+                            content_type: None,
+                            encoding: None,
+                            truncated: false,
+                        },
+                        resp_preview: ProtoPreview {
+                            kind: PreviewKind::Text,
+                            text: Some("{\"ok\":true}".into()),
+                            content_type: None,
+                            encoding: None,
+                            truncated: true,
+                        },
+                        state: ExchangeStateWire::Complete,
+                    },
+                    ProtoExchange {
+                        id: 102,
+                        app_key: "com.apple.Safari".into(),
+                        app_name: "Safari".into(),
+                        pid: 412,
+                        host: "api.example.com".into(),
+                        port: 443,
+                        method: "GET".into(),
+                        target: "/logo.png".into(),
+                        status: None,
+                        req_headers: vec![("Host".into(), "api.example.com".into())],
+                        resp_headers: vec![],
+                        req_size: 0,
+                        resp_size: 0,
+                        started_ms: 1_765_823_401_000,
+                        duration_ms: None,
+                        req_preview: ProtoPreview {
+                            kind: PreviewKind::None,
+                            text: None,
+                            content_type: None,
+                            encoding: None,
+                            truncated: false,
+                        },
+                        resp_preview: ProtoPreview {
+                            kind: PreviewKind::Binary,
+                            text: None,
+                            content_type: Some("image/png".into()),
+                            encoding: None,
+                            truncated: false,
+                        },
+                        state: ExchangeStateWire::Partial,
+                    },
+                    ProtoExchange {
+                        id: 103,
+                        app_key: "com.apple.Safari".into(),
+                        app_name: "Safari".into(),
+                        pid: 412,
+                        host: "api.example.com".into(),
+                        port: 443,
+                        method: "GET".into(),
+                        target: "/data".into(),
+                        status: Some(200),
+                        req_headers: vec![("Host".into(), "api.example.com".into())],
+                        resp_headers: vec![("Content-Encoding".into(), "zstd".into())],
+                        req_size: 0,
+                        resp_size: 512,
+                        started_ms: 1_765_823_402_000,
+                        duration_ms: Some(9),
+                        req_preview: ProtoPreview {
+                            kind: PreviewKind::None,
+                            text: None,
+                            content_type: None,
+                            encoding: None,
+                            truncated: false,
+                        },
+                        resp_preview: ProtoPreview {
+                            kind: PreviewKind::Compressed,
+                            text: None,
+                            content_type: None,
+                            encoding: Some("zstd".into()),
+                            truncated: false,
+                        },
+                        state: ExchangeStateWire::Unparsed,
+                    },
+                ],
+            }),
+        ),
+        (
+            "server_header_value",
+            ServerMessage::HeaderValue(HeaderValue {
+                id: Some(57),
+                exchange_id: 101,
+                name: "Authorization".into(),
+                value: "Bearer example-test-token".into(),
             }),
         ),
     ]

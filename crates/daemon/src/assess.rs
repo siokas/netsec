@@ -894,7 +894,16 @@ impl Actor {
             | ClientMessage::ForgetDevice(_)
             | ClientMessage::RenameNetwork(_)
             | ClientMessage::SetResolver(_)
-            | ClientMessage::GetResolver(_) => {
+            | ClientMessage::GetResolver(_)
+            | ClientMessage::GetTlsiStatus(_)
+            | ClientMessage::CreateCa(_)
+            | ClientMessage::RemoveCa(_)
+            | ClientMessage::ExportCaCert(_)
+            | ClientMessage::SetInspectedApps(_)
+            | ClientMessage::SetBypassDomains(_)
+            | ClientMessage::GetExchanges(_)
+            | ClientMessage::RevealHeader(_)
+            | ClientMessage::ClearExchanges(_) => {
                 error(id, ErrorCode::Internal, "not an assessment request")
             }
         }

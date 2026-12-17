@@ -1,0 +1,5 @@
+{
+  "type": "ca_cert",
+  "id": 53,
+  "pem": "-----BEGIN CERTIFICATE-----\nMIIBexample\n-----END CERTIFICATE-----\n"
+}

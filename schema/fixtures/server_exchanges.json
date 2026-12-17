@@ -1,0 +1,131 @@
+{
+  "type": "exchanges",
+  "id": 56,
+  "items": [
+    {
+      "id": 101,
+      "app_key": "com.apple.Safari",
+      "app_name": "Safari",
+      "pid": 412,
+      "host": "api.example.com",
+      "port": 443,
+      "method": "POST",
+      "target": "/v1/items",
+      "status": 200,
+      "req_headers": [
+        [
+          "Host",
+          "api.example.com"
+        ],
+        [
+          "Authorization",
+          "<masked>"
+        ],
+        [
+          "Cookie",
+          "<masked>"
+        ],
+        [
+          "Content-Type",
+          "application/json"
+        ]
+      ],
+      "resp_headers": [
+        [
+          "Content-Type",
+          "application/json"
+        ],
+        [
+          "Content-Encoding",
+          "gzip"
+        ],
+        [
+          "Set-Cookie",
+          "<masked>"
+        ]
+      ],
+      "req_size": 18,
+      "resp_size": 2048,
+      "started_ms": 1765823400000,
+      "duration_ms": 42,
+      "req_preview": {
+        "kind": "text",
+        "text": "{\"name\":\"widget\"}",
+        "truncated": false
+      },
+      "resp_preview": {
+        "kind": "text",
+        "text": "{\"ok\":true}",
+        "truncated": true
+      },
+      "state": "complete"
+    },
+    {
+      "id": 102,
+      "app_key": "com.apple.Safari",
+      "app_name": "Safari",
+      "pid": 412,
+      "host": "api.example.com",
+      "port": 443,
+      "method": "GET",
+      "target": "/logo.png",
+      "req_headers": [
+        [
+          "Host",
+          "api.example.com"
+        ]
+      ],
+      "resp_headers": [],
+      "req_size": 0,
+      "resp_size": 0,
+      "started_ms": 1765823401000,
+      "req_preview": {
+        "kind": "none",
+        "truncated": false
+      },
+      "resp_preview": {
+        "kind": "binary",
+        "content_type": "image/png",
+        "truncated": false
+      },
+      "state": "partial"
+    },
+    {
+      "id": 103,
+      "app_key": "com.apple.Safari",
+      "app_name": "Safari",
+      "pid": 412,
+      "host": "api.example.com",
+      "port": 443,
+      "method": "GET",
+      "target": "/data",
+      "status": 200,
+      "req_headers": [
+        [
+          "Host",
+          "api.example.com"
+        ]
+      ],
+      "resp_headers": [
+        [
+          "Content-Encoding",
+          "zstd"
+        ]
+      ],
+      "req_size": 0,
+      "resp_size": 512,
+      "started_ms": 1765823402000,
+      "duration_ms": 9,
+      "req_preview": {
+        "kind": "none",
+        "truncated": false
+      },
+      "resp_preview": {
+        "kind": "compressed",
+        "encoding": "zstd",
+        "truncated": false
+      },
+      "state": "unparsed"
+    }
+  ]
+}

@@ -838,3 +838,241 @@ pub struct Report {
     pub id: Option<u64>,
     pub html: String,
 }
+
+// ---------------------------------------------------------------- Phase 5: TLS inspection
+
+/// Whether the local inspection CA exists. Never carries key material.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CaState {
+    Missing,
+    Present,
+}
+
+/// A host the proxy relays untouched for one app (certificate pinning or a
+/// server that cannot speak HTTP/1.1 through the proxy).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct PinnedHost {
+    pub app_key: String,
+    pub host: String,
+}
+
+/// An upstream certificate the proxy refused; the client's connection failed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CertError {
+    pub app_key: String,
+    pub host: String,
+    pub reason: String,
+    pub at_ms: i64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct TlsiCounters {
+    pub intercepted: u64,
+    pub tunneled: u64,
+    pub exchanges: u64,
+    pub dropped_events: u64,
+}
+
+/// State of TLS inspection. Reply to `get_tlsi_status` and the CA / app /
+/// bypass requests; pushed on the `tlsi` topic when it changes.
+///
+/// `inactive_reason` is one of `"disabled"`, `"no_ca"`, `"no_apps"`,
+/// `"existing_proxy"`, `"listener_failed"`, `"proxy_setting_failed"`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct TlsiStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub ca: CaState,
+    /// SHA-256 of the CA certificate, uppercase hex pairs separated by colons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_fingerprint: Option<String>,
+    /// The proxy is listening and the system proxy entry is in place.
+    pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inactive_reason: Option<String>,
+    /// The loopback port of the proxy while `active`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    /// App keys selected for inspection.
+    pub apps: Vec<String>,
+    /// Bypass entries: hostnames or `*.suffix`.
+    pub bypass: Vec<String>,
+    /// Hosts relayed untouched because they pin their certificate.
+    pub pinned: Vec<PinnedHost>,
+    /// Hosts relayed untouched because the server could not speak HTTP/1.1
+    /// through the proxy or failed repeatedly.
+    pub tls_failed: Vec<PinnedHost>,
+    /// Recent upstream certificate failures, newest last.
+    pub cert_errors: Vec<CertError>,
+    pub counters: TlsiCounters,
+}
+
+/// Reply to `export_ca_cert`: the public certificate only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct CaCert {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub pem: String,
+}
+
+/// Selects the apps whose HTTPS traffic is inspected (replaces the list).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetInspectedApps {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub apps: Vec<String>,
+}
+
+/// Hosts never decrypted (replaces the list): hostnames or `*.suffix`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetBypassDomains {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub domains: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GetExchanges {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// Only exchanges with an id greater than this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub since_id: Option<u64>,
+    pub limit: u32,
+}
+
+/// Asks for the unmasked value of one header of one exchange.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct RevealHeader {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub exchange_id: u64,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PreviewKind {
+    None,
+    Text,
+    Binary,
+    Compressed,
+}
+
+/// A body preview (at most 16 KiB per direction, after decompression).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct ProtoPreview {
+    pub kind: PreviewKind,
+    /// The text, for `kind: text`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// For `binary`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+    /// For `compressed`: the `Content-Encoding` that could not be shown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encoding: Option<String>,
+    /// The preview is shorter than the full content.
+    pub truncated: bool,
+}
+
+impl std::fmt::Debug for ProtoPreview {
+    /// Kind and length only; never the decrypted content.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProtoPreview")
+            .field("kind", &self.kind)
+            .field("text_len", &self.text.as_ref().map(String::len))
+            .field("truncated", &self.truncated)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ExchangeStateWire {
+    Complete,
+    Partial,
+    Unparsed,
+}
+
+/// One HTTP/1.1 request and response seen on an intercepted connection.
+/// Credential header values (`Authorization`, `Proxy-Authorization`,
+/// `Cookie`, `Set-Cookie`) are the literal `"<masked>"`; `reveal_header`
+/// returns one real value.
+#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ProtoExchange {
+    pub id: u64,
+    pub app_key: String,
+    pub app_name: String,
+    pub pid: i32,
+    pub host: String,
+    pub port: u16,
+    pub method: String,
+    pub target: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    /// `[name, value]` pairs in wire order.
+    pub req_headers: Vec<(String, String)>,
+    pub resp_headers: Vec<(String, String)>,
+    pub req_size: u64,
+    pub resp_size: u64,
+    pub started_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u32>,
+    pub req_preview: ProtoPreview,
+    pub resp_preview: ProtoPreview,
+    pub state: ExchangeStateWire,
+}
+
+impl std::fmt::Debug for ProtoExchange {
+    /// Ids and sizes only; never headers, target or content.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProtoExchange")
+            .field("id", &self.id)
+            .field("app_key", &self.app_key)
+            .field("host", &self.host)
+            .field("status", &self.status)
+            .field("req_size", &self.req_size)
+            .field("resp_size", &self.resp_size)
+            .field("state", &self.state)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Reply to `get_exchanges`, oldest first.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Exchanges {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub items: Vec<ProtoExchange>,
+}
+
+/// Reply to `reveal_header` only; never pushed on a topic.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct HeaderValue {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub exchange_id: u64,
+    pub name: String,
+    pub value: String,
+}
+
+impl std::fmt::Debug for HeaderValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HeaderValue")
+            .field("id", &self.id)
+            .field("exchange_id", &self.exchange_id)
+            .field("name", &self.name)
+            .field("value", &"<redacted>")
+            .finish()
+    }
+}

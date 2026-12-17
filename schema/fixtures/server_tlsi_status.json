@@ -1,0 +1,40 @@
+{
+  "type": "tlsi_status",
+  "id": 50,
+  "ca": "present",
+  "ca_fingerprint": "AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89:AB:CD:EF:01:23:45:67:89",
+  "active": true,
+  "port": 49152,
+  "apps": [
+    "com.apple.Safari"
+  ],
+  "bypass": [
+    "bank.example"
+  ],
+  "pinned": [
+    {
+      "app_key": "com.apple.Safari",
+      "host": "pinned.example"
+    }
+  ],
+  "tls_failed": [
+    {
+      "app_key": "com.apple.Safari",
+      "host": "legacy.example"
+    }
+  ],
+  "cert_errors": [
+    {
+      "app_key": "com.apple.Safari",
+      "host": "expired.example",
+      "reason": "certificate expired",
+      "at_ms": 1765823500000
+    }
+  ],
+  "counters": {
+    "intercepted": 12,
+    "tunneled": 40,
+    "exchanges": 87,
+    "dropped_events": 0
+  }
+}

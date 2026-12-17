@@ -30,6 +30,11 @@ pub mod limits {
     pub const MAX_DEVICES: usize = 1024;
     pub const MAX_FINDING_KEY: usize = 256;
     pub const MAX_API_KEY: usize = 128;
+    pub const MAX_INSPECTED_APPS: usize = 64;
+    pub const MAX_APP_KEY: usize = 512;
+    pub const MAX_BYPASS: usize = 256;
+    pub const MAX_EXCHANGES: u32 = 1000;
+    pub const MAX_HEADER_NAME: usize = 256;
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -201,7 +206,46 @@ impl ClientMessage {
                     return Err(err("nvd_api_key", "must be 1..=128 printable characters"));
                 }
             }
-            Self::ListEngagements(_)
+            Self::SetInspectedApps(s) => {
+                if s.apps.len() > MAX_INSPECTED_APPS {
+                    return Err(err("apps", "at most 64 apps"));
+                }
+                for a in &s.apps {
+                    app_key("apps", a)?;
+                }
+            }
+            Self::SetBypassDomains(s) => {
+                if s.domains.len() > MAX_BYPASS {
+                    return Err(err("domains", "at most 256 entries"));
+                }
+                if !s.domains.iter().all(|d| bypass_entry(d)) {
+                    return Err(err("domains", "must be hostnames or *.suffix"));
+                }
+            }
+            Self::GetExchanges(g) => {
+                if g.limit == 0 || g.limit > MAX_EXCHANGES {
+                    return Err(err("limit", "must be 1..=1000"));
+                }
+                if let Some(a) = &g.app_key {
+                    app_key("app_key", a)?;
+                }
+                if let Some(h) = &g.host
+                    && (h.is_empty() || h.len() > MAX_HOST || !printable(h))
+                {
+                    return Err(err("host", "must be 1..=253 printable characters"));
+                }
+            }
+            Self::RevealHeader(r) => {
+                if r.name.is_empty() || r.name.len() > MAX_HEADER_NAME || !header_token(&r.name) {
+                    return Err(err("name", "not a header name"));
+                }
+            }
+            Self::GetTlsiStatus(_)
+            | Self::CreateCa(_)
+            | Self::RemoveCa(_)
+            | Self::ExportCaCert(_)
+            | Self::ClearExchanges(_)
+            | Self::ListEngagements(_)
             | Self::CancelAssessment(_)
             | Self::CancelCveUpdate(_)
             | Self::GetCveDbStatus(_)
@@ -217,6 +261,33 @@ impl ClientMessage {
         }
         Ok(())
     }
+}
+
+fn app_key(field: &'static str, v: &str) -> Result<(), ValidationError> {
+    if v.is_empty() || v.chars().count() > limits::MAX_APP_KEY || !printable(v) {
+        return Err(err(field, "must be 1..=512 printable characters"));
+    }
+    Ok(())
+}
+
+/// RFC 9110 token: the characters allowed in a header field name.
+fn header_token(s: &str) -> bool {
+    s.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
+/// A hostname (ASCII letters, digits, `-`, `.`; no empty label) or `*.suffix`.
+fn bypass_entry(d: &str) -> bool {
+    let host = d.strip_prefix("*.").unwrap_or(d);
+    host.len() <= limits::MAX_HOST
+        && !host.is_empty()
+        && host.split('.').all(|l| {
+            !l.is_empty()
+                && l.len() <= 63
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
 }
 
 fn text(field: &'static str, v: &str, max: usize) -> Result<(), ValidationError> {

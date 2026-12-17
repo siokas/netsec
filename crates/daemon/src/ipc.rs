@@ -334,6 +334,18 @@ async fn snapshot(
             }
             Ok(())
         }
+        // Temporary stub until the `tlsi` actor lands.
+        Topic::Tlsi => {
+            send_msg(
+                conn,
+                &error(
+                    id,
+                    ErrorCode::Unavailable,
+                    "TLS inspection is not available",
+                ),
+            )
+            .await
+        }
     }
 }
 
@@ -534,5 +546,26 @@ async fn handle(
         | ClientMessage::CancelCveUpdate(_)
         | ClientMessage::GetCveDbStatus(_)
         | ClientMessage::GetReport(_)) => send_msg(conn, &assess.call(m).await).await,
+        // Phase 5: TLS inspection. Temporary stub until the `tlsi` actor lands; every
+        // request is named so a new one cannot be silently swallowed.
+        ClientMessage::GetTlsiStatus(_)
+        | ClientMessage::CreateCa(_)
+        | ClientMessage::RemoveCa(_)
+        | ClientMessage::ExportCaCert(_)
+        | ClientMessage::SetInspectedApps(_)
+        | ClientMessage::SetBypassDomains(_)
+        | ClientMessage::GetExchanges(_)
+        | ClientMessage::RevealHeader(_)
+        | ClientMessage::ClearExchanges(_) => {
+            send_msg(
+                conn,
+                &error(
+                    id,
+                    ErrorCode::Unavailable,
+                    "TLS inspection is not available",
+                ),
+            )
+            .await
+        }
     }
 }

@@ -1,0 +1,17 @@
+{
+  "type": "tlsi_status",
+  "ca": "missing",
+  "active": false,
+  "inactive_reason": "no_ca",
+  "apps": [],
+  "bypass": [],
+  "pinned": [],
+  "tls_failed": [],
+  "cert_errors": [],
+  "counters": {
+    "intercepted": 0,
+    "tunneled": 0,
+    "exchanges": 0,
+    "dropped_events": 0
+  }
+}
