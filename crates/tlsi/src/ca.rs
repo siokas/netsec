@@ -3,7 +3,7 @@
 use std::fs;
 use std::io::Write;
 use std::num::NonZeroUsize;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -11,10 +11,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use lru::LruCache;
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
-    Issuer, KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, date_time_ymd,
+    Issuer, KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256, PublicKeyData, date_time_ymd,
 };
 use rustls::crypto::ring::sign::any_supported_type;
-use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::sign::CertifiedKey;
 use sha2::{Digest, Sha256};
 
@@ -105,11 +106,24 @@ impl LocalCa {
             }
         };
         let key = KeyPair::from_pem(&key_pem).map_err(|e| TlsiError::Parse(e.to_string()))?;
-        let issuer = Issuer::from_ca_cert_pem(&cert_pem, key)
-            .map_err(|e| TlsiError::Parse(e.to_string()))?;
-        let der = pem_to_der(&cert_pem)?;
+        let mut certs = CertificateDer::pem_slice_iter(cert_pem.as_bytes());
+        let der = match (certs.next(), certs.next()) {
+            (Some(Ok(d)), None) => d,
+            _ => {
+                return Err(TlsiError::Parse(
+                    "certificate file must hold exactly one valid PEM certificate".into(),
+                ));
+            }
+        };
+        // The cert's SubjectPublicKeyInfo is a contiguous DER run inside the cert.
+        let spki = key.subject_public_key_info();
+        if !der.windows(spki.len()).any(|w| w == spki.as_slice()) {
+            return Err(TlsiError::Parse("CA key does not match certificate".into()));
+        }
+        let issuer =
+            Issuer::from_ca_cert_der(&der, key).map_err(|e| TlsiError::Parse(e.to_string()))?;
         Ok(Some(LocalCa {
-            cert_der: der,
+            cert_der: der.to_vec(),
             cert_pem,
             key_pem,
             issuer,
@@ -120,8 +134,11 @@ impl LocalCa {
     /// temporary file in the same directory and an atomic rename.
     pub fn save(&self, dir: &Path) -> Result<(), TlsiError> {
         fs::create_dir_all(dir)?;
-        write_atomic(dir, KEY_FILE, self.key_pem.as_bytes(), 0o600)?;
+        // Cert first, key second: an interruption leaves "cert without key",
+        // which load reports as an error, never a loadable mismatched pair
+        // (except when replacing an existing CA, which load's key check catches).
         write_atomic(dir, CERT_FILE, self.cert_pem.as_bytes(), 0o644)?;
+        write_atomic(dir, KEY_FILE, self.key_pem.as_bytes(), 0o600)?;
         Ok(())
     }
 
@@ -166,6 +183,7 @@ impl LocalCa {
         }
         params.distinguished_name = dn;
         params.is_ca = IsCa::NoCa;
+        params.use_authority_key_identifier_extension = true;
         params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
         let not_after = now + LEAF_FORWARD;
@@ -182,40 +200,6 @@ impl LocalCa {
     }
 }
 
-fn pem_to_der(pem: &str) -> Result<Vec<u8>, TlsiError> {
-    // Minimal PEM body decode, avoiding a direct dependency on a pem crate.
-    let body: String = pem
-        .lines()
-        .filter(|l| !l.starts_with("-----"))
-        .map(str::trim)
-        .collect();
-    base64_decode(&body).ok_or_else(|| TlsiError::Parse("invalid certificate PEM".into()))
-}
-
-fn base64_decode(s: &str) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(s.len() * 3 / 4);
-    let (mut acc, mut bits) = (0u32, 0u32);
-    for c in s.bytes() {
-        let v = match c {
-            b'A'..=b'Z' => c - b'A',
-            b'a'..=b'z' => c - b'a' + 26,
-            b'0'..=b'9' => c - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            b'=' => break,
-            _ => return None,
-        };
-        acc = (acc << 6) | u32::from(v);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push((acc >> bits) as u8);
-            acc &= (1 << bits) - 1;
-        }
-    }
-    Some(out)
-}
-
 fn write_atomic(dir: &Path, name: &str, data: &[u8], mode: u32) -> Result<(), TlsiError> {
     let tmp = dir.join(format!(".{name}.tmp"));
     let _ = fs::remove_file(&tmp);
@@ -225,6 +209,7 @@ fn write_atomic(dir: &Path, name: &str, data: &[u8], mode: u32) -> Result<(), Tl
             .create_new(true)
             .mode(mode)
             .open(&tmp)?;
+        f.set_permissions(fs::Permissions::from_mode(mode))?;
         f.write_all(data)?;
         f.sync_all()?;
         fs::rename(&tmp, dir.join(name))
@@ -233,6 +218,28 @@ fn write_atomic(dir: &Path, name: &str, data: &[u8], mode: u32) -> Result<(), Tl
         let _ = fs::remove_file(&tmp);
     }
     res.map_err(TlsiError::Io)
+}
+
+/// Lower-case, strip `[]` around IPv6 literals and one trailing dot; reject
+/// wildcards, empty names and characters outside `[A-Za-z0-9.-]`.
+fn normalize_host(host: &str) -> Result<String, TlsiError> {
+    let bad = || TlsiError::Cert(format!("unsupported host name {host:?}"));
+    let h = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    if h.parse::<std::net::IpAddr>().is_ok() {
+        return Ok(h.to_ascii_lowercase());
+    }
+    let h = h.strip_suffix('.').unwrap_or(h);
+    if h.is_empty()
+        || !h
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+    {
+        return Err(bad());
+    }
+    Ok(h.to_ascii_lowercase())
 }
 
 struct Entry {
@@ -257,7 +264,7 @@ impl LeafCache {
 
     /// Cached leaf for `host`, minted on a miss or when nearly expired.
     pub fn get(&self, host: &str, now: SystemTime) -> Result<Arc<CertifiedKey>, TlsiError> {
-        let name = host.to_ascii_lowercase();
+        let name = normalize_host(host)?;
         {
             let mut c = self.cache.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(e) = c.get(&name)
@@ -515,5 +522,89 @@ mod tests {
                 UnixTime::since_unix_epoch(Duration::from_secs(secs(t))),
             )
             .expect("IP leaf verifies");
+    }
+
+    #[test]
+    fn load_rejects_mismatched_pair() {
+        let t = now();
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        LocalCa::create("a", t).unwrap().save(a.path()).unwrap();
+        LocalCa::create("b", t).unwrap().save(b.path()).unwrap();
+        fs::copy(b.path().join("tlsi-ca.key"), a.path().join("tlsi-ca.key")).unwrap();
+        match LocalCa::load(a.path()) {
+            Err(TlsiError::Parse(m)) => assert_eq!(m, "CA key does not match certificate"),
+            other => panic!("expected mismatch error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn load_rejects_malformed_pem() {
+        let t = now();
+        let src = tempfile::tempdir().unwrap();
+        LocalCa::create("a", t).unwrap().save(src.path()).unwrap();
+        let good = fs::read_to_string(src.path().join("tlsi-ca.pem")).unwrap();
+        let truncated = &good[..good.len() / 2];
+        let two = format!("{good}{good}");
+        for bad in ["garbage", "", truncated, two.as_str()] {
+            let d = tempfile::tempdir().unwrap();
+            fs::copy(src.path().join("tlsi-ca.key"), d.path().join("tlsi-ca.key")).unwrap();
+            fs::write(d.path().join("tlsi-ca.pem"), bad).unwrap();
+            assert!(
+                matches!(LocalCa::load(d.path()), Err(TlsiError::Parse(_))),
+                "accepted {bad:.20?}"
+            );
+        }
+    }
+
+    #[test]
+    fn leaf_has_authority_key_identifier() {
+        let t = now();
+        let ca = Arc::new(LocalCa::create("h", t).unwrap());
+        let ck = LeafCache::new(ca, 2).get("example.com", t).unwrap();
+        let (_, x) = X509Certificate::from_der(&ck.cert[0]).unwrap();
+        assert!(
+            x.get_extension_unique(
+                &x509_parser::oid_registry::OID_X509_EXT_AUTHORITY_KEY_IDENTIFIER
+            )
+            .unwrap()
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn ipv6_bracketed_gets_ip_san() {
+        let t = now();
+        let ca = Arc::new(LocalCa::create("h", t).unwrap());
+        let cache = LeafCache::new(ca, 4);
+        let ck = cache.get("[2001:db8::1]", t).unwrap();
+        let (_, x) = X509Certificate::from_der(&ck.cert[0]).unwrap();
+        let has_ip = x.extensions().iter().any(|e| {
+            matches!(e.parsed_extension(), ParsedExtension::SubjectAlternativeName(s)
+                if s.general_names.iter().any(|g| matches!(g, GeneralName::IPAddress(b) if b.len() == 16)))
+        });
+        assert!(has_ip);
+        assert!(Arc::ptr_eq(&ck, &cache.get("2001:db8::1", t).unwrap()));
+    }
+
+    #[test]
+    fn wildcard_host_rejected() {
+        let ca = Arc::new(LocalCa::create("h", now()).unwrap());
+        let cache = LeafCache::new(ca, 4);
+        for h in ["*", "*.example.com", "", ".", "a b.example", "exa_mple.com"] {
+            assert!(
+                matches!(cache.get(h, now()), Err(TlsiError::Cert(_))),
+                "{h:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn trailing_dot_normalized() {
+        let t = now();
+        let ca = Arc::new(LocalCa::create("h", t).unwrap());
+        let cache = LeafCache::new(ca, 4);
+        let a = cache.get("Example.com.", t).unwrap();
+        assert!(Arc::ptr_eq(&a, &cache.get("example.com", t).unwrap()));
     }
 }
