@@ -1585,6 +1585,7 @@ dependencies = [
  "flate2",
  "lru",
  "netsec-core",
+ "netsec-tlsi",
  "proptest",
  "rcgen",
  "rustls",

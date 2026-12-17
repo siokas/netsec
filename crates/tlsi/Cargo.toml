@@ -22,7 +22,12 @@ tokio-rustls.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 
+[features]
+# Test-only constructors (UpstreamTls::for_tests). Never enable in the daemon.
+test-util = []
+
 [dev-dependencies]
+netsec-tlsi = { path = ".", features = ["test-util"] }
 tempfile.workspace = true
 proptest.workspace = true
 

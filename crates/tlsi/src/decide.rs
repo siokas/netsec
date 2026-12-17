@@ -3,7 +3,10 @@
 
 use std::collections::HashSet;
 use std::net::SocketAddr;
+use std::num::NonZeroUsize;
 use std::sync::Mutex;
+
+use lru::LruCache;
 
 /// Who is on the other end of an accepted proxy connection.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,6 +48,9 @@ pub enum TunnelReason {
     SniMismatch,
     /// No parsable ClientHello arrived (not TLS, too large, or too slow).
     NoClientHello,
+    /// Our upstream TLS handshake to this host failed for a reason other
+    /// than certificate verification (e.g. no `http/1.1` at the origin).
+    UpstreamTlsFailed,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,10 +61,25 @@ pub enum Decision {
 
 const PIN_CAP: usize = 4096;
 
-/// `(app_key, host)` pairs whose client aborted our handshake this session.
-#[derive(Debug, Default)]
+/// Bounded set of `(app_key, host)` pairs, least recently marked evicted
+/// first. Used for pinned pairs (client rejected our leaf) and for pairs
+/// whose upstream TLS handshake failed.
 pub struct PinSet {
-    set: Mutex<HashSet<(String, String)>>,
+    set: Mutex<LruCache<(String, String), ()>>,
+}
+
+impl std::fmt::Debug for PinSet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PinSet")
+            .field("len", &self.list().len())
+            .finish()
+    }
+}
+
+impl Default for PinSet {
+    fn default() -> Self {
+        Self::with_capacity(PIN_CAP)
+    }
 }
 
 impl PinSet {
@@ -66,14 +87,18 @@ impl PinSet {
         Self::default()
     }
 
-    /// Returns true when the pair was newly added. Bounded: beyond the cap new
-    /// pairs are not recorded (they keep being intercepted and failing).
+    pub fn with_capacity(cap: usize) -> Self {
+        let cap = NonZeroUsize::new(cap).unwrap_or(NonZeroUsize::MIN);
+        PinSet {
+            set: Mutex::new(LruCache::new(cap)),
+        }
+    }
+
+    /// Returns true when the pair was newly added. When full, the least
+    /// recently marked pair is evicted.
     pub fn mark(&self, app_key: &str, host: &str) -> bool {
         let mut s = self.set.lock().unwrap_or_else(|p| p.into_inner());
-        if s.len() >= PIN_CAP {
-            return false;
-        }
-        s.insert((app_key.to_string(), norm_host(host)))
+        s.put((app_key.to_string(), norm_host(host)), ()).is_none()
     }
 
     pub fn contains(&self, app_key: &str, host: &str) -> bool {
@@ -83,7 +108,7 @@ impl PinSet {
 
     pub fn list(&self) -> Vec<(String, String)> {
         let s = self.set.lock().unwrap_or_else(|p| p.into_inner());
-        let mut v: Vec<_> = s.iter().cloned().collect();
+        let mut v: Vec<_> = s.iter().map(|(k, _)| k.clone()).collect();
         v.sort();
         v
     }
@@ -125,6 +150,7 @@ pub(crate) fn decide_pre(
     host: &str,
     policy: &Policy,
     pinned: &PinSet,
+    tls_failed: &PinSet,
 ) -> Option<TunnelReason> {
     let Some(c) = client else {
         return Some(TunnelReason::UnknownClient);
@@ -141,19 +167,23 @@ pub(crate) fn decide_pre(
     if pinned.contains(&c.app_key, host) {
         return Some(TunnelReason::Pinned);
     }
+    if tls_failed.contains(&c.app_key, host) {
+        return Some(TunnelReason::UpstreamTlsFailed);
+    }
     None
 }
 
 /// Order: unknown client → other uid → not selected → bypassed → pinned →
-/// no `http/1.1` in ALPN → intercept.
+/// upstream TLS failed before → no `http/1.1` in ALPN → intercept.
 pub fn decide(
     client: Option<&ClientInfo>,
     host: &str,
     alpn: &[Vec<u8>],
     policy: &Policy,
     pinned: &PinSet,
+    tls_failed: &PinSet,
 ) -> Decision {
-    if let Some(r) = decide_pre(client, host, policy, pinned) {
+    if let Some(r) = decide_pre(client, host, policy, pinned, tls_failed) {
         return Decision::Tunnel(r);
     }
     if !alpn.iter().any(|p| p == b"http/1.1") {
@@ -192,7 +222,14 @@ mod tests {
 
     #[test]
     fn decide_order_unknown_client() {
-        let d = decide(None, "example.com", &h1(), &policy(), &PinSet::new());
+        let d = decide(
+            None,
+            "example.com",
+            &h1(),
+            &policy(),
+            &PinSet::new(),
+            &PinSet::new(),
+        );
         assert_eq!(d, Decision::Tunnel(TunnelReason::UnknownClient));
     }
 
@@ -200,7 +237,14 @@ mod tests {
     fn decide_order_other_user() {
         let mut c = client();
         c.uid = 0;
-        let d = decide(Some(&c), "example.com", &h1(), &policy(), &PinSet::new());
+        let d = decide(
+            Some(&c),
+            "example.com",
+            &h1(),
+            &policy(),
+            &PinSet::new(),
+            &PinSet::new(),
+        );
         assert_eq!(d, Decision::Tunnel(TunnelReason::OtherUser));
     }
 
@@ -211,7 +255,14 @@ mod tests {
         c.uid = 502;
         let pins = PinSet::new();
         pins.mark(&c.app_key, "www.apple.com");
-        let d = decide(Some(&c), "www.apple.com", &[], &policy(), &pins);
+        let d = decide(
+            Some(&c),
+            "www.apple.com",
+            &[],
+            &policy(),
+            &pins,
+            &PinSet::new(),
+        );
         assert_eq!(d, Decision::Tunnel(TunnelReason::OtherUser));
     }
 
@@ -219,7 +270,14 @@ mod tests {
     fn decide_order_not_selected() {
         let mut c = client();
         c.app_keys = vec!["com.other".into()];
-        let d = decide(Some(&c), "www.apple.com", &h1(), &policy(), &PinSet::new());
+        let d = decide(
+            Some(&c),
+            "www.apple.com",
+            &h1(),
+            &policy(),
+            &PinSet::new(),
+            &PinSet::new(),
+        );
         assert_eq!(d, Decision::Tunnel(TunnelReason::NotSelected));
     }
 
@@ -231,6 +289,7 @@ mod tests {
             "example.com",
             &h1(),
             &policy(),
+            &PinSet::new(),
             &PinSet::new(),
         );
         assert_eq!(d, Decision::Intercept);
@@ -246,11 +305,18 @@ mod tests {
             "WWW.Apple.COM.",
             "a.b.icloud.com",
         ] {
-            let d = decide(Some(&client()), host, &[], &policy(), &pins);
+            let d = decide(Some(&client()), host, &[], &policy(), &pins, &PinSet::new());
             assert_eq!(d, Decision::Tunnel(TunnelReason::Bypassed), "{host}");
         }
         for host in ["notapple.com", "apple.com.evil.net"] {
-            let d = decide(Some(&client()), host, &h1(), &policy(), &pins);
+            let d = decide(
+                Some(&client()),
+                host,
+                &h1(),
+                &policy(),
+                &pins,
+                &PinSet::new(),
+            );
             assert_eq!(d, Decision::Intercept, "{host}");
         }
     }
@@ -259,12 +325,26 @@ mod tests {
     fn decide_order_pinned() {
         let pins = PinSet::new();
         pins.mark("com.example.helper", "Example.com");
-        let d = decide(Some(&client()), "example.com", &[], &policy(), &pins);
+        let d = decide(
+            Some(&client()),
+            "example.com",
+            &[],
+            &policy(),
+            &pins,
+            &PinSet::new(),
+        );
         assert_eq!(d, Decision::Tunnel(TunnelReason::Pinned));
         // Pins are per app.
         let mut c = client();
         c.app_key = "com.example.app".into();
-        let d = decide(Some(&c), "example.com", &h1(), &policy(), &pins);
+        let d = decide(
+            Some(&c),
+            "example.com",
+            &h1(),
+            &policy(),
+            &pins,
+            &PinSet::new(),
+        );
         assert_eq!(d, Decision::Intercept);
     }
 
@@ -276,6 +356,7 @@ mod tests {
                 "example.com",
                 &alpn,
                 &policy(),
+                &PinSet::new(),
                 &PinSet::new(),
             );
             assert_eq!(d, Decision::Tunnel(TunnelReason::NoHttp1Alpn));
@@ -290,12 +371,40 @@ mod tests {
             &h1(),
             &policy(),
             &PinSet::new(),
+            &PinSet::new(),
         );
         assert_eq!(d, Decision::Intercept);
     }
 
     #[test]
-    fn pinset_list_and_cap() {
+    fn decide_order_upstream_tls_failed() {
+        let failed = PinSet::new();
+        failed.mark("com.example.helper", "example.com");
+        let d = decide(
+            Some(&client()),
+            "example.com",
+            &h1(),
+            &policy(),
+            &PinSet::new(),
+            &failed,
+        );
+        assert_eq!(d, Decision::Tunnel(TunnelReason::UpstreamTlsFailed));
+        // Pinned comes first.
+        let pins = PinSet::new();
+        pins.mark("com.example.helper", "example.com");
+        let d = decide(
+            Some(&client()),
+            "example.com",
+            &h1(),
+            &policy(),
+            &pins,
+            &failed,
+        );
+        assert_eq!(d, Decision::Tunnel(TunnelReason::Pinned));
+    }
+
+    #[test]
+    fn pinset_list_and_lru_eviction() {
         let p = PinSet::new();
         assert!(p.mark("a", "X.com"));
         assert!(!p.mark("a", "x.com"));
@@ -304,5 +413,9 @@ mod tests {
             p.mark("b", &format!("h{i}.com"));
         }
         assert_eq!(p.list().len(), PIN_CAP);
+        // Full: new pairs still go in, the oldest ones are evicted.
+        assert!(p.contains("b", &format!("h{}.com", PIN_CAP + 9)));
+        assert!(!p.contains("a", "x.com"));
+        assert!(!p.contains("b", "h0.com"));
     }
 }

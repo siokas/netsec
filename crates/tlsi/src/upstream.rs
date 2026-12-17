@@ -128,8 +128,7 @@ pub fn upstream_verifier(own_ca_der: &[u8]) -> Result<Arc<dyn ServerCertVerifier
     Ok(reject_own_ca(Arc::new(platform), own_ca_der))
 }
 
-/// Client config for upstream connections from a verifier; ALPN `http/1.1`.
-pub fn upstream_client_config(
+fn client_config(
     verifier: Arc<dyn ServerCertVerifier>,
 ) -> Result<Arc<rustls::ClientConfig>, TlsiError> {
     let mut cfg = rustls::ClientConfig::builder_with_provider(ring_provider())
@@ -140,6 +139,49 @@ pub fn upstream_client_config(
         .with_no_client_auth();
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok(Arc::new(cfg))
+}
+
+/// How the proxy reaches origins: the upstream TLS client config, and
+/// whether local destinations (loopback, unspecified) are refused.
+///
+/// In production it is built only by [`upstream_client_config`]: system
+/// trust store, own CA rejected, local destinations refused.
+#[derive(Clone)]
+pub struct UpstreamTls {
+    pub(crate) config: Arc<rustls::ClientConfig>,
+    pub(crate) allow_local: bool,
+}
+
+impl std::fmt::Debug for UpstreamTls {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpstreamTls")
+            .field("allow_local", &self.allow_local)
+            .finish_non_exhaustive()
+    }
+}
+
+impl UpstreamTls {
+    /// Test-only: any verifier (e.g. one trusting a test CA), and optionally
+    /// allow loopback origins. The proxy's own listeners stay refused.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn for_tests(
+        verifier: Arc<dyn ServerCertVerifier>,
+        allow_local_destinations: bool,
+    ) -> Result<UpstreamTls, TlsiError> {
+        Ok(UpstreamTls {
+            config: client_config(verifier)?,
+            allow_local: allow_local_destinations,
+        })
+    }
+}
+
+/// Production upstream: [`upstream_verifier`] (system trust store, never our
+/// own CA), ALPN `http/1.1`, local destinations refused.
+pub fn upstream_client_config(own_ca_der: &[u8]) -> Result<UpstreamTls, TlsiError> {
+    Ok(UpstreamTls {
+        config: client_config(upstream_verifier(own_ca_der)?)?,
+        allow_local: false,
+    })
 }
 
 #[cfg(test)]
@@ -222,7 +264,8 @@ mod tests {
     #[test]
     fn platform_verifier_builds() {
         let own = LocalCa::create("own", SystemTime::now()).unwrap();
-        let v = upstream_verifier(own.cert_der()).unwrap();
-        upstream_client_config(v).unwrap();
+        let u = upstream_client_config(own.cert_der()).unwrap();
+        assert!(!u.allow_local);
+        assert_eq!(u.config.alpn_protocols, vec![b"http/1.1".to_vec()]);
     }
 }

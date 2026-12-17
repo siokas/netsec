@@ -18,4 +18,4 @@ pub use error::TlsiError;
 pub use http1::{Exchange, ExchangeState, Http1Observer};
 pub use proxy::{Proxy, ProxyDeps, ProxyEvent};
 pub use store::{ExchangeFilter, ExchangeStore};
-pub use upstream::{reject_own_ca, upstream_client_config, upstream_verifier};
+pub use upstream::{UpstreamTls, reject_own_ca, upstream_client_config, upstream_verifier};

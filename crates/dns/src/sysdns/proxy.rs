@@ -39,12 +39,15 @@ pub struct ProxySettings {
     pub exclude_simple: bool,
 }
 
-/// HTTP and HTTPS through `127.0.0.1:port`, no exceptions.
+/// Local destinations that never go through the proxy (it refuses them).
+pub const PROXY_EXCEPTIONS: [&str; 5] = ["localhost", "127.0.0.1", "::1", "*.local", "169.254/16"];
+
+/// HTTP and HTTPS through `127.0.0.1:port`; local destinations excepted.
 pub fn proxy_settings(port: u16) -> ProxySettings {
     ProxySettings {
         http: Some(("127.0.0.1".to_owned(), port)),
         https: Some(("127.0.0.1".to_owned(), port)),
-        exceptions: Vec::new(),
+        exceptions: PROXY_EXCEPTIONS.iter().map(|e| (*e).to_owned()).collect(),
         exclude_simple: false,
     }
 }
@@ -248,7 +251,10 @@ mod tests {
         let p = proxy_settings(8443);
         assert_eq!(p.http, Some(("127.0.0.1".to_owned(), 8443)));
         assert_eq!(p.https, p.http);
-        assert!(p.exceptions.is_empty());
+        assert_eq!(
+            p.exceptions,
+            ["localhost", "127.0.0.1", "::1", "*.local", "169.254/16"]
+        );
         assert!(!p.exclude_simple);
         let d = to_cf(&p);
         let names = [
@@ -265,6 +271,9 @@ mod tests {
         for k in names {
             assert!(d.find(CFString::new(k)).is_some(), "missing {k}");
         }
+        let ex = d.find(CFString::new("ExceptionsList")).unwrap();
+        let ex = ex.downcast::<CFArray>().unwrap();
+        assert_eq!(ex.len(), 5);
     }
 
     #[test]

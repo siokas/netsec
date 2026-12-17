@@ -3,13 +3,13 @@
 //! fake. No live network, no trust-store changes.
 
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use netsec_tlsi::{
     ClientInfo, ClientResolver, Decision, ExchangeState, LeafCache, LocalCa, PinSet, Policy, Proxy,
-    ProxyDeps, ProxyEvent, TunnelReason, reject_own_ca, upstream_client_config,
+    ProxyDeps, ProxyEvent, TunnelReason, UpstreamTls, reject_own_ca,
 };
 use rustls::RootCertStore;
 use rustls::client::WebPkiServerVerifier;
@@ -74,10 +74,30 @@ impl ResolvesServerCert for OneCert {
 enum Mode {
     Echo,
     Http,
+    /// Answers the first request with a cut-off response, then drops the TCP
+    /// connection without close_notify.
+    Truncate,
 }
+
+type Rec = Arc<Mutex<Vec<u8>>>;
 
 /// Local TLS origin for `localhost`, certificate from `ca`.
 async fn origin(ca: &Arc<LocalCa>, alpn: &[&str], mode: Mode) -> (u16, CertificateDer<'static>) {
+    let (port, der, _, _) = origin_rec(ca, alpn, mode).await;
+    (port, der)
+}
+
+const TRUNCATED: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial";
+
+/// Like `origin`, also recording every byte the origin received and sent.
+async fn origin_rec(
+    ca: &Arc<LocalCa>,
+    alpn: &[&str],
+    mode: Mode,
+) -> (u16, CertificateDer<'static>, Rec, Rec) {
+    let got: Rec = Arc::default();
+    let sent: Rec = Arc::default();
+    let (got2, sent2) = (got.clone(), sent.clone());
     let leaf = LeafCache::new(ca.clone(), 4)
         .get("localhost", SystemTime::now())
         .unwrap();
@@ -95,6 +115,7 @@ async fn origin(ca: &Arc<LocalCa>, alpn: &[&str], mode: Mode) -> (u16, Certifica
         loop {
             let Ok((s, _)) = l.accept().await else { return };
             let acc = acc.clone();
+            let (got, sent) = (got2.clone(), sent2.clone());
             tokio::spawn(async move {
                 let Ok(mut t) = acc.accept(s).await else {
                     return;
@@ -106,11 +127,22 @@ async fn origin(ca: &Arc<LocalCa>, alpn: &[&str], mode: Mode) -> (u16, Certifica
                         Ok(0) | Err(_) => break,
                         Ok(n) => n,
                     };
+                    got.lock().unwrap().extend_from_slice(&buf[..n]);
                     match mode {
                         Mode::Echo => {
                             if t.write_all(&buf[..n]).await.is_err() {
                                 break;
                             }
+                            sent.lock().unwrap().extend_from_slice(&buf[..n]);
+                        }
+                        Mode::Truncate => {
+                            t.write_all(TRUNCATED).await.unwrap();
+                            t.flush().await.unwrap();
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                            // Drop TCP without close_notify.
+                            let (tcp, _) = t.into_inner();
+                            drop(tcp);
+                            return;
                         }
                         Mode::Http => {
                             head.extend_from_slice(&buf[..n]);
@@ -125,7 +157,7 @@ async fn origin(ca: &Arc<LocalCa>, alpn: &[&str], mode: Mode) -> (u16, Certifica
             });
         }
     });
-    (port, der)
+    (port, der, got, sent)
 }
 
 const HTTP_RESP: &[u8] =
@@ -139,6 +171,8 @@ struct Opts {
     upstream_trusts: Option<Arc<LocalCa>>,
     max_conns: usize,
     event_cap: usize,
+    /// Allow loopback origins (all tests use them) — the listener itself stays refused.
+    allow_local: bool,
 }
 
 impl Default for Opts {
@@ -150,6 +184,7 @@ impl Default for Opts {
             upstream_trusts: None,
             max_conns: 64,
             event_cap: 256,
+            allow_local: true,
         }
     }
 }
@@ -160,9 +195,10 @@ struct H {
     origin_ca: Arc<LocalCa>,
     events: mpsc::Receiver<ProxyEvent>,
     pins: Arc<PinSet>,
+    tls_failed: Arc<PinSet>,
     dropped: Arc<AtomicU64>,
     cancel: CancellationToken,
-    _policy: watch::Sender<Arc<Policy>>,
+    policy: watch::Sender<Arc<Policy>>,
 }
 
 impl Drop for H {
@@ -178,14 +214,17 @@ async fn proxy(o: Opts) -> H {
     let inner = WebPkiServerVerifier::builder_with_provider(roots(&trusted), ring())
         .build()
         .unwrap();
-    let upstream = upstream_client_config(reject_own_ca(inner, proxy_ca.cert_der())).unwrap();
+    let upstream =
+        UpstreamTls::for_tests(reject_own_ca(inner, proxy_ca.cert_der()), o.allow_local).unwrap();
     let pins = Arc::new(PinSet::new());
+    let tls_failed = Arc::new(PinSet::new());
     let dropped = Arc::new(AtomicU64::new(0));
     let deps = ProxyDeps {
         leaves: Arc::new(LeafCache::new(proxy_ca.clone(), 16)),
         resolver: Arc::new(FakeResolver(o.client)),
         upstream,
         pins: pins.clone(),
+        tls_failed: tls_failed.clone(),
         max_conns: o.max_conns,
         idle_timeout: Duration::from_secs(10),
         dropped_events: dropped.clone(),
@@ -213,9 +252,10 @@ async fn proxy(o: Opts) -> H {
         origin_ca,
         events: rx,
         pins,
+        tls_failed,
         dropped,
         cancel,
-        _policy: ptx,
+        policy: ptx,
     }
 }
 
@@ -230,14 +270,18 @@ async fn read_head(s: &mut TcpStream) -> Vec<u8> {
     head
 }
 
-async fn connect_via(proxy_port: u16, port: u16) -> TcpStream {
+/// Sends `CONNECT target` and returns the stream and the response head.
+async fn connect_raw(proxy_port: u16, target: &str) -> (TcpStream, Vec<u8>) {
     let mut s = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
-    s.write_all(
-        format!("CONNECT localhost:{port} HTTP/1.1\r\nHost: localhost:{port}\r\n\r\n").as_bytes(),
-    )
-    .await
-    .unwrap();
+    s.write_all(format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
     let head = read_head(&mut s).await;
+    (s, head)
+}
+
+async fn connect_via(proxy_port: u16, port: u16) -> TcpStream {
+    let (s, head) = connect_raw(proxy_port, &format!("localhost:{port}")).await;
     assert!(
         head.starts_with(b"HTTP/1.1 200"),
         "{}",
@@ -288,7 +332,10 @@ async fn decision(rx: &mut mpsc::Receiver<ProxyEvent>) -> Decision {
     }
 }
 
-async fn echo_roundtrip<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(t: &mut S) {
+/// Sends 200 KB, reads the echo; returns (sent, received).
+async fn echo_roundtrip<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+    t: &mut S,
+) -> (Vec<u8>, Vec<u8>) {
     let data: Vec<u8> = (0..200_000u32)
         .map(|i| (i.wrapping_mul(2654435761) >> 13) as u8)
         .collect();
@@ -306,6 +353,7 @@ async fn echo_roundtrip<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>
         .await
         .unwrap();
     assert!(got == data, "echoed bytes differ");
+    (data, got)
 }
 
 fn peer_cert(t: &tokio_rustls::client::TlsStream<TcpStream>) -> Vec<u8> {
@@ -319,14 +367,24 @@ async fn tunnel_is_byte_identical() {
         ..Default::default()
     })
     .await;
-    let (port, der) = origin(&h.origin_ca, &["http/1.1"], Mode::Echo).await;
+    let (port, der, origin_got, origin_sent) =
+        origin_rec(&h.origin_ca, &["http/1.1"], Mode::Echo).await;
     let s = connect_via(h.port, port).await;
     let mut t = tls(s, &h.origin_ca, "localhost", &["http/1.1"])
         .await
         .unwrap();
     // The client sees the origin's own certificate.
     assert_eq!(peer_cert(&t), der.to_vec());
-    echo_roundtrip(&mut t).await;
+    let (client_sent, client_got) = echo_roundtrip(&mut t).await;
+    // Per direction: what one end sent is exactly what the other received.
+    assert!(
+        *origin_got.lock().unwrap() == client_sent,
+        "client -> origin differs"
+    );
+    assert!(
+        *origin_sent.lock().unwrap() == client_got,
+        "origin -> client differs"
+    );
     assert_eq!(
         decision(&mut h.events).await,
         Decision::Tunnel(TunnelReason::NotSelected)
@@ -423,7 +481,7 @@ async fn upstream_chain_to_own_ca_rejected() {
     let inner = WebPkiServerVerifier::builder_with_provider(roots(&own), ring())
         .build()
         .unwrap();
-    let upstream = upstream_client_config(reject_own_ca(inner, own.cert_der())).unwrap();
+    let upstream = UpstreamTls::for_tests(reject_own_ca(inner, own.cert_der()), true).unwrap();
     let (tx, mut rx) = mpsc::channel(64);
     let (_ptx, prx) = watch::channel(Arc::new(Policy {
         allowed_uid: UID,
@@ -441,6 +499,7 @@ async fn upstream_chain_to_own_ca_rejected() {
             resolver: Arc::new(FakeResolver(Some(info()))),
             upstream,
             pins: Arc::new(PinSet::new()),
+            tls_failed: Arc::new(PinSet::new()),
             max_conns: 8,
             idle_timeout: Duration::from_secs(10),
             dropped_events: Arc::new(AtomicU64::new(0)),
@@ -464,7 +523,7 @@ async fn upstream_chain_to_own_ca_rejected() {
 }
 
 #[tokio::test]
-async fn pinned_client_abort_then_tunnel() {
+async fn cert_alert_pins_immediately() {
     let mut h = proxy(Opts::default()).await;
     let (port, der) = origin(&h.origin_ca, &["http/1.1"], Mode::Echo).await;
     // The client only trusts the origin's CA: it rejects our leaf with an alert.
@@ -751,4 +810,239 @@ async fn full_event_channel_drops_exchanges_not_relay() {
         assert_eq!(got, HTTP_RESP);
     }
     assert!(h.dropped.load(std::sync::atomic::Ordering::Relaxed) > 0);
+}
+
+fn raw_client_hello() -> Vec<u8> {
+    let any = LocalCa::create("any", SystemTime::now()).unwrap();
+    let mut cfg = rustls::ClientConfig::builder_with_provider(ring())
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots(&any))
+        .with_no_client_auth();
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let name = ServerName::try_from("localhost").unwrap();
+    let mut c = rustls::ClientConnection::new(Arc::new(cfg), name).unwrap();
+    let mut out = Vec::new();
+    c.write_tls(&mut out).unwrap();
+    out
+}
+
+/// Sends a ClientHello, waits for our server flight, then closes the TCP
+/// connection without any alert. Returns the events seen up to `Closed`.
+async fn hello_then_eof(h: &mut H, port: u16) -> Vec<ProxyEvent> {
+    let mut s = connect_via(h.port, port).await;
+    s.write_all(&raw_client_hello()).await.unwrap();
+    let mut b = [0u8; 4096];
+    let n = timeout(WAIT, s.read(&mut b)).await.unwrap().unwrap();
+    assert!(n > 0, "expected our ServerHello flight");
+    drop(s);
+    let mut seen = Vec::new();
+    loop {
+        let ev = wait_for(&mut h.events, |_| true).await;
+        let done = matches!(ev, ProxyEvent::Closed { .. });
+        seen.push(ev);
+        if done {
+            return seen;
+        }
+    }
+}
+
+#[tokio::test]
+async fn single_eof_does_not_pin() {
+    let mut h = proxy(Opts::default()).await;
+    let (port, _) = origin(&h.origin_ca, &["http/1.1"], Mode::Echo).await;
+    let seen = hello_then_eof(&mut h, port).await;
+    assert!(!seen.iter().any(|e| matches!(e, ProxyEvent::Pinned { .. })));
+    assert!(h.pins.list().is_empty());
+}
+
+#[tokio::test]
+async fn second_eof_within_window_pins() {
+    let mut h = proxy(Opts::default()).await;
+    let (port, _) = origin(&h.origin_ca, &["http/1.1"], Mode::Echo).await;
+    hello_then_eof(&mut h, port).await;
+    assert!(h.pins.list().is_empty());
+    let seen = hello_then_eof(&mut h, port).await;
+    assert!(seen.iter().any(|e| matches!(e, ProxyEvent::Pinned { .. })));
+    assert!(h.pins.contains("com.test.app.helper", "localhost"));
+}
+
+#[tokio::test]
+async fn policy_change_before_hello_tunnels() {
+    let mut h = proxy(Opts::default()).await;
+    let (port, der) = origin(&h.origin_ca, &["http/1.1"], Mode::Echo).await;
+    // Selected at accept time; the proxy now waits for the ClientHello.
+    let s = connect_via(h.port, port).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    h.policy.send_modify(|p| {
+        let mut np = (**p).clone();
+        np.selected.clear();
+        *p = Arc::new(np);
+    });
+    let t = tls(s, &h.origin_ca, "localhost", &["http/1.1"])
+        .await
+        .unwrap();
+    assert_eq!(peer_cert(&t), der.to_vec());
+    assert_eq!(
+        decision(&mut h.events).await,
+        Decision::Tunnel(TunnelReason::NotSelected)
+    );
+}
+
+#[tokio::test]
+async fn intercepted_truncation_is_abrupt() {
+    let mut h = proxy(Opts::default()).await;
+    let (port, _) = origin(&h.origin_ca, &["http/1.1"], Mode::Truncate).await;
+    let s = connect_via(h.port, port).await;
+    let mut t = tls(s, &h.proxy_ca, "localhost", &["http/1.1"])
+        .await
+        .unwrap();
+    assert_eq!(decision(&mut h.events).await, Decision::Intercept);
+    t.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
+    let mut got = Vec::new();
+    let mut b = [0u8; 1024];
+    let end = timeout(WAIT, async {
+        loop {
+            match t.read(&mut b).await {
+                Ok(0) => return Ok(()),
+                Ok(n) => got.extend_from_slice(&b[..n]),
+                Err(e) => return Err(e),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(got, TRUNCATED);
+    // The origin never sent close_notify, so neither may we.
+    let err = end.expect_err("client must see an abrupt close, not close_notify");
+    assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+}
+
+#[tokio::test]
+async fn connect_to_loopback_refused() {
+    let mut h = proxy(Opts {
+        allow_local: false,
+        ..Default::default()
+    })
+    .await;
+    let (port, _) = origin(&h.origin_ca, &["http/1.1"], Mode::Echo).await;
+    for target in [
+        format!("localhost:{port}"),
+        format!("127.0.0.1:{port}"),
+        format!("127.1.2.3:{port}"),
+        format!("[::1]:{port}"),
+        format!("[::ffff:127.0.0.1]:{port}"),
+        format!("0.0.0.0:{port}"),
+        format!("[::]:{port}"),
+    ] {
+        let (_s, head) = connect_raw(h.port, &target).await;
+        assert!(
+            head.starts_with(b"HTTP/1.1 403"),
+            "{target}: {}",
+            String::from_utf8_lossy(&head)
+        );
+    }
+    // Plain HTTP as well.
+    let mut c = TcpStream::connect(("127.0.0.1", h.port)).await.unwrap();
+    c.write_all(format!("GET http://127.0.0.1:{port}/ HTTP/1.1\r\n\r\n").as_bytes())
+        .await
+        .unwrap();
+    let head = read_head(&mut c).await;
+    assert!(head.starts_with(b"HTTP/1.1 403"));
+    // No Connection event for refused destinations.
+    assert!(h.events.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn connect_to_own_port_refused_without_second_permit() {
+    // Loopback origins allowed (test mode), but never the proxy itself.
+    let h = proxy(Opts {
+        max_conns: 1,
+        ..Default::default()
+    })
+    .await;
+    let (port, _) = origin(&h.origin_ca, &["http/1.1"], Mode::Echo).await;
+    for target in [
+        format!("127.0.0.1:{}", h.port),
+        format!("[::ffff:127.0.0.1]:{}", h.port),
+    ] {
+        let (_s, head) = connect_raw(h.port, &target).await;
+        assert!(
+            head.starts_with(b"HTTP/1.1 403"),
+            "{target}: {}",
+            String::from_utf8_lossy(&head)
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let _ok = connect_via(h.port, port).await;
+}
+
+#[tokio::test]
+async fn h2_only_origin_falls_back_to_tunnel() {
+    let mut h = proxy(Opts::default()).await;
+    let (port, der) = origin(&h.origin_ca, &["h2"], Mode::Echo).await;
+    for round in 0..2 {
+        let s = connect_via(h.port, port).await;
+        // The client offers http/1.1 too, so we try to intercept; the origin
+        // refuses http/1.1 and we fall back to a tunnel with the hello replayed.
+        let mut t = tls(s, &h.origin_ca, "localhost", &["h2", "http/1.1"])
+            .await
+            .unwrap();
+        assert_eq!(peer_cert(&t), der.to_vec());
+        assert_eq!(t.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
+        echo_roundtrip(&mut t).await;
+        if round == 0 {
+            let ev = wait_for(&mut h.events, |e| {
+                matches!(e, ProxyEvent::UpstreamTlsFailed { .. })
+            })
+            .await;
+            let ProxyEvent::UpstreamTlsFailed { app_key, host, .. } = ev else {
+                unreachable!()
+            };
+            assert_eq!(
+                (app_key.as_str(), host.as_str()),
+                ("com.test.app.helper", "localhost")
+            );
+            assert!(h.tls_failed.contains("com.test.app.helper", "localhost"));
+        }
+        assert_eq!(
+            decision(&mut h.events).await,
+            Decision::Tunnel(TunnelReason::UpstreamTlsFailed)
+        );
+    }
+    assert!(h.pins.list().is_empty());
+}
+
+#[tokio::test]
+async fn tunnel_half_close() {
+    let mut h = proxy(Opts {
+        selected: false,
+        ..Default::default()
+    })
+    .await;
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (mut s, _) = l.accept().await.unwrap();
+        let mut got = Vec::new();
+        s.read_to_end(&mut got).await.unwrap();
+        // Client finished sending; the server still has something to say.
+        s.write_all(b"trailer:").await.unwrap();
+        s.write_all(&got).await.unwrap();
+    });
+    let mut s = connect_via(h.port, port).await;
+    s.write_all(b"request body").await.unwrap();
+    s.shutdown().await.unwrap();
+    let mut got = Vec::new();
+    timeout(WAIT, s.read_to_end(&mut got))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(got, b"trailer:request body");
+    assert_eq!(
+        decision(&mut h.events).await,
+        Decision::Tunnel(TunnelReason::NotSelected)
+    );
 }

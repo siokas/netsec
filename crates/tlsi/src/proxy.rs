@@ -7,6 +7,7 @@
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::num::NonZeroUsize;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,6 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use lru::LruCache;
 use netsec_core::parse::tls::{Extract, MAX_HELLO_STREAM, extract_handshake, parse_client_hello};
 use rustls::pki_types::ServerName;
 use rustls::server::{ClientHello, NoServerSessionStorage, ResolvesServerCert};
@@ -32,7 +34,7 @@ use crate::decide::{
     norm_host,
 };
 use crate::upstream::ring_provider;
-use crate::{Exchange, Http1Observer, LeafCache, TlsiError};
+use crate::{Exchange, Http1Observer, LeafCache, TlsiError, UpstreamTls};
 
 const HEAD_CAP: usize = 8 * 1024;
 const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
@@ -41,12 +43,16 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const EVENT_TIMEOUT: Duration = Duration::from_secs(1);
 const RELAY_BUF: usize = 16 * 1024;
+/// A second bare EOF/reset during our handshake within this window pins.
+const EOF_STRIKE_WINDOW: Duration = Duration::from_secs(5 * 60);
+const STRIKE_CAP: usize = 4096;
 
 const RESP_200: &[u8] = b"HTTP/1.1 200 Connection established\r\n\r\n";
 const RESP_400: &[u8] =
     b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
 const RESP_431: &[u8] =
     b"HTTP/1.1 431 Request Header Fields Too Large\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+const RESP_403: &[u8] = b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
 const RESP_502: &[u8] =
     b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
 
@@ -75,6 +81,13 @@ pub enum ProxyEvent {
         host: String,
         reason: String,
     },
+    /// Upstream TLS failed for a non-certificate reason; the connection was
+    /// tunnelled instead and the pair is remembered for this session.
+    UpstreamTlsFailed {
+        app_key: String,
+        host: String,
+        reason: String,
+    },
     Closed {
         client_local: SocketAddr,
     },
@@ -83,10 +96,12 @@ pub enum ProxyEvent {
 pub struct ProxyDeps {
     pub leaves: Arc<LeafCache>,
     pub resolver: Arc<dyn ClientResolver>,
-    /// Upstream client config (verifier from `upstream_verifier`; tests inject
-    /// one trusting a test CA). ALPN is forced to `http/1.1`.
-    pub upstream: Arc<rustls::ClientConfig>,
+    /// From `upstream_client_config` (tests: `UpstreamTls::for_tests`).
+    pub upstream: UpstreamTls,
+    /// Pairs whose client rejected our leaf.
     pub pins: Arc<PinSet>,
+    /// Pairs whose upstream TLS handshake failed (not on certificates).
+    pub tls_failed: Arc<PinSet>,
     pub max_conns: usize,
     pub idle_timeout: Duration,
     /// Events dropped because the channel was full (exchanges) or stuck.
@@ -176,20 +191,31 @@ impl Proxy {
         policy: watch::Receiver<Arc<Policy>>,
         cancel: CancellationToken,
     ) {
-        let mut upstream = (*deps.upstream).clone();
+        let mut upstream = (*deps.upstream.config).clone();
         upstream.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let listeners = self.listeners;
+        let listen = listeners
+            .iter()
+            .filter_map(|l| l.local_addr().ok())
+            .map(canonical)
+            .collect();
         let sh = Arc::new(Shared {
+            allow_local: deps.upstream.allow_local,
+            listen,
+            strikes: Mutex::new(LruCache::new(
+                NonZeroUsize::new(STRIKE_CAP).unwrap_or(NonZeroUsize::MIN),
+            )),
             leaves: deps.leaves,
             resolver: deps.resolver,
             upstream: Arc::new(upstream),
             pins: deps.pins,
+            tls_failed: deps.tls_failed,
             idle: deps.idle_timeout,
             dropped: deps.dropped_events,
             events,
         });
         let sem = Arc::new(Semaphore::new(deps.max_conns.max(1)));
         let mut tasks = JoinSet::new();
-        let listeners = self.listeners;
         loop {
             let accepted = tokio::select! {
                 _ = cancel.cancelled() => break,
@@ -209,7 +235,7 @@ impl Proxy {
                 drop(stream);
                 continue;
             };
-            let pol = policy.borrow().clone();
+            let pol = policy.clone();
             let sh = sh.clone();
             let child = cancel.child_token();
             tasks.spawn(async move {
@@ -238,16 +264,40 @@ fn poll_accept_any(
 }
 
 struct Shared {
+    /// Loopback/unspecified destinations allowed (tests only).
+    allow_local: bool,
+    /// Our own listener addresses (canonical), always refused as destinations.
+    listen: Vec<SocketAddr>,
+    /// First bare EOF/reset during our handshake, per (app_key, host).
+    strikes: Mutex<LruCache<(String, String), Instant>>,
     leaves: Arc<LeafCache>,
     resolver: Arc<dyn ClientResolver>,
     upstream: Arc<rustls::ClientConfig>,
     pins: Arc<PinSet>,
+    tls_failed: Arc<PinSet>,
     idle: Duration,
     dropped: Arc<AtomicU64>,
     events: mpsc::Sender<ProxyEvent>,
 }
 
 impl Shared {
+    /// Records a bare EOF/reset during our handshake; true on the second
+    /// one for the same pair within the window.
+    fn eof_strike(&self, app_key: &str, host: &str) -> bool {
+        let key = (app_key.to_string(), host.to_string());
+        let mut s = self.strikes.lock().unwrap_or_else(|p| p.into_inner());
+        match s.get(&key) {
+            Some(t) if t.elapsed() < EOF_STRIKE_WINDOW => {
+                s.pop(&key);
+                true
+            }
+            _ => {
+                s.put(key, Instant::now());
+                false
+            }
+        }
+    }
+
     /// Control events: wait briefly for room, then drop and count.
     async fn send(&self, ev: ProxyEvent) {
         match timeout(EVENT_TIMEOUT, self.events.send(ev)).await {
@@ -345,10 +395,15 @@ fn parse_authority(a: &str, default_port: Option<u16>) -> Option<(String, u16)> 
         };
         (h, port)
     } else {
-        match a.rsplit_once(':') {
+        let (h, p) = match a.rsplit_once(':') {
             Some((h, p)) => (h, p),
             None => (a, ""),
+        };
+        // IPv6 literals must be bracketed.
+        if h.contains(':') {
+            return None;
         }
+        (h, p)
     };
     let port = if port.is_empty() {
         default_port?
@@ -427,18 +482,97 @@ fn parse_request(head: &[u8]) -> Option<Request> {
     })
 }
 
-async fn connect_upstream(host: &str, port: u16) -> Option<TcpStream> {
-    let s = timeout(CONNECT_TIMEOUT, TcpStream::connect((host, port)))
-        .await
-        .ok()?
-        .ok()?;
-    let _ = s.set_nodelay(true);
-    Some(s)
+fn canonical(a: SocketAddr) -> SocketAddr {
+    SocketAddr::new(a.ip().to_canonical(), a.port())
+}
+
+/// Loopback or unspecified, including IPv4-mapped/compatible IPv6 forms and
+/// the whole 0.0.0.0/8 "this network" block.
+fn is_local(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_unspecified() || v4.octets()[0] == 0,
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.to_ipv4().is_some_and(|v4| is_local(IpAddr::V4(v4)))
+        }
+    }
+}
+
+enum DestError {
+    /// Local destination or one of our own listeners: 403.
+    Refused,
+    /// Resolution or connection failed: 502.
+    Failed,
+}
+
+/// Resolves once and checks every address; callers connect only to these
+/// checked addresses, so DNS cannot rebind between check and connect.
+async fn resolve_checked(sh: &Shared, host: &str, port: u16) -> Result<Vec<SocketAddr>, DestError> {
+    let addrs: Vec<SocketAddr> =
+        match timeout(CONNECT_TIMEOUT, tokio::net::lookup_host((host, port))).await {
+            Ok(Ok(it)) => it.collect(),
+            _ => return Err(DestError::Failed),
+        };
+    if addrs.is_empty() {
+        return Err(DestError::Failed);
+    }
+    let refused = addrs.iter().any(|a| {
+        let a = canonical(*a);
+        sh.listen.contains(&a) || (!sh.allow_local && is_local(a.ip()))
+    });
+    if refused {
+        debug!(%host, port, "tlsi: refused: local destination");
+        return Err(DestError::Refused);
+    }
+    Ok(addrs)
+}
+
+async fn connect_addrs(addrs: &[SocketAddr]) -> Option<TcpStream> {
+    let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
+    for a in addrs {
+        if let Ok(Ok(s)) = tokio::time::timeout_at(deadline, TcpStream::connect(*a)).await {
+            let _ = s.set_nodelay(true);
+            return Some(s);
+        }
+    }
+    None
+}
+
+/// Resolve, check, connect; on failure answers the client (403/502).
+async fn open_upstream(
+    sh: &Shared,
+    client: &mut TcpStream,
+    host: &str,
+    port: u16,
+) -> Option<(TcpStream, Vec<SocketAddr>)> {
+    let res = match resolve_checked(sh, host, port).await {
+        Ok(addrs) => match connect_addrs(&addrs).await {
+            Some(up) => return Some((up, addrs)),
+            None => RESP_502,
+        },
+        Err(DestError::Refused) => RESP_403,
+        Err(DestError::Failed) => RESP_502,
+    };
+    if res == RESP_502 {
+        debug!(%host, port, "tlsi: upstream connect failed");
+    }
+    let _ = client.write_all(res).await;
+    None
+}
+
+fn sock_addrs(s: &TcpStream) -> (Option<SocketAddr>, Option<SocketAddr>) {
+    (s.local_addr().ok(), s.peer_addr().ok())
 }
 
 // ---------------------------------------------------------------- connection
 
-async fn serve(sh: &Shared, mut client: TcpStream, peer: SocketAddr, policy: Arc<Policy>) {
+async fn serve(
+    sh: &Shared,
+    mut client: TcpStream,
+    peer: SocketAddr,
+    policy: watch::Receiver<Arc<Policy>>,
+) {
     let _ = client.set_nodelay(true);
     let Ok(local) = client.local_addr() else {
         return;
@@ -481,13 +615,12 @@ async fn plain_http(
     head: Vec<u8>,
     rest: Vec<u8>,
 ) {
-    let Some(mut up) = connect_upstream(&host, port).await else {
-        let _ = client.write_all(RESP_502).await;
+    let Some((mut up, _)) = open_upstream(sh, &mut client, &host, port).await else {
         return;
     };
     let decision = Decision::Tunnel(TunnelReason::PlainHttp);
     debug!(%host, port, ?decision, "tlsi: connection");
-    emit_connection(sh, info, &host, port, decision, peer, &up, None).await;
+    emit_connection(sh, info, &host, port, decision, peer, sock_addrs(&up), None).await;
     let _closed = ClosedGuard {
         sh,
         client_local: peer,
@@ -506,7 +639,7 @@ async fn emit_connection(
     port: u16,
     decision: Decision,
     client_local: SocketAddr,
-    up: &TcpStream,
+    (upstream_local, upstream_remote): (Option<SocketAddr>, Option<SocketAddr>),
     client_hello: Option<Vec<u8>>,
 ) {
     sh.send(ProxyEvent::Connection {
@@ -515,8 +648,8 @@ async fn emit_connection(
         port,
         decision,
         client_local,
-        upstream_local: up.local_addr().ok(),
-        upstream_remote: up.peer_addr().ok(),
+        upstream_local,
+        upstream_remote,
         client_hello,
     })
     .await;
@@ -531,18 +664,18 @@ async fn connect(
     host: String,
     port: u16,
     mut buf: Vec<u8>,
-    policy: &Policy,
+    policy: &watch::Receiver<Arc<Policy>>,
 ) {
-    let Some(mut up) = connect_upstream(&host, port).await else {
-        debug!(%host, port, "tlsi: upstream connect failed");
-        let _ = client.write_all(RESP_502).await;
+    let Some((mut up, addrs)) = open_upstream(sh, &mut client, &host, port).await else {
         return;
     };
     if client.write_all(RESP_200).await.is_err() {
         return;
     }
 
-    if let Some(reason) = decide_pre(info.as_ref(), &host, policy, &sh.pins) {
+    // Policy is read right before each decision (it can change while we wait).
+    let pol = policy.borrow().clone();
+    if let Some(reason) = decide_pre(info.as_ref(), &host, &pol, &sh.pins, &sh.tls_failed) {
         // Tunnel regardless of the hello: forward bytes as they arrive and
         // only watch them for a ClientHello (no added latency, no stall for
         // protocols where the server speaks first).
@@ -551,7 +684,17 @@ async fn connect(
             return;
         };
         debug!(%host, port, ?decision, "tlsi: connection");
-        emit_connection(sh, info, &host, port, decision, peer, &up, hello).await;
+        emit_connection(
+            sh,
+            info,
+            &host,
+            port,
+            decision,
+            peer,
+            sock_addrs(&up),
+            hello,
+        )
+        .await;
         let _closed = ClosedGuard {
             sh,
             client_local: peer,
@@ -563,11 +706,12 @@ async fn connect(
     // Candidate for interception: hold the hello until the decision is made.
     let hello = read_hello(&mut client, &mut buf).await;
     let parsed = hello.as_deref().and_then(parse_client_hello);
+    let pol = policy.borrow().clone();
     let decision = match &parsed {
         None => Decision::Tunnel(TunnelReason::NoClientHello),
         Some(ch) => {
             let alpn: Vec<Vec<u8>> = ch.alpn.iter().map(|p| p.as_bytes().to_vec()).collect();
-            let d = decide(info.as_ref(), &host, &alpn, policy, &sh.pins);
+            let d = decide(info.as_ref(), &host, &alpn, &pol, &sh.pins, &sh.tls_failed);
             let sni_present = ch.extensions.contains(&0);
             if d == Decision::Intercept && sni_present && ch.sni.as_deref() != Some(host.as_str()) {
                 Decision::Tunnel(TunnelReason::SniMismatch)
@@ -576,17 +720,35 @@ async fn connect(
             }
         }
     };
-    debug!(%host, port, ?decision, "tlsi: connection");
-    emit_connection(sh, info.clone(), &host, port, decision, peer, &up, hello).await;
-    let _closed = ClosedGuard {
-        sh,
-        client_local: peer,
-    };
     match (decision, info) {
         (Decision::Intercept, Some(info)) => {
-            intercept(sh, client, up, buf, &info, &host, port).await;
+            let c = Conn {
+                sh,
+                info: &info,
+                host: &host,
+                port,
+                peer,
+                addrs: &addrs,
+            };
+            intercept(c, client, up, buf, hello).await;
         }
-        _ => {
+        (decision, info) => {
+            debug!(%host, port, ?decision, "tlsi: connection");
+            emit_connection(
+                sh,
+                info,
+                &host,
+                port,
+                decision,
+                peer,
+                sock_addrs(&up),
+                hello,
+            )
+            .await;
+            let _closed = ClosedGuard {
+                sh,
+                client_local: peer,
+            };
             if up.write_all(&buf).await.is_ok() {
                 relay(client, up, sh.idle, |_| {}, |_| {}).await;
             }
@@ -684,30 +846,98 @@ fn upstream_cert_reason(e: &io::Error) -> Option<String> {
     }
 }
 
-/// The client gave up on our handshake after seeing our certificate: it sent
-/// an alert, or closed/reset the connection mid-handshake.
-fn is_client_abort(e: &io::Error) -> bool {
-    if let Some(r) = rustls_error(e) {
-        return matches!(r, rustls::Error::AlertReceived(_));
-    }
+/// Is this upstream handshake failure about certificate verification?
+/// Those never fall back to a tunnel.
+fn is_cert_failure(e: &io::Error) -> bool {
     matches!(
-        e.kind(),
-        io::ErrorKind::UnexpectedEof
-            | io::ErrorKind::ConnectionReset
-            | io::ErrorKind::ConnectionAborted
-            | io::ErrorKind::BrokenPipe
+        rustls_error(e),
+        Some(
+            rustls::Error::InvalidCertificate(_)
+                | rustls::Error::InvalidCertRevocationList(_)
+                | rustls::Error::NoCertificatesPresented
+        )
     )
 }
 
+enum ClientAbort {
+    /// The client sent a certificate-type alert: pin now.
+    CertAlert,
+    /// Bare EOF/reset mid-handshake: pin on the second within the window.
+    Eof,
+    Other,
+}
+
+fn client_abort(e: &io::Error) -> ClientAbort {
+    use rustls::AlertDescription as A;
+    if let Some(r) = rustls_error(e) {
+        return match r {
+            rustls::Error::AlertReceived(
+                A::BadCertificate
+                | A::UnknownCA
+                | A::CertificateUnknown
+                | A::UnsupportedCertificate
+                | A::AccessDenied,
+            ) => ClientAbort::CertAlert,
+            _ => ClientAbort::Other,
+        };
+    }
+    match e.kind() {
+        io::ErrorKind::UnexpectedEof
+        | io::ErrorKind::ConnectionReset
+        | io::ErrorKind::ConnectionAborted
+        | io::ErrorKind::BrokenPipe => ClientAbort::Eof,
+        _ => ClientAbort::Other,
+    }
+}
+
+/// Per-connection context for the intercept path.
+struct Conn<'a> {
+    sh: &'a Shared,
+    info: &'a ClientInfo,
+    host: &'a str,
+    port: u16,
+    peer: SocketAddr,
+    /// Checked upstream addresses (for the tunnel fallback).
+    addrs: &'a [SocketAddr],
+}
+
+impl Conn<'_> {
+    async fn emit(
+        &self,
+        decision: Decision,
+        up: (Option<SocketAddr>, Option<SocketAddr>),
+        hello: Option<Vec<u8>>,
+    ) {
+        debug!(host = %self.host, port = self.port, ?decision, "tlsi: connection");
+        emit_connection(
+            self.sh,
+            Some(self.info.clone()),
+            self.host,
+            self.port,
+            decision,
+            self.peer,
+            up,
+            hello,
+        )
+        .await;
+    }
+}
+
 async fn intercept(
-    sh: &Shared,
+    c: Conn<'_>,
     client: TcpStream,
     up: TcpStream,
     hello_bytes: Vec<u8>,
-    info: &ClientInfo,
-    host: &str,
-    port: u16,
+    hello: Option<Vec<u8>>,
 ) {
+    let Conn {
+        sh,
+        info,
+        host,
+        port,
+        peer,
+        ..
+    } = c;
     let name = match host.parse::<IpAddr>() {
         Ok(ip) => ServerName::IpAddress(ip.into()),
         Err(_) => match ServerName::try_from(host.to_string()) {
@@ -715,6 +945,7 @@ async fn intercept(
             Err(_) => return,
         },
     };
+    let up_addrs = sock_addrs(&up);
     let up_tls = match timeout(
         HANDSHAKE_TIMEOUT,
         TlsConnector::from(sh.upstream.clone()).connect(name, up),
@@ -722,24 +953,65 @@ async fn intercept(
     .await
     {
         Ok(Ok(s)) => s,
+        Ok(Err(e)) if is_cert_failure(&e) => {
+            c.emit(Decision::Intercept, up_addrs, hello).await;
+            let _closed = ClosedGuard {
+                sh,
+                client_local: peer,
+            };
+            let reason = upstream_cert_reason(&e).unwrap_or_else(|| e.to_string());
+            warn!(%host, port, %reason, "tlsi: upstream certificate rejected");
+            sh.send(ProxyEvent::UpstreamCertInvalid {
+                app_key: info.app_key.clone(),
+                host: host.to_string(),
+                reason,
+            })
+            .await;
+            return;
+        }
         Ok(Err(e)) => {
-            if let Some(reason) = upstream_cert_reason(&e) {
-                warn!(%host, port, %reason, "tlsi: upstream certificate rejected");
-                sh.send(ProxyEvent::UpstreamCertInvalid {
-                    app_key: info.app_key.clone(),
-                    host: host.to_string(),
-                    reason,
-                })
-                .await;
-            } else {
-                debug!(%host, port, kind = ?e.kind(), "tlsi: upstream handshake failed");
+            // Not about certificates, and the client has seen nothing yet
+            // (its hello is still buffered): tunnel to the origin instead.
+            let reason = match rustls_error(&e) {
+                Some(r) => r.to_string(),
+                None => format!("{:?}", e.kind()),
+            };
+            debug!(%host, port, %reason, "tlsi: upstream TLS failed; tunnelling");
+            sh.tls_failed.mark(&info.app_key, host);
+            sh.send(ProxyEvent::UpstreamTlsFailed {
+                app_key: info.app_key.clone(),
+                host: host.to_string(),
+                reason,
+            })
+            .await;
+            let Some(mut up) = connect_addrs(c.addrs).await else {
+                return;
+            };
+            let decision = Decision::Tunnel(TunnelReason::UpstreamTlsFailed);
+            c.emit(decision, sock_addrs(&up), hello).await;
+            let _closed = ClosedGuard {
+                sh,
+                client_local: peer,
+            };
+            if up.write_all(&hello_bytes).await.is_ok() {
+                relay(client, up, sh.idle, |_| {}, |_| {}).await;
             }
             return;
         }
         Err(_) => {
+            c.emit(Decision::Intercept, up_addrs, hello).await;
+            let _closed = ClosedGuard {
+                sh,
+                client_local: peer,
+            };
             debug!(%host, port, "tlsi: upstream handshake timed out");
             return;
         }
+    };
+    c.emit(Decision::Intercept, up_addrs, hello).await;
+    let _closed = ClosedGuard {
+        sh,
+        client_local: peer,
     };
 
     let leaves = sh.leaves.clone();
@@ -762,7 +1034,12 @@ async fn intercept(
     {
         Ok(Ok(s)) => s,
         Ok(Err(e)) => {
-            if is_client_abort(&e) {
+            let pin = match client_abort(&e) {
+                ClientAbort::CertAlert => true,
+                ClientAbort::Eof => sh.eof_strike(&info.app_key, host),
+                ClientAbort::Other => false,
+            };
+            if pin {
                 debug!(%host, port, "tlsi: client rejected our certificate; pinning");
                 if sh.pins.mark(&info.app_key, host) {
                     sh.send(ProxyEvent::Pinned {
@@ -921,8 +1198,9 @@ async fn pump<R, W, F>(
         let n = match res {
             Ok(0) => break,
             Ok(n) => n,
-            // A TLS peer that closes without close_notify is still an end of stream.
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+            // Includes a TLS peer closing without close_notify: that truncation
+            // must not become a clean close_notify on the other leg, so both
+            // legs are dropped without one. (Plain TCP reports EOF as Ok(0).)
             Err(_) => {
                 stop.cancel();
                 return;
@@ -1024,6 +1302,9 @@ mod tests {
             b"CONNECT exa mple.com:443 HTTP/1.1\r\n\r\n",
             b"CONNECT a/b:443 HTTP/1.1\r\n\r\n",
             b"CONNECT [nope]:443 HTTP/1.1\r\n\r\n",
+            b"CONNECT ::1:443 HTTP/1.1\r\n\r\n",
+            b"CONNECT fe80::1:443 HTTP/1.1\r\n\r\n",
+            b"GET http://::1:80/ HTTP/1.1\r\n\r\n",
             b"GET /relative HTTP/1.1\r\n\r\n",
             b"GET https://x/ HTTP/1.1\r\n\r\n",
             b"GET http://user@x/ HTTP/1.1\r\n\r\n",
