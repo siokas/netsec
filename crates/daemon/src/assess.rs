@@ -35,7 +35,7 @@ use crate::inventory::{mac_str, network_key};
 use futures::future::{BoxFuture, LocalBoxFuture};
 use netsec_assess::checks::ScanConnector;
 use netsec_assess::cvedb::nvd::{self, UpdateProgress, UpdateSummary};
-use netsec_assess::cvedb::{Counts, CveStore};
+use netsec_assess::cvedb::{Counts, CveStore, epss};
 use netsec_assess::{
     AssessError, Assessment, Assessments, AuditLog, Check, Connector, Engagement, EngagementState,
     Engagements, NetworkContext, RunProgress, builtin_checks, render_report,
@@ -252,6 +252,7 @@ pub fn start_with(
         run: None,
         upd: None,
         last_note: None,
+        last_epss_error: None,
         counts: CveInfo::default(),
         inventory_ms: HashMap::new(),
     };
@@ -427,8 +428,10 @@ fn eta_secs(elapsed: Duration, gained: u64, remaining: u64) -> Option<u64> {
 struct CveInfo {
     cves: u64,
     kev: u64,
+    epss: u64,
     nvd_ts: Option<i64>,
     kev_ts: Option<i64>,
+    epss_ts: Option<i64>,
 }
 
 /// The live network a run is allowed on.
@@ -588,6 +591,8 @@ struct Actor {
     upd: Option<UpdateJob>,
     /// How the last CVE update ended, if it did not succeed.
     last_note: Option<String>,
+    /// Why the EPSS step of the last finished update failed, if it did.
+    last_epss_error: Option<String>,
     counts: CveInfo,
     /// When the inventory a run used was last scanned, per engagement.
     inventory_ms: HashMap<String, i64>,
@@ -636,7 +641,7 @@ fn db_counts(path: &Path) -> CveInfo {
     let Ok(store) = CveStore::open(path) else {
         return CveInfo::default();
     };
-    let Counts { cves, kev, .. } = store.counts().unwrap_or(Counts {
+    let Counts { cves, kev, epss } = store.counts().unwrap_or(Counts {
         cves: 0,
         kev: 0,
         epss: 0,
@@ -651,8 +656,10 @@ fn db_counts(path: &Path) -> CveInfo {
     CveInfo {
         cves,
         kev,
+        epss,
         nvd_ts: ts(nvd::META_NVD_TS),
         kev_ts: ts(nvd::META_KEV_TS),
+        epss_ts: ts(epss::META_EPSS_TS),
     }
 }
 
@@ -768,8 +775,11 @@ impl Actor {
             id,
             cves: c.cves,
             kev: c.kev,
+            epss: c.epss,
             nvd_last_ms: c.nvd_ts,
             kev_last_ms: c.kev_ts,
+            epss_last_ms: c.epss_ts,
+            epss_error: self.last_epss_error.clone(),
             updating: self.upd.is_some(),
             progress: self
                 .upd
@@ -1528,6 +1538,10 @@ impl Actor {
 
     fn on_update_done(&mut self, r: Result<UpdateSummary, AssessError>) {
         self.upd = None;
+        self.last_epss_error = match &r {
+            Ok(s) => s.epss_error.clone(),
+            Err(_) => None,
+        };
         self.last_note = match r {
             Ok(s) => {
                 tracing::info!(
@@ -1896,19 +1910,22 @@ mod tests {
                 let (seen, n) = (Arc::clone(&seen), Arc::clone(&n));
                 Box::pin(async move {
                     *seen.lock().unwrap() = a.nvd_key.clone();
-                    n.fetch_add(1, Ordering::SeqCst);
+                    let call = n.fetch_add(1, Ordering::SeqCst);
                     (a.progress)(UpdateProgress::NvdPage { done: 1, total: 2 });
+                    (a.progress)(UpdateProgress::Epss);
                     let mut s = CveStore::open(&a.path)?;
                     s.meta_set(nvd::META_NVD_TS, "123")?;
+                    // The first update's EPSS step fails, later ones succeed.
+                    let first = call == 0;
                     Ok(UpdateSummary {
                         added: 1,
                         updated: 0,
                         kev: 0,
                         nvd_ts_ms: 123,
                         kev_ts_ms: 124,
-                        epss: None,
-                        epss_ts_ms: None,
-                        epss_error: None,
+                        epss: (!first).then_some(3),
+                        epss_ts_ms: (!first).then_some(125),
+                        epss_error: first.then(|| "x".to_string()),
                     })
                 })
             })
@@ -2679,5 +2696,52 @@ mod tests {
         let ip = IpAddr::V4(Ipv4Addr::new(192, 168, 77, 5));
         assert!(c.get(ip, 80, "/").await.is_empty());
         assert!(c.banner(ip, 80).await.is_empty());
+    }
+
+    /// Runs one update and returns every status seen up to the finished one.
+    async fn run_update(r: &mut Rig) -> (Vec<p::CveDbStatus>, p::CveDbStatus) {
+        let m = r
+            .handle
+            .call(ClientMessage::UpdateCveDb(p::UpdateCveDb {
+                id: None,
+                nvd_api_key: None,
+            }))
+            .await;
+        let ServerMessage::CveDbStatus(first) = m else {
+            panic!("{m:?}")
+        };
+        let mut seen = vec![first];
+        loop {
+            let ev = timeout(Duration::from_secs(10), r.events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let ServerMessage::CveDbStatus(s) = serde_json::from_slice(&ev.payload).unwrap() {
+                if !s.updating {
+                    return (seen, s);
+                }
+                seen.push(s);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn epss_error_and_progress_reach_the_status() {
+        let mut r = rig();
+        let (seen, fin) = run_update(&mut r).await;
+        assert!(seen.iter().any(|s| s.progress.as_deref() == Some("EPSS")));
+        assert_eq!(fin.epss_error.as_deref(), Some("x"));
+        let ServerMessage::CveDbStatus(s) = r
+            .handle
+            .call(ClientMessage::GetCveDbStatus(p::Simple { id: None }))
+            .await
+        else {
+            panic!()
+        };
+        assert_eq!(s.epss_error.as_deref(), Some("x"));
+        // A later update whose EPSS step worked clears the error.
+        let (_, fin) = run_update(&mut r).await;
+        assert_eq!(fin.epss_error, None);
+        assert_eq!(fin.epss, 0); // the stub wrote no rows; counts come from the database
     }
 }

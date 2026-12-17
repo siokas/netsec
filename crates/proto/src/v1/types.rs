@@ -640,6 +640,12 @@ pub struct ProtoFinding {
     pub cvss: Option<f32>,
     #[serde(default)]
     pub kev: bool,
+    /// EPSS exploit probability, 0 to 1, when the CVE database has a score for the CVE.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epss: Option<f32>,
+    /// EPSS percentile, 0 to 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epss_percentile: Option<f32>,
     pub confidence: Confidence,
     /// `"open"`, `"acknowledged"` or `"resolved"`.
     pub state: String,
@@ -810,10 +816,19 @@ pub struct CveDbStatus {
     pub id: Option<u64>,
     pub cves: u64,
     pub kev: u64,
+    /// CVEs with an EPSS score in the database.
+    #[serde(default)]
+    pub epss: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nvd_last_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kev_last_ms: Option<i64>,
+    /// When the EPSS scores were last fetched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epss_last_ms: Option<i64>,
+    /// Why the last EPSS step failed, when it did. The update itself still succeeded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epss_error: Option<String>,
     pub updating: bool,
     /// Human-readable progress while `updating`, for example `"NVD 2000/9000"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]

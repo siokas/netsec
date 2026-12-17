@@ -720,4 +720,41 @@ mod tlsi {
             }
         }
     }
+
+    #[test]
+    fn finding_epss_is_optional_and_round_trips() {
+        let mut f = match serde_json::from_str::<ServerMessage>(&fixture("server_findings.json"))
+            .unwrap()
+        {
+            ServerMessage::Findings(m) => m.items.into_iter().next().unwrap(),
+            _ => unreachable!(),
+        };
+        let mut v = serde_json::to_value(&f).unwrap();
+        v.as_object_mut().unwrap().remove("epss");
+        v.as_object_mut().unwrap().remove("epss_percentile");
+        let old: ProtoFinding = serde_json::from_value(v).unwrap();
+        assert_eq!((old.epss, old.epss_percentile), (None, None));
+        f.epss = Some(0.5);
+        f.epss_percentile = Some(0.9);
+        let text = serde_json::to_string(&f).unwrap();
+        assert!(text.contains("\"epss\":0.5") && text.contains("\"epss_percentile\":0.9"));
+        assert_eq!(serde_json::from_str::<ProtoFinding>(&text).unwrap(), f);
+        f.epss = None;
+        f.epss_percentile = None;
+        assert!(!serde_json::to_string(&f).unwrap().contains("epss"));
+    }
+
+    #[test]
+    fn cve_db_status_without_epss_fields_decodes() {
+        let json = r#"{"type":"cve_db_status","cves":5,"kev":1,"updating":false}"#;
+        let ServerMessage::CveDbStatus(s) = serde_json::from_str(json).unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            (s.epss, s.epss_last_ms, s.epss_error.clone()),
+            (0, None, None)
+        );
+        let again = serde_json::to_string(&ServerMessage::CveDbStatus(s)).unwrap();
+        assert!(!again.contains("epss_last_ms") && !again.contains("epss_error"));
+    }
 }

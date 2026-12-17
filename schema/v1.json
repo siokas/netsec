@@ -1705,6 +1705,28 @@
           "format": "uint64",
           "minimum": 0
         },
+        "epss": {
+          "description": "CVEs with an EPSS score in the database.",
+          "type": "integer",
+          "format": "uint64",
+          "default": 0,
+          "minimum": 0
+        },
+        "epss_error": {
+          "description": "Why the last EPSS step failed, when it did. The update itself still succeeded.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "epss_last_ms": {
+          "description": "When the EPSS scores were last fetched.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
         "eta_secs": {
           "description": "Estimated seconds until the NVD download finishes, from the rate seen so far.\nAbsent until there is enough to estimate from.",
           "type": [
@@ -3343,6 +3365,22 @@
         },
         "device_mac": {
           "type": "string"
+        },
+        "epss": {
+          "description": "EPSS exploit probability, 0 to 1, when the CVE database has a score for the CVE.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "float"
+        },
+        "epss_percentile": {
+          "description": "EPSS percentile, 0 to 1.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "float"
         },
         "evidence": {
           "type": "string"

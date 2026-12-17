@@ -237,6 +237,8 @@ pub fn assess_finding(s: &netsec_assess::StoredFinding) -> p::ProtoFinding {
         cve_id: f.cve_id.clone(),
         cvss: f.cvss,
         kev: f.kev,
+        epss: f.epss,
+        epss_percentile: f.epss_percentile,
         confidence: match f.confidence {
             C::Potential => p::Confidence::Potential,
             C::Likely => p::Confidence::Likely,
@@ -326,5 +328,36 @@ mod tests {
             args: None,
         })));
         assert_eq!(huge.details.unwrap().start_ms, i64::MAX);
+    }
+
+    #[test]
+    fn assess_finding_carries_epss() {
+        use netsec_assess::cvedb::r#match::Confidence as C;
+        let mk = |epss, pct| netsec_assess::StoredFinding {
+            finding: netsec_assess::AssessFinding {
+                check_id: "cve.match".into(),
+                port: Some(80),
+                severity: p::Severity::High,
+                title: "t".into(),
+                evidence: "e".into(),
+                remediation: "r".into(),
+                device_ip: "192.168.1.40".into(),
+                device_mac: "aa:bb:cc:00:11:22".into(),
+                cve_id: Some("CVE-2021-41773".into()),
+                cvss: Some(7.5),
+                kev: false,
+                confidence: C::Likely,
+                sources: vec![],
+                epss,
+                epss_percentile: pct,
+            },
+            state: "open".into(),
+            first_seen_ms: 1,
+            last_seen_ms: 2,
+        };
+        let f = assess_finding(&mk(Some(0.5), Some(0.9)));
+        assert_eq!((f.epss, f.epss_percentile), (Some(0.5), Some(0.9)));
+        let f = assess_finding(&mk(None, None));
+        assert_eq!((f.epss, f.epss_percentile), (None, None));
     }
 }
