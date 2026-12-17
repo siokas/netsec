@@ -209,6 +209,8 @@ mod tests {
             summary: "s".into(),
             kev: true,
             kev_added_ms: Some(3),
+            epss: None,
+            epss_percentile: None,
         };
         let cpe = CpeRange {
             cve_id: "CVE-2021-41773".into(),

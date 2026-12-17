@@ -332,6 +332,8 @@ pub fn parse_page(json: &str) -> Result<NvdPage, AssessError> {
             summary,
             kev: false,
             kev_added_ms: None,
+            epss: None,
+            epss_percentile: None,
         });
     }
     Ok(NvdPage {

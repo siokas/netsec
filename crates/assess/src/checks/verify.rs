@@ -224,6 +224,8 @@ mod tests {
                 summary: "x".into(),
                 kev: true,
                 kev_added_ms: None,
+                epss: None,
+                epss_percentile: None,
             }],
             &[crate::cvedb::CpeRange {
                 cve_id: "CVE-2021-41773".into(),

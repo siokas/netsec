@@ -79,6 +79,8 @@ mod tests {
                 summary: "path traversal".into(),
                 kev: true,
                 kev_added_ms: Some(2),
+                epss: None,
+                epss_percentile: None,
             }],
             &[CpeRange {
                 cve_id: "CVE-2021-41773".into(),

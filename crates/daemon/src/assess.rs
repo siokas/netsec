@@ -636,7 +636,11 @@ fn db_counts(path: &Path) -> CveInfo {
     let Ok(store) = CveStore::open(path) else {
         return CveInfo::default();
     };
-    let Counts { cves, kev } = store.counts().unwrap_or(Counts { cves: 0, kev: 0 });
+    let Counts { cves, kev, .. } = store.counts().unwrap_or(Counts {
+        cves: 0,
+        kev: 0,
+        epss: 0,
+    });
     let ts = |k: &str| {
         store
             .meta_get(k)
@@ -1838,6 +1842,8 @@ mod tests {
                 summary: "path traversal".into(),
                 kev: true,
                 kev_added_ms: None,
+                epss: None,
+                epss_percentile: None,
             }],
             &[CpeRange {
                 cve_id: "CVE-2021-41773".into(),
