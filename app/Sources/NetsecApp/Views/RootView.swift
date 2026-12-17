@@ -2,7 +2,7 @@ import NetsecKit
 import SwiftUI
 
 enum SidebarItem: String, Hashable, CaseIterable, Identifiable {
-    case flows, apps, dns, devices, assess, alerts, rules, settings
+    case flows, apps, dns, devices, assess, alerts, rules, tlsi, settings
     var id: Self { self }
 
     var title: String {
@@ -14,6 +14,7 @@ enum SidebarItem: String, Hashable, CaseIterable, Identifiable {
         case .assess: "Assessment"
         case .alerts: "Alerts"
         case .rules: "Rules"
+        case .tlsi: "TLS Inspection"
         case .settings: "Settings"
         }
     }
@@ -27,6 +28,7 @@ enum SidebarItem: String, Hashable, CaseIterable, Identifiable {
         case .assess: "checklist"
         case .alerts: "exclamationmark.triangle"
         case .rules: "list.bullet.rectangle"
+        case .tlsi: "lock.shield"
         case .settings: "gearshape"
         }
     }
@@ -52,6 +54,7 @@ struct RootView: View {
             case .assess: AssessView()
             case .alerts: AlertsView()
             case .rules: RulesView()
+            case .tlsi: TlsiView()
             case .settings: SettingsView()
             }
         }
@@ -104,6 +107,9 @@ struct SidebarView: View {
                     .tag(SidebarItem.alerts)
                 Label(SidebarItem.rules.title, systemImage: SidebarItem.rules.symbol)
                     .tag(SidebarItem.rules)
+                Label(SidebarItem.tlsi.title, systemImage: SidebarItem.tlsi.symbol)
+                    .badge(store.tlsi.isActive ? Text("On") : nil)
+                    .tag(SidebarItem.tlsi)
             }
             Section {
                 Label(SidebarItem.settings.title, systemImage: SidebarItem.settings.symbol).tag(SidebarItem.settings)

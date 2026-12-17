@@ -30,6 +30,8 @@ public final class NetworkStore {
     public let dns = DnsModel()
     /// The Assessment page's engagements, CVE database, run and findings.
     public let assess = AssessModel()
+    /// The TLS Inspection page's CA, apps, bypass list and exchanges.
+    public let tlsi = TlsiModel()
     /// Bumped on every change so views can animate or throttle.
     public private(set) var revision: UInt64 = 0
     /// When paused, updates are buffered by the daemon-side snapshot instead.
@@ -46,6 +48,14 @@ public final class NetworkStore {
         client.onConnected = { [weak self] in self?.subscribe() }
         client.onMessage = { [weak self] msg in self?.apply(msg) }
         dns.sender = { [weak self] on, done in self?.setResolver(on, completion: done) }
+        tlsi.send = { [weak self] make, reply in
+            guard let self else { return }
+            guard self.client.state.isConnected else {
+                reply(.error(ErrorMsg(id: nil, code: ErrorCode.unavailable.rawValue, message: "Not connected to the daemon.")))
+                return
+            }
+            self.request(make, reply: reply)
+        }
         assess.send = { [weak self] make, reply in
             guard let self else { return }
             guard self.client.state.isConnected else {
@@ -74,9 +84,13 @@ public final class NetworkStore {
         failPending("The connection to the daemon was reset.")
         assess.reset()
         assess.supported = client.capabilities.contains("assess")
+        tlsi.reset()
+        tlsi.supported = client.capabilities.contains("tlsi")
         var topics: [Topic] = [.flows, .apps, .dns, .status, .findings, .rules, .devices]
         if assess.supported == true { topics.append(.assess) }
+        if tlsi.supported == true { topics.append(.tlsi) }
         client.send(.subscribe(id: client.makeID(), topics: topics))
+        if tlsi.supported == true { tlsi.refresh() }
         if assess.supported == true { assess.refresh() }
     }
 
@@ -349,6 +363,8 @@ public final class NetworkStore {
             devices[u.network] = rows
         case .engagements, .assessmentStatus, .assessFindings, .cveDbStatus, .report:
             assess.apply(msg)
+        case .tlsiStatus:
+            tlsi.apply(msg)
         default:
             break
         }

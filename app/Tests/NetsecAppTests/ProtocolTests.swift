@@ -21,7 +21,7 @@ struct ProtocolTests {
     @Test("Every server fixture decodes to a known message")
     func allServerFixturesDecode() throws {
         let names = try FileManager.default.contentsOfDirectory(atPath: fixturesDir.path).filter { $0.hasPrefix("server_") }
-        #expect(names.count >= 21)
+        #expect(names.count >= 26)
         for name in names {
             let msg = try ServerMessage.decode(try fixture(name))
             if case .unknown(let t) = msg {

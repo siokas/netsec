@@ -14,6 +14,7 @@ struct FlowInspector: View {
             if let tls = flow.tls {
                 FlowTLSSection(tls: tls)
             }
+            FlowExchangesSection(flow: flow)
             FlowAlertsSection(flowId: flow.id)
             FlowActionsSection(flow: flow)
         }
@@ -353,6 +354,57 @@ private struct FlowTLSSection: View {
                     Text(ja4).font(.callout.monospaced()).textSelection(.enabled)
                 }
                 .help("TLS client fingerprint")
+            }
+        }
+    }
+}
+
+// MARK: Exchanges
+
+/// HTTPS exchanges netsec read for this flow's app and host (TLS inspection).
+private struct FlowExchangesSection: View {
+    @Environment(NetworkStore.self) private var store
+    let flow: Flow
+    @State private var opened: Exchange?
+
+    private static let shown = 20
+
+    var body: some View {
+        let tlsi = store.tlsi
+        if tlsi.supported == true, let key = flow.app?.statsKey, let host = flow.tls?.sni ?? flow.remoteName.name {
+            let list = tlsi.exchanges(appKey: key, host: host)
+            if !list.isEmpty || tlsi.status?.apps.contains(key) == true {
+                Section("Exchanges") {
+                    if list.isEmpty {
+                        Text("None for this host yet.").foregroundStyle(.secondary)
+                    }
+                    ForEach(list.suffix(Self.shown).reversed()) { e in
+                        Button { opened = e } label: {
+                            HStack(spacing: 8) {
+                                Text(e.method).font(.callout.monospaced())
+                                Text(e.target).lineLimit(1).truncationMode(.middle)
+                                Spacer(minLength: 4)
+                                StatusText(exchange: e)
+                            }
+                        }
+                        .buttonStyle(.borderless)
+                        .help("Show headers and body")
+                    }
+                    if list.count > Self.shown {
+                        Text("Showing the latest \(Self.shown) of \(list.count). All are on the TLS Inspection page.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+                .onAppear { tlsi.startWatching() }
+                .sheet(item: $opened) { e in
+                    VStack(spacing: 0) {
+                        ExchangeDetail(exchange: e)
+                        Divider()
+                        HStack { Spacer(); Button("Done") { opened = nil }.keyboardShortcut(.defaultAction) }
+                            .padding(12)
+                    }
+                    .frame(minWidth: 460, minHeight: 520)
+                }
             }
         }
     }

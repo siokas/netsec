@@ -15,7 +15,7 @@ public enum FlowState: String, Codable, Sendable { case active, closed }
 public enum NameSource: String, Codable, Sendable { case sni, dns, none }
 public enum SigningStatus: String, Codable, Sendable { case valid, adhoc, unsigned, invalid, unknown }
 public enum CaptureMode: String, Codable, Sendable { case pktap, bpf, replay }
-public enum Topic: String, Codable, Sendable { case flows, apps, dns, status, findings, rules, devices, assess }
+public enum Topic: String, Codable, Sendable { case flows, apps, dns, status, findings, rules, devices, assess, tlsi }
 public enum Severity: String, Codable, Sendable, CaseIterable, Comparable, Hashable {
     case info, low, medium, high, critical
     /// A severity this app does not know (a newer daemon). Shown as a risk, never as clean.
@@ -255,6 +255,10 @@ public enum ErrorCode: String, Sendable, Hashable {
     case needsUpdate = "needs_update"
     /// The Mac is no longer on the network the run started on.
     case networkChanged = "network_changed"
+    /// Another proxy is already set on this Mac, so inspection did not start.
+    case existingProxy = "existing_proxy"
+    /// The action needs the inspection CA and there is none.
+    case caMissing = "ca_missing"
     /// A code this app does not know.
     case other
 }
@@ -682,6 +686,10 @@ public enum ServerMessage: Sendable {
     case assessFindings(AssessFindings)
     case cveDbStatus(CveDbStatus)
     case report(ReportReply)
+    case tlsiStatus(TlsiStatus)
+    case caCert(CaCert)
+    case exchanges(ExchangesReply)
+    case headerValue(HeaderValue)
     case ok(Pong)
     case pong(Pong)
     case error(ErrorMsg)
@@ -703,6 +711,10 @@ public enum ServerMessage: Sendable {
         case .assessFindings(let m): m.id
         case .cveDbStatus(let m): m.id
         case .report(let m): m.id
+        case .tlsiStatus(let m): m.id
+        case .caCert(let m): m.id
+        case .exchanges(let m): m.id
+        case .headerValue(let m): m.id
         case .ok(let m), .pong(let m): m.id
         case .error(let m): m.id
         default: nil
@@ -741,6 +753,10 @@ extension ServerMessage: Decodable {
         case "findings": self = .assessFindings(try AssessFindings(from: decoder))
         case "cve_db_status": self = .cveDbStatus(try CveDbStatus(from: decoder))
         case "report": self = .report(try ReportReply(from: decoder))
+        case "tlsi_status": self = .tlsiStatus(try TlsiStatus(from: decoder))
+        case "ca_cert": self = .caCert(try CaCert(from: decoder))
+        case "exchanges": self = .exchanges(try ExchangesReply(from: decoder))
+        case "header_value": self = .headerValue(try HeaderValue(from: decoder))
         case "ok": self = .ok(try Pong(from: decoder))
         case "pong": self = .pong(try Pong(from: decoder))
         case "error": self = .error(try ErrorMsg(from: decoder))
@@ -792,6 +808,16 @@ public enum ClientMessage: Sendable {
     case cancelCveUpdate(id: UInt64)
     case getCveDbStatus(id: UInt64)
     case getReport(id: UInt64, engagementId: String)
+    case getTlsiStatus(id: UInt64)
+    case createCa(id: UInt64)
+    case removeCa(id: UInt64)
+    case exportCaCert(id: UInt64)
+    case setInspectedApps(id: UInt64, apps: [String])
+    case setBypassDomains(id: UInt64, domains: [String])
+    /// `limit` is 1...1000; `sinceId` returns only newer exchanges.
+    case getExchanges(id: UInt64, appKey: String?, host: String?, sinceId: UInt64?, limit: UInt32)
+    case revealHeader(id: UInt64, exchangeId: UInt64, name: String)
+    case clearExchanges(id: UInt64)
 
     public static let protocolVersion: UInt32 = 1
 
@@ -862,6 +888,27 @@ public enum ClientMessage: Sendable {
             ["type": "get_cve_db_status", "id": id]
         case .getReport(let id, let eid):
             ["type": "get_report", "id": id, "engagement_id": eid]
+        case .getTlsiStatus(let id):
+            ["type": "get_tlsi_status", "id": id]
+        case .createCa(let id):
+            ["type": "create_ca", "id": id]
+        case .removeCa(let id):
+            ["type": "remove_ca", "id": id]
+        case .exportCaCert(let id):
+            ["type": "export_ca_cert", "id": id]
+        case .setInspectedApps(let id, let apps):
+            ["type": "set_inspected_apps", "id": id, "apps": apps]
+        case .setBypassDomains(let id, let domains):
+            ["type": "set_bypass_domains", "id": id, "domains": domains]
+        case .getExchanges(let id, let appKey, let host, let sinceId, let limit):
+            ["type": "get_exchanges", "id": id, "limit": limit]
+                .merging(appKey.map { ["app_key": $0] } ?? [:]) { a, _ in a }
+                .merging(host.map { ["host": $0] } ?? [:]) { a, _ in a }
+                .merging(sinceId.map { ["since_id": $0] } ?? [:]) { a, _ in a }
+        case .revealHeader(let id, let exchangeId, let name):
+            ["type": "reveal_header", "id": id, "exchange_id": exchangeId, "name": name]
+        case .clearExchanges(let id):
+            ["type": "clear_exchanges", "id": id]
         }
         return try JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys])
     }
@@ -1061,3 +1108,167 @@ public struct CveDbStatus: Codable, Sendable, Hashable {
     }
 }
 public struct ReportReply: Codable, Sendable { public var id: UInt64?; public var html: String }
+
+// MARK: TLS inspection
+
+public enum TlsiCaState: String, Codable, Sendable, Hashable {
+    case missing, present
+    /// A value from a newer daemon: treated as no usable CA.
+    case unknown
+
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = TlsiCaState(rawValue: raw) ?? .unknown
+    }
+}
+
+/// An app and host pair (pinned, or a server that cannot be decrypted).
+public struct TlsiHostRef: Codable, Sendable, Hashable {
+    public var appKey: String
+    public var host: String
+    public init(appKey: String, host: String) { self.appKey = appKey; self.host = host }
+}
+
+public struct TlsiCertError: Codable, Sendable, Hashable {
+    public var appKey: String
+    public var host: String
+    public var reason: String
+    public var atMs: Int64
+    public init(appKey: String, host: String, reason: String, atMs: Int64) {
+        self.appKey = appKey; self.host = host; self.reason = reason; self.atMs = atMs
+    }
+}
+
+public struct TlsiCounters: Codable, Sendable, Hashable {
+    public var intercepted: UInt64
+    public var tunneled: UInt64
+    public var exchanges: UInt64
+    public var droppedEvents: UInt64
+    public init(intercepted: UInt64 = 0, tunneled: UInt64 = 0, exchanges: UInt64 = 0, droppedEvents: UInt64 = 0) {
+        self.intercepted = intercepted; self.tunneled = tunneled
+        self.exchanges = exchanges; self.droppedEvents = droppedEvents
+    }
+}
+
+public struct TlsiStatus: Codable, Sendable, Hashable {
+    public var id: UInt64?
+    public var ca: TlsiCaState
+    public var caFingerprint: String?
+    public var active: Bool
+    public var inactiveReason: String?
+    public var port: UInt16?
+    public var apps: [String]
+    public var bypass: [String]
+    public var pinned: [TlsiHostRef]
+    public var tlsFailed: [TlsiHostRef]
+    public var certErrors: [TlsiCertError]
+    public var counters: TlsiCounters
+
+    public init(id: UInt64? = nil, ca: TlsiCaState, caFingerprint: String? = nil, active: Bool,
+                inactiveReason: String? = nil, port: UInt16? = nil, apps: [String] = [], bypass: [String] = [],
+                pinned: [TlsiHostRef] = [], tlsFailed: [TlsiHostRef] = [], certErrors: [TlsiCertError] = [],
+                counters: TlsiCounters = TlsiCounters()) {
+        self.id = id; self.ca = ca; self.caFingerprint = caFingerprint; self.active = active
+        self.inactiveReason = inactiveReason; self.port = port; self.apps = apps; self.bypass = bypass
+        self.pinned = pinned; self.tlsFailed = tlsFailed; self.certErrors = certErrors; self.counters = counters
+    }
+}
+
+public struct CaCert: Codable, Sendable, Hashable { public var id: UInt64?; public var pem: String }
+
+/// One header as the daemon sends it: a `[name, value]` pair.
+public struct HttpHeader: Codable, Sendable, Hashable {
+    public var name: String
+    public var value: String
+
+    /// What the daemon sends in place of a credential header's value.
+    public static let maskedValue = "<masked>"
+    public var isMasked: Bool { value == Self.maskedValue }
+
+    public init(_ name: String, _ value: String) { self.name = name; self.value = value }
+
+    public init(from decoder: Decoder) throws {
+        var c = try decoder.unkeyedContainer()
+        name = try c.decode(String.self)
+        value = try c.decode(String.self)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.unkeyedContainer()
+        try c.encode(name)
+        try c.encode(value)
+    }
+}
+
+public enum PreviewKind: String, Codable, Sendable, Hashable {
+    case none, text, binary, compressed
+    case unknown
+
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = PreviewKind(rawValue: raw) ?? .unknown
+    }
+}
+
+public struct BodyPreview: Codable, Sendable, Hashable {
+    public var kind: PreviewKind
+    public var text: String?
+    public var contentType: String?
+    public var encoding: String?
+    public var truncated: Bool
+
+    public init(kind: PreviewKind, text: String? = nil, contentType: String? = nil,
+                encoding: String? = nil, truncated: Bool = false) {
+        self.kind = kind; self.text = text; self.contentType = contentType
+        self.encoding = encoding; self.truncated = truncated
+    }
+}
+
+public enum ExchangeState: String, Codable, Sendable, Hashable {
+    case complete, partial, unparsed
+    case unknown
+
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = ExchangeState(rawValue: raw) ?? .unknown
+    }
+}
+
+public struct Exchange: Codable, Sendable, Hashable, Identifiable {
+    public var id: UInt64
+    public var appKey: String
+    public var appName: String
+    public var pid: Int32
+    public var host: String
+    public var port: UInt16
+    public var method: String
+    public var target: String
+    public var status: UInt16?
+    public var reqHeaders: [HttpHeader]
+    public var respHeaders: [HttpHeader]
+    public var reqSize: UInt64
+    public var respSize: UInt64
+    public var startedMs: Int64
+    public var durationMs: UInt64?
+    public var reqPreview: BodyPreview
+    public var respPreview: BodyPreview
+    public var state: ExchangeState
+
+    public init(id: UInt64, appKey: String, appName: String, pid: Int32 = 0, host: String, port: UInt16 = 443,
+                method: String, target: String, status: UInt16? = nil,
+                reqHeaders: [HttpHeader] = [], respHeaders: [HttpHeader] = [],
+                reqSize: UInt64 = 0, respSize: UInt64 = 0, startedMs: Int64 = 0, durationMs: UInt64? = nil,
+                reqPreview: BodyPreview = BodyPreview(kind: .none), respPreview: BodyPreview = BodyPreview(kind: .none),
+                state: ExchangeState = .complete) {
+        self.id = id; self.appKey = appKey; self.appName = appName; self.pid = pid; self.host = host
+        self.port = port; self.method = method; self.target = target; self.status = status
+        self.reqHeaders = reqHeaders; self.respHeaders = respHeaders; self.reqSize = reqSize
+        self.respSize = respSize; self.startedMs = startedMs; self.durationMs = durationMs
+        self.reqPreview = reqPreview; self.respPreview = respPreview; self.state = state
+    }
+}
+
+public struct ExchangesReply: Codable, Sendable { public var id: UInt64?; public var items: [Exchange] }
+
+/// Reply to `reveal_header` only.
+public struct HeaderValue: Codable, Sendable { public var id: UInt64?; public var exchangeId: UInt64; public var name: String; public var value: String }
