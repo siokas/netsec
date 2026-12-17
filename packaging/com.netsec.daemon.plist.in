@@ -25,9 +25,10 @@
     <string>/var/log/netsec/netsecd.stderr.log</string>
     <key>ExitTimeOut</key>
     <integer>10</integer>
-    <!-- Defaults need about 4416 open files: the resolver (2 x dns.max_in_flight = 1024), a
-         device scan (devices.max_in_flight = 256), the TLS inspection proxy (2 x (max_conns 512
-         + max_tunnels 1024) = 3072) and 64 for captures, clients and files. launchd's default of
+    <!-- Defaults need 4480 open files: the resolver (2 x dns.max_in_flight = 1024), a device
+         scan (devices.max_in_flight = 256), an assessment (assess.max_in_flight = 64), the TLS
+         inspection proxy (2 x (max_conns 512 + max_tunnels 1024) = 3072) and 64 for captures,
+         clients and files. launchd's default of
          256 is too few. netsecd also raises its own limit to 8192 at start and lowers those
          limits to fit whatever it gets. -->
     <key>SoftResourceLimits</key>

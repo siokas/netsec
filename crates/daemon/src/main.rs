@@ -125,17 +125,19 @@ fn main() -> anyhow::Result<()> {
     result
 }
 
-/// Raises the open-file limit and lowers the resolver, scan and proxy
-/// limits that do not fit it ([`fds::fit`]); `None` parts cannot run and
+/// Raises the open-file limit and lowers the resolver, scan, assessment and
+/// proxy limits that do not fit it ([`fds::fit`]); `None` parts cannot run and
 /// reserve nothing. If the limit cannot be read, launchd's default (256) is assumed.
 fn fit_open_files(
     dns: Option<&mut config::DnsConfig>,
     devices: Option<&mut config::DevicesConfig>,
+    assess: Option<&mut config::AssessConfig>,
     tlsi: Option<&mut config::TlsiConfig>,
 ) {
     let want = fds::Shares {
         dns: dns.as_ref().map(|d| d.max_in_flight),
         devices: devices.as_ref().map(|d| d.max_in_flight),
+        assess: assess.as_ref().map(|a| a.max_in_flight),
         tlsi: tlsi.as_ref().map(|t| fds::TlsiShare {
             max_conns: t.max_conns,
             max_tunnels: t.max_tunnels,
@@ -152,6 +154,13 @@ fn fit_open_files(
         }
     };
     let fit = fds::fit(want, nofile);
+    if fit.fds() + fds::FD_RESERVE > nofile {
+        tracing::warn!(
+            nofile,
+            floors = fds::FLOORS_NOFILE,
+            "open-file limit below the lowest budget; descriptors may run out"
+        );
+    }
     let lower = |what: &str, old: usize, new: usize| {
         if new < old {
             tracing::warn!(
@@ -169,6 +178,10 @@ fn fit_open_files(
     if let (Some(d), Some(n)) = (devices, fit.devices) {
         lower("devices.max_in_flight", d.max_in_flight, n);
         d.max_in_flight = n;
+    }
+    if let (Some(a), Some(n)) = (assess, fit.assess) {
+        lower("assess.max_in_flight", a.max_in_flight, n);
+        a.max_in_flight = n;
     }
     if let (Some(t), Some(n)) = (tlsi, fit.tlsi) {
         lower("tlsi.max_conns", t.max_conns, n.max_conns);
@@ -264,12 +277,24 @@ async fn run(cfg: Config, args: Args) -> anyhow::Result<()> {
     } else {
         Ok(())
     };
+    // Assessment sends probes: never from a replay, and only when allowed.
+    let assess_allowed = if replaying {
+        Err("replay mode".to_string())
+    } else if args.no_assess {
+        Err("started with --no-assess".to_string())
+    } else if !cfg.assess.enabled {
+        Err("assess.enabled = false".to_string())
+    } else {
+        Ok(())
+    };
     let mut dns_cfg = cfg.dns.clone();
     let mut devices_cfg = cfg.devices.clone();
+    let mut assess_cfg = cfg.assess.clone();
     let mut tlsi_cfg = cfg.tlsi.clone();
     fit_open_files(
         dns_allowed.is_ok().then_some(&mut dns_cfg),
         scans.is_ok().then_some(&mut devices_cfg),
+        assess_allowed.is_ok().then_some(&mut assess_cfg),
         tlsi_allowed.is_ok().then_some(&mut tlsi_cfg),
     );
     let (dns, dns_task) = dns::start(
@@ -291,18 +316,8 @@ async fn run(cfg: Config, args: Args) -> anyhow::Result<()> {
         dns.servers(),
     );
 
-    // Assessment sends probes: never from a replay, and only when allowed.
-    let assess_allowed = if replaying {
-        Err("replay mode".to_string())
-    } else if args.no_assess {
-        Err("started with --no-assess".to_string())
-    } else if !cfg.assess.enabled {
-        Err("assess.enabled = false".to_string())
-    } else {
-        Ok(())
-    };
     let (assess, assess_task) = assess::start(
-        &cfg.assess,
+        &assess_cfg,
         assess_allowed,
         devices.clone(),
         handle.clone(),
