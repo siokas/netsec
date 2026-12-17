@@ -15,6 +15,7 @@
 
 pub mod codesign;
 pub mod details;
+pub mod responsible;
 pub mod sockets;
 
 use lru::LruCache;
@@ -25,7 +26,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 pub use codesign::{SignInfo, SignStatus};
-pub use details::ProcDetails;
+pub use details::{ProcDetails, uid_of};
+pub use responsible::{SHARED_DAEMONS, app_keys_for, responsible_pid};
 pub use sockets::{SockProto, SocketTable};
 
 /// Everything the UI needs to show for a process.
@@ -220,6 +222,16 @@ impl ProcMap {
             self.signs.put(path.to_path_buf(), (mt, info.clone()));
         }
         info
+    }
+}
+
+/// Grouping key the rules engine uses for an app: a validly signed signing
+/// identifier, else the executable path, else the name. Mirrors the daemon's
+/// `convert::app_key`.
+pub fn app_key(a: &AppInfo) -> String {
+    match (&a.signing.signing_id, a.signing.status) {
+        (Some(id), SignStatus::Valid) => id.clone(),
+        _ => a.exe_path.clone().unwrap_or_else(|| a.name.clone()),
     }
 }
 

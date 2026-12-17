@@ -44,6 +44,11 @@ pub fn start_time(pid: i32) -> Option<(u64, u64)> {
     Some((bsd.pbi_start_tvsec, bsd.pbi_start_tvusec))
 }
 
+/// Owner uid of `pid`; `None` when the process is gone or unreadable.
+pub fn uid_of(pid: i32) -> Option<u32> {
+    Some(proc_pid::pidinfo::<BSDInfo>(pid, 0).ok()?.pbi_uid)
+}
+
 fn user_name(uid: u32) -> Option<String> {
     let mut buf = vec![0u8; 1024];
     // SAFETY: an all-zero `passwd` is a valid value for the out-parameter (null pointers, zero ints).
@@ -410,6 +415,16 @@ mod tests {
         assert!(d.args.as_ref().is_some_and(|a| !a.is_empty()));
         assert!(d.start_secs > 0);
         assert!(d.user.is_some());
+    }
+
+    #[test]
+    fn uid_of_self() {
+        // SAFETY: getuid has no preconditions.
+        assert_eq!(
+            uid_of(std::process::id() as i32),
+            Some(unsafe { libc::getuid() })
+        );
+        assert_eq!(uid_of(i32::MAX), None);
     }
 
     #[test]
