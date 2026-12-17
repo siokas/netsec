@@ -7,7 +7,7 @@
 //! disappears by itself when the session ends or the process dies, so apps
 //! connect directly again (fail-open).
 
-use super::ffi::{Plist, Store};
+use super::ffi::{self, Plist, Store};
 use core_foundation::array::CFArray;
 use core_foundation::base::{CFType, TCFType};
 use core_foundation::dictionary::CFDictionary;
@@ -84,6 +84,8 @@ fn to_cf(s: &ProxySettings) -> CFDictionary<CFString, CFType> {
 pub struct ProxyOverride {
     store: Store,
     key: String,
+    /// What we wrote; Drop removes the key only while it still holds this.
+    written: Plist,
 }
 
 impl ProxyOverride {
@@ -103,14 +105,22 @@ impl ProxyOverride {
                     })
                     .ok_or("no primary IPv4 service")?;
                 let key = format!("State:/Network/Service/{id}/Proxies");
-                if store.value(&key).is_some() {
+                // A failed read is an error; add_temporary below also refuses
+                // an existing key, so a race cannot overwrite it either.
+                if store.value_checked(&key)?.is_some() {
                     return Err(format!("{key} already exists; not overwriting it"));
                 }
                 key
             }
         };
-        store.add_temporary(&key, &to_cf(&proxy_settings(port)).as_CFType())?;
-        Ok(ProxyOverride { store, key })
+        let value = to_cf(&proxy_settings(port)).as_CFType();
+        store.add_temporary(&key, &value)?;
+        let written = ffi::plist_of(&value);
+        Ok(ProxyOverride {
+            store,
+            key,
+            written,
+        })
     }
 
     /// The key that was written.
@@ -126,6 +136,19 @@ impl ProxyOverride {
 
 impl Drop for ProxyOverride {
     fn drop(&mut self) {
+        // Never delete a value another component put there in the meantime.
+        match self.store.value_checked(&self.key) {
+            Ok(Some(cur)) if cur == self.written => {}
+            Ok(None) => return,
+            Ok(Some(_)) => {
+                tracing::warn!(key = %self.key, "proxy value was replaced by someone else; leaving it");
+                return;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "cannot read the proxy override before removing it; it ends with the session");
+                return;
+            }
+        }
         if let Err(e) = self.store.remove(&self.key) {
             tracing::warn!(error = %e, "removing the proxy override failed; it ends with the session");
         }
@@ -143,7 +166,8 @@ pub struct GlobalProxies {
 }
 
 fn flag(p: &Plist, name: &str) -> bool {
-    matches!(p.get(name), Some(Plist::Num(n)) if *n != 0)
+    // Fail closed: anything but an explicit 0 / false counts as set.
+    !matches!(p.get(name), None | Some(Plist::Num(0) | Plist::Bool(false)))
 }
 
 fn endpoint(p: &Plist, prefix: &str) -> Option<(String, u16)> {
@@ -202,8 +226,9 @@ fn describe(g: &GlobalProxies, own_port: Option<u16>) -> Option<String> {
 /// listener, whose loopback entry is not reported.
 pub fn existing_proxy(own_port: Option<u16>) -> Result<Option<String>, String> {
     let store = Store::new("netsec.proxy.read")?;
+    // An absent key is "no proxy"; a failed read is an error, not all-clear.
     Ok(store
-        .value(GLOBAL_PROXIES)
+        .value_checked(GLOBAL_PROXIES)?
         .and_then(|p| describe(&parse_global(&p), own_port)))
 }
 
@@ -271,6 +296,18 @@ mod tests {
         // Another port, or no own port given, is someone else's.
         assert!(describe(&parse_global(&ours), Some(9000)).is_some());
         assert!(describe(&parse_global(&ours), None).is_some());
+
+        // Boolean-valued and odd-typed Enable flags count as enabled.
+        let b = Plist::Dict(vec![("HTTPSEnable".into(), Plist::Bool(true))]);
+        assert!(describe(&parse_global(&b), None).unwrap().contains("HTTPS"));
+        let off = Plist::Dict(vec![("SOCKSEnable".into(), Plist::Bool(false))]);
+        assert_eq!(describe(&parse_global(&off), None), None);
+        let other = Plist::Dict(vec![("ProxyAutoConfigEnable".into(), Plist::Other)]);
+        assert!(
+            describe(&parse_global(&other), None)
+                .unwrap()
+                .contains("PAC")
+        );
 
         let socks = Plist::Dict(vec![("SOCKSEnable".into(), n(1))]);
         assert!(

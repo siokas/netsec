@@ -7,10 +7,10 @@
 //! Ctrl-C or kill.
 
 use netsec_dns::sysdns::{ProxyOverride, ProxyTarget};
-use std::io::{BufRead, BufReader};
-use std::net::TcpListener;
+use tokio::io::{AsyncBufReadExt, BufReader};
 
-fn main() {
+#[tokio::main]
+async fn main() {
     let mut target = None;
     let mut port: u16 = 8443;
     let mut args = std::env::args().skip(1);
@@ -23,7 +23,13 @@ fn main() {
                     _ => None,
                 }
             }
-            "--port" => port = args.next().and_then(|p| p.parse().ok()).unwrap_or(port),
+            "--port" => match args.next().and_then(|p| p.parse().ok()) {
+                Some(p) => port = p,
+                None => {
+                    eprintln!("--port needs a number from 0 to 65535");
+                    std::process::exit(2);
+                }
+            },
             _ => {}
         }
     }
@@ -31,7 +37,9 @@ fn main() {
         eprintln!("usage: proxy_override_spike --target own|primary [--port N]");
         std::process::exit(2);
     };
-    let listener = TcpListener::bind(("127.0.0.1", port)).expect("bind listener");
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port))
+        .await
+        .expect("bind listener");
     let o = match ProxyOverride::start(target, port) {
         Ok(o) => o,
         Err(e) => {
@@ -45,11 +53,22 @@ fn main() {
         Err(e) => eprintln!("scutil failed: {e}"),
     }
     println!("listening on 127.0.0.1:{port}; Ctrl-C to stop");
-    for conn in listener.incoming().flatten() {
-        let mut line = String::new();
-        if BufReader::new(&conn).read_line(&mut line).is_ok() {
-            println!("{}", line.trim_end());
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => break,
+            acc = listener.accept() => {
+                let Ok((conn, _)) = acc else { continue };
+                tokio::spawn(async move {
+                    let mut line = String::new();
+                    if BufReader::new(conn).read_line(&mut line).await.is_ok() {
+                        println!("{}", line.trim_end());
+                    }
+                    // Dropping the connection closes it.
+                });
+            }
         }
-        // Dropping `conn` closes it.
     }
+    // Ctrl-C: Drop removes the value (the clean path).
+    o.stop();
+    println!("override removed");
 }

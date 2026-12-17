@@ -22,7 +22,7 @@ In a second terminal:
 - b) `curl -v https://example.com`, then open https://example.com in Safari. The spike prints `CONNECT example.com:443 HTTP/1.1`.
 - c) `sudo kill -9 $(pgrep proxy_override_spike)`, then within 2 s `scutil --proxy` no longer shows 127.0.0.1:8443.
 
-Stop with Ctrl-C between runs.
+Check c uses `kill -9`, so it tests the session-teardown path (the process never runs Drop). Ctrl-C tests the clean path (Drop removes the value; the spike prints "override removed"): after Ctrl-C, `scutil --proxy` should also no longer show 127.0.0.1:8443. Run both ways if you can; end each run before starting the next.
 
 ## Run B: primary service key (`State:/Network/Service/<primary id>/Proxies`)
 

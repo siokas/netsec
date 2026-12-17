@@ -8,6 +8,7 @@
 
 use core_foundation::array::CFArray;
 use core_foundation::base::{CFType, TCFType};
+use core_foundation::boolean::CFBoolean;
 use core_foundation::dictionary::CFDictionary;
 use core_foundation::number::CFNumber;
 use core_foundation::string::CFString;
@@ -48,6 +49,7 @@ const SC_STATUS_NO_KEY: c_int = 1004;
 pub(super) enum Plist {
     Str(String),
     Num(i64),
+    Bool(bool),
     Arr(Vec<Plist>),
     /// Sorted by key.
     Dict(Vec<(String, Plist)>),
@@ -84,6 +86,9 @@ impl Plist {
 pub(super) fn plist_of(v: &CFType) -> Plist {
     if let Some(s) = v.downcast::<CFString>() {
         return Plist::Str(s.to_string());
+    }
+    if let Some(b) = v.downcast::<CFBoolean>() {
+        return Plist::Bool(b.into());
     }
     if let Some(n) = v.downcast::<CFNumber>() {
         return n.to_i64().map_or(Plist::Other, Plist::Num);
@@ -174,6 +179,24 @@ impl Store {
         // SAFETY: non-null +1 reference from a Copy function.
         let v = unsafe { CFType::wrap_under_create_rule(raw) };
         Some(plist_of(&v))
+    }
+
+    /// Like [`Store::value`], but tells an absent key (`Ok(None)`) from a
+    /// failed read (`Err`): a NULL result is "absent" only when SystemConfiguration
+    /// says `kSCStatusNoKey`.
+    pub(super) fn value_checked(&self, key: &str) -> Result<Option<Plist>, String> {
+        let cfkey = CFString::new(key);
+        // SAFETY: valid store and key; the result is NULL or +1 (Copy rule).
+        let raw = unsafe { SCDynamicStoreCopyValue(self.raw(), cfkey.as_concrete_TypeRef()) };
+        if raw.is_null() {
+            return match last_error() {
+                (SC_STATUS_NO_KEY, _) => Ok(None),
+                (_, text) => Err(format!("reading {key}: {text}")),
+            };
+        }
+        // SAFETY: non-null +1 reference from a Copy function.
+        let v = unsafe { CFType::wrap_under_create_rule(raw) };
+        Ok(Some(plist_of(&v)))
     }
 
     /// Keys matching a POSIX regular expression.
