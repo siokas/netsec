@@ -1550,6 +1550,11 @@ impl Actor {
                     kev = s.kev,
                     "CVE update finished"
                 );
+                // The EPSS error text carries no NVD key: EPSS is fetched without it, and
+                // HTTP errors are logged without their URL.
+                if let Some(e) = &s.epss_error {
+                    tracing::warn!(error = %e, "EPSS step of the CVE update failed, old scores kept");
+                }
                 None
             }
             Err(AssessError::Cancelled) => Some("update cancelled".into()),
