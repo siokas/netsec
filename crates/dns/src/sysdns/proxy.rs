@@ -89,6 +89,7 @@ pub struct ProxyOverride {
     key: String,
     /// What we wrote; Drop removes the key only while it still holds this.
     written: Plist,
+    target: ProxyTarget,
 }
 
 impl ProxyOverride {
@@ -123,7 +124,26 @@ impl ProxyOverride {
             store,
             key,
             written,
+            target,
         })
+    }
+
+    /// Whether the value is still ours and, for `PrimaryService`, still on
+    /// the current primary service (the network may have changed). Err when
+    /// the store cannot be read.
+    pub fn still_current(&self) -> Result<bool, String> {
+        if self.store.value_checked(&self.key)?.as_ref() != Some(&self.written) {
+            return Ok(false);
+        }
+        if self.target == ProxyTarget::PrimaryService {
+            let primary = self.store.value_checked(GLOBAL_V4)?.and_then(|v| {
+                v.get("PrimaryService")
+                    .and_then(|s| s.as_str().map(str::to_owned))
+            });
+            return Ok(primary
+                .is_some_and(|id| self.key == format!("State:/Network/Service/{id}/Proxies")));
+        }
+        Ok(true)
     }
 
     /// The key that was written.
@@ -222,6 +242,17 @@ fn describe(g: &GlobalProxies, own_port: Option<u16>) -> Option<String> {
         parts.push("SOCKS proxy".to_owned());
     }
     (!parts.is_empty()).then(|| parts.join(", "))
+}
+
+/// The Mac's computer name (`Setup:/System` `ComputerName`), if readable.
+pub fn computer_name() -> Option<String> {
+    let store = Store::new("netsec.name").ok()?;
+    store
+        .value("Setup:/System")?
+        .get("ComputerName")?
+        .as_str()
+        .map(str::to_owned)
+        .filter(|s| !s.trim().is_empty())
 }
 
 /// A proxy already set on this Mac by something other than us, described in

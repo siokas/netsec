@@ -11,7 +11,8 @@ mod ffi;
 mod proxy;
 
 pub use proxy::{
-    PROXY_KEY, ProxyOverride, ProxySettings, ProxyTarget, existing_proxy, proxy_settings,
+    PROXY_KEY, ProxyOverride, ProxySettings, ProxyTarget, computer_name, existing_proxy,
+    proxy_settings,
 };
 
 use core_foundation::array::CFArray;

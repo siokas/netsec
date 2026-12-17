@@ -37,6 +37,19 @@ impl SocketTable {
             .copied()
     }
 
+    /// Only an exact connected-socket match (no by-port fallback): for
+    /// sockets whose four-tuple is known, such as loopback proxy clients.
+    pub fn find_exact(
+        &self,
+        proto: SockProto,
+        local_port: u16,
+        remote: (IpAddr, u16),
+    ) -> Option<i32> {
+        self.exact
+            .get(&(proto, local_port, canonical(remote.0), remote.1))
+            .copied()
+    }
+
     pub fn len(&self) -> usize {
         self.exact.len() + self.by_port.len()
     }
