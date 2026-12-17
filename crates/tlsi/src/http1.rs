@@ -7,7 +7,9 @@ use std::collections::VecDeque;
 use crate::body::{CAP, Preview, preview};
 
 const HEAD_CAP: usize = 64 * 1024;
-const BODY_KEEP: usize = CAP;
+// One byte beyond the preview cap, so `preview` can tell the input was cut.
+const BODY_KEEP: usize = CAP + 1;
+const MAX_HEADERS: usize = 256;
 const LINE_CAP: usize = 8 * 1024;
 const MAX_PENDING: usize = 64;
 
@@ -18,7 +20,7 @@ pub enum ExchangeState {
     Unparsed,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct Exchange {
     pub id: u64,
     pub app_key: String,
@@ -40,6 +42,27 @@ pub struct Exchange {
     pub req_truncated: bool,
     pub resp_truncated: bool,
     pub state: ExchangeState,
+}
+
+impl std::fmt::Debug for Exchange {
+    /// Never prints header values or body content (credentials, decrypted data).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let names = |h: &[(String, String)]| h.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>();
+        f.debug_struct("Exchange")
+            .field("id", &self.id)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("method", &self.method)
+            .field("status", &self.status)
+            .field("req_size", &self.req_size)
+            .field("resp_size", &self.resp_size)
+            .field("state", &self.state)
+            .field("req_header_names", &names(&self.req_headers))
+            .field("resp_header_names", &names(&self.resp_headers))
+            .field("req_preview", &self.req_preview)
+            .field("resp_preview", &self.resp_preview)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -137,7 +160,10 @@ impl BodyState {
                     }
                     let digits = line.split(|&c| c == b';').next().unwrap_or(&[]);
                     let digits = std::str::from_utf8(digits).map_err(|_| ())?.trim();
-                    if digits.is_empty() || digits.len() > 16 {
+                    if digits.is_empty()
+                        || digits.len() > 16
+                        || !digits.bytes().all(|c| c.is_ascii_hexdigit())
+                    {
                         return Err(());
                     }
                     let n = u64::from_str_radix(digits, 16).map_err(|_| ())?;
@@ -197,6 +223,9 @@ fn parse_head(head: &[u8]) -> Result<(String, Headers), ()> {
     }
     let mut headers = Vec::new();
     for l in lines {
+        if headers.len() >= MAX_HEADERS {
+            return Err(());
+        }
         let (n, v) = l.split_once(':').ok_or(())?;
         if !is_token(n) {
             return Err(());
@@ -383,18 +412,26 @@ impl Http1Observer {
                     n
                 }
                 Err(()) => {
-                    self.fail();
+                    self.fail(true);
                     data.len()
                 }
             };
         }
         if self.req_head.is_empty() {
+            // Tolerate stray CRLF between requests.
+            let skip = data
+                .iter()
+                .take_while(|&&b| b == b'\r' || b == b'\n')
+                .count();
+            if skip > 0 {
+                return skip;
+            }
             self.req_started = now;
         }
         let used = match take_head(&mut self.req_head, data) {
             Head::Need(n) => return n,
             Head::TooBig => {
-                self.fail();
+                self.fail(true);
                 return data.len();
             }
             Head::Done(n) => n,
@@ -403,7 +440,7 @@ impl Http1Observer {
         match self.start_request(&head, self.req_started) {
             Ok(()) => used,
             Err(()) => {
-                self.fail();
+                self.fail(true);
                 data.len()
             }
         }
@@ -457,7 +494,7 @@ impl Http1Observer {
                     n
                 }
                 Err(()) => {
-                    self.fail();
+                    self.fail(false);
                     data.len()
                 }
             };
@@ -465,7 +502,7 @@ impl Http1Observer {
         let used = match take_head(&mut self.resp_head, data) {
             Head::Need(n) => return n,
             Head::TooBig => {
-                self.fail();
+                self.fail(false);
                 return data.len();
             }
             Head::Done(n) => n,
@@ -474,7 +511,7 @@ impl Http1Observer {
         match self.start_response(&head, now) {
             Ok(()) => used,
             Err(()) => {
-                self.fail();
+                self.fail(false);
                 data.len()
             }
         }
@@ -494,26 +531,34 @@ impl Http1Observer {
         if (100..200).contains(&status) && status != 101 {
             return Ok(()); // interim (100-continue, 103); the final response follows
         }
-        let req = match self.pending.pop_front() {
-            Some(p) => p,
-            None => match self.cur_req.as_mut() {
-                Some((p, _)) if !p.orphaned => {
-                    let snapshot = p.clone();
-                    p.orphaned = true;
-                    snapshot
-                }
+        let method = match self.pending.front() {
+            Some(p) => p.method.as_str(),
+            None => match self.cur_req.as_ref() {
+                Some((p, _)) if !p.orphaned => p.method.as_str(),
                 _ => return Err(()),
             },
         };
-        let kind = if req.method.eq_ignore_ascii_case("HEAD")
+        let is_connect_ok = method.eq_ignore_ascii_case("CONNECT") && (200..300).contains(&status);
+        let kind = if method.eq_ignore_ascii_case("HEAD")
             || status == 101
             || status == 204
             || status == 304
-            || (req.method.eq_ignore_ascii_case("CONNECT") && (200..300).contains(&status))
+            || is_connect_ok
         {
             Kind::None
         } else {
             body_kind(&headers, false)?
+        };
+        let req = match self.pending.pop_front() {
+            Some(p) => p,
+            None => match self.cur_req.as_mut() {
+                Some((p, _)) => {
+                    let snapshot = p.clone();
+                    p.orphaned = true;
+                    snapshot
+                }
+                None => return Err(()),
+            },
         };
         let body = BodyState::new(kind);
         if body.finished_at_start() {
@@ -523,7 +568,7 @@ impl Http1Observer {
                 ExchangeState::Complete,
                 Some(now),
             );
-            if status == 101 {
+            if status == 101 || is_connect_ok {
                 self.stop();
             }
         } else {
@@ -547,8 +592,15 @@ impl Http1Observer {
         self.resp_head = Vec::new();
     }
 
-    /// Parse error: emit one Unparsed exchange and stop parsing this connection.
-    fn fail(&mut self) {
+    /// Parse error: emit pending requests as Partial (request side) and one
+    /// Unparsed exchange, then stop parsing this connection.
+    fn fail(&mut self, request_side: bool) {
+        if request_side {
+            // Earlier well-formed requests that never got a response.
+            while let Some(p) = self.pending.pop_front() {
+                self.emit(p, None, ExchangeState::Partial, None);
+            }
+        }
         let info = if let Some(r) = self.cur_resp.take() {
             Some((r.req, Some((r.status, r.headers))))
         } else if let Some(p) = self.pending.pop_front() {
@@ -684,7 +736,7 @@ mod tests {
     }
 
     #[test]
-    fn chunked_exchange_across_split_feeds() {
+    fn chunked_exchange() {
         let mut o = obs();
         o.client_bytes(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n", 0);
         let resp: &[u8] = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-Trailer: 1\r\n\r\n";
@@ -815,6 +867,101 @@ mod tests {
         let v = o.take_completed();
         assert_eq!(v.len(), 1);
         assert_eq!(v[0].state, ExchangeState::Unparsed);
+    }
+
+    #[test]
+    fn too_many_headers_unparsed() {
+        let mut o = obs();
+        let mut req = String::from("GET / HTTP/1.1\r\n");
+        for i in 0..257 {
+            req.push_str(&format!("h{i}: v\r\n"));
+        }
+        req.push_str("\r\n");
+        o.client_bytes(req.as_bytes(), 0);
+        let v = o.take_completed();
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].state, ExchangeState::Unparsed);
+        // exactly 256 is fine
+        let mut o = obs();
+        let mut req = String::from("GET / HTTP/1.1\r\n");
+        for i in 0..256 {
+            req.push_str(&format!("h{i}: v\r\n"));
+        }
+        req.push_str("\r\n");
+        o.client_bytes(req.as_bytes(), 0);
+        o.server_bytes(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", 1);
+        assert_eq!(o.take_completed()[0].state, ExchangeState::Complete);
+    }
+
+    #[test]
+    fn debug_redacts_values_and_preview() {
+        let mut o = obs();
+        o.client_bytes(
+            b"POST /p HTTP/1.1\r\nHost: a\r\nAuthorization: Bearer topsecret\r\nContent-Length: 11\r\n\r\nbodysecret!",
+            0,
+        );
+        o.server_bytes(
+            b"HTTP/1.1 200 OK\r\nSet-Cookie: sid=cookiesecret\r\nContent-Length: 9\r\n\r\nrespsecre",
+            1,
+        );
+        let e = &o.take_completed()[0];
+        let d = format!("{e:?}");
+        for s in ["topsecret", "bodysecret", "cookiesecret", "respsecre"] {
+            assert!(!d.contains(s), "{s} leaked in {d}");
+        }
+        assert!(d.contains("Authorization") && d.contains("POST"));
+    }
+
+    #[test]
+    fn connect_2xx_stops_parsing() {
+        let mut o = obs();
+        o.client_bytes(b"CONNECT a:443 HTTP/1.1\r\nHost: a:443\r\n\r\n", 0);
+        o.server_bytes(
+            b"HTTP/1.1 200 Connection established\r\n\r\n\x16\x03\x01tls",
+            1,
+        );
+        let v = o.take_completed();
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].state, ExchangeState::Complete);
+        o.server_bytes(b"\x17\x03\x03", 2);
+        assert!(o.take_completed().is_empty());
+    }
+
+    #[test]
+    fn parse_error_emits_earlier_pending_as_partial() {
+        let mut o = obs();
+        o.client_bytes(b"GET /ok HTTP/1.1\r\nHost: a\r\n\r\n\x01garbage\r\n\r\n", 0);
+        let v = o.take_completed();
+        assert_eq!(v.len(), 2);
+        assert_eq!(
+            (v[0].target.as_str(), v[0].state),
+            ("/ok", ExchangeState::Partial)
+        );
+        assert_eq!(v[1].state, ExchangeState::Unparsed);
+    }
+
+    #[test]
+    fn stray_crlf_before_request_is_skipped() {
+        let mut o = obs();
+        o.client_bytes(
+            b"GET /1 HTTP/1.1\r\nHost: a\r\n\r\n\r\n\r\nGET /2 HTTP/1.1\r\nHost: a\r\n\r\n",
+            0,
+        );
+        o.server_bytes(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n", 1);
+        let v = o.take_completed();
+        assert_eq!(v.len(), 2);
+        assert!(v.iter().all(|e| e.state == ExchangeState::Complete));
+    }
+
+    #[test]
+    fn chunk_size_with_plus_sign_is_unparsed() {
+        let mut o = obs();
+        o.client_bytes(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n", 0);
+        o.server_bytes(
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n+5\r\nhello\r\n0\r\n\r\n",
+            1,
+        );
+        assert_eq!(o.take_completed()[0].state, ExchangeState::Unparsed);
     }
 
     #[test]

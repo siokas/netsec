@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 use crate::body::Preview;
 use crate::http1::Exchange;
 
+const MAX_LIST: usize = 1000;
 const MASKED: &str = "<masked>";
 const CREDENTIAL_HEADERS: [&str; 4] = [
     "authorization",
@@ -19,7 +20,7 @@ fn is_credential(name: &str) -> bool {
         .any(|c| name.eq_ignore_ascii_case(c))
 }
 
-/// `limit == 0` means no limit. With `since_id` the first `limit` entries after it
+/// `limit` 0 or above 1000 is clamped to 1000. With `since_id` the first `limit` entries after it
 /// are returned (oldest first, for polling); otherwise the newest `limit`, oldest first.
 #[derive(Debug, Clone, Default)]
 pub struct ExchangeFilter {
@@ -50,7 +51,16 @@ fn estimate(e: &Exchange) -> usize {
         Preview::Binary { content_type } => content_type.as_ref().map_or(0, String::len),
         Preview::Compressed { encoding } => encoding.len(),
     };
-    headers + prev(&e.req_preview) + prev(&e.resp_preview) + e.target.len() + e.host.len()
+    let hdr_count = e.req_headers.len() + e.resp_headers.len();
+    512 + hdr_count * 64
+        + e.method.len()
+        + e.app_key.len()
+        + e.app_name.len()
+        + headers
+        + prev(&e.req_preview)
+        + prev(&e.resp_preview)
+        + e.target.len()
+        + e.host.len()
 }
 
 impl ExchangeStore {
@@ -89,17 +99,18 @@ impl ExchangeStore {
                 && f.host.as_ref().is_none_or(|h| &e.host == h)
                 && f.since_id.is_none_or(|s| e.id > s)
         });
-        let mut out: Vec<Exchange> = if f.limit == 0 {
-            matching.map(mask).collect()
-        } else if f.since_id.is_some() {
-            matching.take(f.limit).map(mask).collect()
+        let limit = if f.limit == 0 || f.limit > MAX_LIST {
+            MAX_LIST
+        } else {
+            f.limit
+        };
+        if f.since_id.is_some() {
+            matching.take(limit).map(mask).collect()
         } else {
             let all: Vec<&Exchange> = matching.collect();
-            let skip = all.len().saturating_sub(f.limit);
+            let skip = all.len().saturating_sub(limit);
             all.into_iter().skip(skip).map(mask).collect()
-        };
-        out.shrink_to_fit();
-        out
+        }
     }
 
     /// The real value of the first header called `name` (request headers first).
@@ -274,6 +285,34 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(s.list(&f)[0].id, 3);
+    }
+
+    #[test]
+    fn estimate_counts_headers_and_overhead() {
+        let mut e = ex("a", "h", 0);
+        e.req_headers = (0..256).map(|i| (format!("h{i}"), String::new())).collect();
+        e.resp_headers = vec![];
+        let mut s = ExchangeStore::new(10, 1 << 30);
+        s.push(e);
+        assert!(s.bytes() >= 256 * 64);
+    }
+
+    #[test]
+    fn list_limit_is_clamped_to_1000() {
+        let mut s = ExchangeStore::new(5000, 1 << 30);
+        for _ in 0..1200 {
+            s.push(ex("a", "h", 0));
+        }
+        let all = ExchangeFilter {
+            limit: 0,
+            ..Default::default()
+        };
+        assert_eq!(s.list(&all).len(), 1000);
+        let big = ExchangeFilter {
+            limit: 5000,
+            ..Default::default()
+        };
+        assert_eq!(s.list(&big).len(), 1000);
     }
 
     #[test]

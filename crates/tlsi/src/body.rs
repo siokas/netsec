@@ -2,10 +2,42 @@
 
 use std::io::Read;
 
+impl std::fmt::Debug for Preview {
+    /// Kind and length only; never the decrypted content.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Preview::None => write!(f, "None"),
+            Preview::Text(s) => write!(f, "Text(len={})", s.len()),
+            Preview::Binary { content_type } => write!(f, "Binary({content_type:?})"),
+            Preview::Compressed { encoding } => write!(f, "Compressed({encoding:?})"),
+        }
+    }
+}
+
+/// Largest brotli window (log2) we are willing to let the decoder allocate (4 MiB).
+const BROTLI_MAX_WBITS: u32 = 22;
+
+/// WBITS from the first stream bits (RFC 7932 section 9.1); None if invalid or
+/// the large-window extension.
+fn brotli_wbits(first: u8) -> Option<u32> {
+    if first & 1 == 0 {
+        return Some(16);
+    }
+    let n = u32::from(first >> 1) & 7;
+    if n != 0 {
+        return Some(17 + n);
+    }
+    match u32::from(first >> 4) & 7 {
+        0 => Some(17),
+        1 => None,
+        m => Some(8 + m),
+    }
+}
+
 /// Default preview cap per direction (also the decompression output cap).
 pub const CAP: usize = 16 * 1024;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Preview {
     None,
     Text(String),
@@ -60,6 +92,12 @@ fn decode(encoding: &str, body: &[u8], cap: usize) -> Option<Decoded> {
             }
         }
         "br" => {
+            if !body
+                .first()
+                .is_some_and(|&b| brotli_wbits(b).is_some_and(|w| w <= BROTLI_MAX_WBITS))
+            {
+                return Some(Decoded::Failed);
+            }
             let (o, e) = read_capped(brotli::Decompressor::new(body, 4096), cap);
             Some(finish_decode(o, e, cap))
         }
@@ -188,6 +226,33 @@ mod tests {
         let (p, t) = preview(&out, &[h("Content-Encoding", "br")], CAP);
         assert_eq!(p, Preview::Text("hello brotli world".into()));
         assert!(!t);
+    }
+
+    #[test]
+    fn brotli_huge_window_is_not_decoded() {
+        // WBITS = 24: bit0 = 1, next 3 bits = 7 -> 17 + 7.
+        let (p, _) = preview(&[0b0000_1111, 0, 0], &[h("Content-Encoding", "br")], CAP);
+        assert_eq!(
+            p,
+            Preview::Compressed {
+                encoding: "br".into()
+            }
+        );
+        assert_eq!(brotli_wbits(0b0000_1001), Some(21));
+        assert_eq!(brotli_wbits(0b0000_1011), Some(22));
+        assert_eq!(brotli_wbits(0b0000_1101), Some(23));
+        assert_eq!(brotli_wbits(0), Some(16));
+        assert_eq!(brotli_wbits(0b0010_0001), Some(10));
+        assert_eq!(brotli_wbits(0b0001_0001), None);
+    }
+
+    #[test]
+    fn text_over_cap_stays_text() {
+        let body = format!("a{}", "é".repeat(100));
+        // cap 10 cuts inside a two-byte sequence (1 + 2*4 = 9, byte 10 is half)
+        let (p, t) = preview(body.as_bytes(), &[], 10);
+        assert_eq!(p, Preview::Text("aéééé".into()));
+        assert!(t);
     }
 
     #[test]
