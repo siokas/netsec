@@ -508,8 +508,8 @@ mod tests {
     #[test]
     fn hostile_input_does_not_match_or_panic() {
         assert!(lookup(Db::SshBanners, "").is_none());
-        let _ = lookup(Db::HttpServers, &"A".repeat(1 << 20));
-        let _ = lookup(Db::HtmlTitle, "Ελληνικά \u{0}\u{fffd} 日本語");
+        assert!(lookup(Db::HttpServers, &"A".repeat(1 << 20)).is_none());
+        assert!(lookup(Db::HtmlTitle, "Ελληνικά \u{0}\u{fffd} 日本語").is_none());
     }
 
     fn time_first_lookups(inputs: [&str; 8]) {

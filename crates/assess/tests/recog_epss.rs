@@ -66,6 +66,15 @@ fn engagement() -> Engagement {
     }
 }
 
+/// Removes the test's temp directory when dropped, so also when an assertion fails.
+struct TempDir(std::path::PathBuf);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.0).ok();
+    }
+}
+
 fn store() -> CveStore {
     let mut s = CveStore::open_in_memory().unwrap();
     s.upsert(
@@ -116,9 +125,10 @@ async fn server_header_is_recognised_scored_and_reported() {
     ssh.version = Some("OpenSSH_8.9p1 Ubuntu-3".into());
     ssh.banner = Some("SSH-2.0-OpenSSH_8.9p1 Ubuntu-3".into());
 
-    let dir = std::env::temp_dir().join(format!("netsec-recog-epss-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let audit = AuditLog::new(dir.join("audit.jsonl"));
+    let dir =
+        TempDir(std::env::temp_dir().join(format!("netsec-recog-epss-{}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let audit = AuditLog::new(dir.0.join("audit.jsonl"));
     let eng = engagement();
     let net = NetworkContext {
         cidr: "10.0.0.0/24".parse().unwrap(),
@@ -162,6 +172,4 @@ async fn server_header_is_recognised_scored_and_reported() {
     let html = render_report(&eng, &a, &[], "0.1.0", 1_000, 2_000);
     assert!(html.contains(CVE));
     assert!(html.contains("<span class=\"badge epss\">EPSS 50.0%</span>"));
-
-    std::fs::remove_dir_all(&dir).ok();
 }
