@@ -54,7 +54,7 @@ The design and the phase history are in [docs/PROPOSAL.md](docs/PROPOSAL.md).
 | `crates/capture-bpf` | `PacketSource` over libpcap (pktap, or per-interface BPF) |
 | `crates/procmap` | socket → pid → executable / bundle / code signature |
 | `crates/scan` | `netsec-scan`: the Devices scanner (target checks, ARP discovery, TCP connect scan, read-only service probes, risk checks, OS guess) |
-| `crates/assess` | `netsec-assess`: the Assessment engine (SQLite CVE store with NVD and CISA KEV updates, version matching, the check plugins `cve.match`, `cred.exposure` and `verify.*`, the engagement gate, the audit log, the HTML report) |
+| `crates/assess` | `netsec-assess`: the Assessment engine (SQLite CVE store with NVD, CISA KEV and EPSS updates, product recognition with bundled Rapid7 Recog fingerprints, version matching, the check plugins `cve.match`, `cred.exposure` and `verify.*`, the engagement gate, the audit log, the HTML report) |
 | `crates/tlsi` | `netsec-tlsi`: the local CA and leaf certificates, the CONNECT proxy (tunnel or intercept), the HTTP/1.1 exchange parser, body previews and the bounded in-memory exchange store. No FFI |
 | `crates/dns` | `netsec-dns`: the forwarder (UDP and TCP on loopback, limits, decision trait) and `sysdns`, the configd session that adds and removes the DNS override |
 | `crates/enforce-pf` | `VerdictSink` over the pf anchor `com.apple/netsec`, with the reference-counted pf enable |
@@ -135,6 +135,7 @@ The Assessment page turns the device inventory from a Devices scan into a vulner
 - **Version to CVE matching.** The services and versions found by the Devices scan are matched against a local CVE database. Each finding says how sure the match is (a version match is "potential", not proof) and whether the CVE is on the CISA list of vulnerabilities known to be exploited and its EPSS score (see below).
 - **Default-credential exposure.** A device is flagged as likely exposed to default credentials from what the Devices probes already saw: a login page on a product known to ship with factory defaults, or a service that asks for no authentication. netsec never tries a login.
 - **Safe active verification.** An opt-in check can confirm that a service behaves like a vulnerable version. It sends a plain `GET /` or reads a banner. It sends no payload and never logs in.
+  An enabled verify check now also reaches ports that were recognised from a `Server` header (`verify.http.unauth`) or from a banner (`verify.banner`), not only the ports it reached before. It never acts on a product recognised from a page title, and never on the raw-print and LPD ports. It sends one probe and writes one audit entry per port and check. A finding is confirmed only when the live reply shows the same product and version and, for banners, the same service. It stays inside the engagement gate and the audit log.
 
 **Authorised use only.** Use it only on networks you own or have written permission to assess. The daemon enforces this itself; the app cannot widen it. An assessment belongs to an **engagement**, which records the client, the scope (private IPv4 CIDRs), who authorised the work, an optional reference (ticket or statement of work line) and the time window. Before any active check:
 - an engagement must be active and the device must be inside its scope;
@@ -147,6 +148,28 @@ Version matching sends nothing, so it works on the stored inventory without atta
 **The CVE database.** It is a SQLite file, `/usr/local/etc/netsec/cve.db`, built from three public sources: the NVD API 2.0 (the CVEs and the affected products), the CISA Known Exploited Vulnerabilities list and the FIRST.org EPSS scores. It is empty until you update it, and an update runs only when you press Update on the page. Updating downloads the feeds and uploads nothing. An NVD API key is optional and only raises the download rate: enter it on the page, which is the recommended way (it is kept in memory, sent once with the update and never stored), or set `nvd_api_key` in `[assess]` of `netsecd.toml`. The file is the only thing that protects a key kept there: `install` makes `netsecd.toml` root-only (mode 0600), so keep it that way. The daemon does not log the key, show it in a status or write it to a report. A run is refused while the database is empty.
 
 **EPSS.** EPSS (Exploit Prediction Scoring System) is a score from 0 to 1 that estimates the probability that a CVE is exploited in the next 30 days. Update also downloads the whole EPSS score file from the publisher of the FIRST.org EPSS scores (`epss.empiricalsecurity.com`) and uploads nothing, so no list of a client's CVEs leaves the machine. A failed EPSS download does not fail the update: NVD and KEV are still stored, the old scores stay, and the CVE database card on the page shows the error. A finding shows its score as `EPSS 94.4%` and the finding detail adds the percentile. Within a severity, findings are sorted known exploited first, then by EPSS (highest first), then by device address and title; findings without a score come after those with one. The report carries the same score and ends with the attribution line "EPSS scores: FIRST.org".
+
+**Product recognition.** To match a service against the CVE database, netsec first has to know which product it is. It does this with a bundled copy of the Rapid7 Recog fingerprints, together with the 16 built-in name patterns it used before (the alias path). Recog runs on text the Devices scan already stored and sends nothing. The copy is pinned: `crates/assess/recog/COMMIT` names the Recog commit, and it is refreshed only when someone runs `scripts/update-recog.sh <commit>` by hand. Fingerprints are never downloaded at build time or at run time. A finding that comes from Recog says so in its evidence ("Recognised as ... by the Recog fingerprint ...") and lists `recog` among its sources.
+
+Evidence that is fed to Recog, and the bundled file it is matched against:
+
+| Stored text | Recog file |
+|---|---|
+| SSH banner (the text after `SSH-2.0-`) | `ssh_banners` |
+| HTTP `Server` header | `http_servers` |
+| HTML page title | `html_title` |
+| FTP, SMTP, POP3, IMAP and MySQL banners | `ftp_banners`, `smtp_banners`, `pop_banners`, `imap_banners`, `mysql_banners` |
+
+What this does not cover:
+- Telnet. No Telnet file is bundled, so a Telnet banner is not recognised.
+- A banner needs the service name the scan assigned (`ssh`, `ftp`, `smtp`, `pop3`, `imap`, `mysql`). A banner on a port whose service is `unknown` is only looked at by the built-in name patterns, as before.
+- A `220` greeting counts as SMTP when it contains `smtp` or the port is 25, 465 or 587, and as FTP otherwise, so an SMTP server on another port can be read with the FTP file.
+- A recognition counts only when the fingerprint gives a CPE vendor and product and the version starts with digits. The version is cut to its leading digits and dots (`8.9p1` becomes `8.9`). POP3 and page titles recognise few products with a version, so most findings come from SSH, `Server` headers, FTP, SMTP and MySQL.
+- Where Recog and the built-in patterns agree on vendor, product and version, one entry is used. Where they name the vendor differently, both are looked up, and a CVE reached both ways on one port is reported once.
+
+Recognising products compiles the fingerprint patterns the first time they are needed in a run. This was measured at about 66 MB in the worst case. The patterns are released when the run ends, but macOS may keep showing that memory as used by the daemon afterwards.
+
+Includes fingerprints from Rapid7 Recog (BSD-2-clause), see `crates/assess/recog/LICENSE`.
 
 **No exploits, no logins.** netsec ships no exploit code and performs no logins. Default-credential risk is detected from existing probe data only. Trying credentials against a device is not built in: it is a documented plugin point that BACKLOG can supply for an engagement, and nothing in this repository does it.
 
