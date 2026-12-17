@@ -158,11 +158,12 @@ public final class AssessModel {
     private static func order(_ a: AssessFinding, _ b: AssessFinding) -> Bool {
         if a.severity != b.severity { return a.severity > b.severity }
         if a.kev != b.kev { return a.kev }
+        if (a.epss ?? 0) != (b.epss ?? 0) { return (a.epss ?? 0) > (b.epss ?? 0) }
         if a.deviceIp != b.deviceIp { return a.deviceIp.localizedStandardCompare(b.deviceIp) == .orderedAscending }
         return a.title < b.title
     }
 
-    /// Confirmed and Likely, highest severity first, known-exploited first within a severity.
+    /// Confirmed and Likely, highest severity first, known-exploited first, then by EPSS, within a severity.
     public var confirmedAndLikely: [AssessFinding] {
         listed.filter { $0.confidence != .potential }.sorted(by: Self.order)
     }

@@ -121,11 +121,14 @@ struct ProtocolTests {
         }
         #expect(f.items[0].cveId == "CVE-2021-41773" && f.items[0].kev && f.items[0].confidence == .likely)
         #expect(f.items[0].key == "192.168.1.40|80|cve|CVE-2021-41773")
+        #expect(f.items[0].epss == 0.94 && f.items[0].epssPercentile == 0.99)
+        #expect(f.items[0].epssLabel == "EPSS 94.0%")
         guard case .cveDbStatus(let c) = try ServerMessage.decode(try fixture("server_cve_db_status.json")) else {
             Issue.record("cve"); return
         }
         #expect(c.cves == 241000 && c.updating && c.progress == "NVD 2000/9000")
         #expect(c.progressDone == 2000 && c.progressTotal == 9000 && c.etaSecs == 25)
+        #expect(c.epss == 238000 && c.epssLastMs == 1765700200000 && c.epssError == "EPSS file unreachable")
         guard case .report(let r) = try ServerMessage.decode(try fixture("server_report.json")) else {
             Issue.record("report"); return
         }
@@ -133,6 +136,10 @@ struct ProtocolTests {
         // An older daemon's reply without the optional fields still decodes.
         let min = Data(#"{"type":"findings","engagement_id":"e","items":[{"check_id":"x","severity":"low","title":"t","device_ip":"10.0.0.2"}]}"#.utf8)
         guard case .assessFindings(let m) = try ServerMessage.decode(min) else { Issue.record("min"); return }
+        #expect(m.items[0].epss == nil && m.items[0].epssPercentile == nil && m.items[0].epssLabel == nil)
+        let oldDb = Data(#"{"type":"cve_db_status","cves":5,"kev":1,"updating":false}"#.utf8)
+        guard case .cveDbStatus(let od) = try ServerMessage.decode(oldDb) else { Issue.record("old db"); return }
+        #expect(od.epss == 0 && od.epssLastMs == nil && od.epssError == nil)
         #expect(m.items[0].confidence == .potential && m.items[0].key == "10.0.0.2|0|check|x")
 
         let eid = "0b9f3a52-6c1e-4f0e-9a39-2f4f5d6a7c11"

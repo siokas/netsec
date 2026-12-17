@@ -200,6 +200,10 @@ struct AssessView: View {
                 }
                 LabeledContent("Vulnerabilities", value: db.cves.formatted())
                 LabeledContent("Known exploited (CISA KEV)", value: db.kev.formatted())
+                LabeledContent("EPSS scores", value: db.epss == 0 ? "Not loaded" : db.epss.formatted())
+                if let error = db.epssError {
+                    Text("EPSS update failed: \(error)").font(.caption).foregroundStyle(.secondary)
+                }
                 LabeledContent("Last updated") {
                     if let ms = db.nvdLastMs { Text(Date(ms: ms), format: .dateTime) } else { Text("Never") }
                 }
@@ -357,6 +361,10 @@ struct FindingRow: View {
                             .foregroundStyle(.red)
                             .help("Listed in CISA’s Known Exploited Vulnerabilities catalogue")
                     }
+                    if let label = finding.epssLabel {
+                        Text(label).monospacedDigit()
+                            .help("Probability of exploitation in the next 30 days (EPSS, FIRST.org)")
+                    }
                     Label(finding.confidence.label, systemImage: finding.confidence.symbol)
                         .help(finding.confidence.help)
                 }
@@ -397,6 +405,7 @@ struct FindingInspector: View {
                     if let s = f.cvss { LabeledContent("CVSS", value: String(format: "%.1f", s)) }
                     LabeledContent("Confidence", value: f.confidence.label)
                     if f.kev { LabeledContent("Known exploited", value: "Yes") }
+                    if let detail = f.epssDetail { LabeledContent("EPSS", value: detail) }
                     if !f.sources.isEmpty { LabeledContent("Sources", value: f.sources.joined(separator: ", ")) }
                     LabeledContent("First seen", value: Date(ms: f.firstSeenMs), format: .dateTime)
                     LabeledContent("Last seen", value: Date(ms: f.lastSeenMs), format: .dateTime)

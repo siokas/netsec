@@ -6,9 +6,10 @@ import Testing
 @testable import NetsecKit
 
 private func finding(_ ip: String, _ title: String, _ sev: Severity, _ conf: AssessConfidence,
-                     kev: Bool = false, cve: String? = nil, state: String = "open") -> AssessFinding {
+                     kev: Bool = false, cve: String? = nil, state: String = "open",
+                     epss: Float? = nil) -> AssessFinding {
     AssessFinding(checkId: "cve.match", port: 80, severity: sev, title: title, deviceIp: ip, cveId: cve,
-                  kev: kev, confidence: conf, state: state)
+                  kev: kev, epss: epss, confidence: conf, state: state)
 }
 
 private func engagement(_ id: String = "e1", state: EngagementState = .active) -> Engagement {
@@ -72,6 +73,32 @@ struct AssessModelTests {
         ])))
         #expect(h.model.confirmedAndLikely.map(\.title) == ["C", "D", "B"])
         #expect(h.model.potential.map(\.title) == ["A"])
+    }
+
+    @Test func epssLabelUsesOneDecimal() {
+        #expect(finding("10.0.0.2", "A", .low, .likely, epss: 0.94358).epssLabel == "EPSS 94.4%")
+        #expect(finding("10.0.0.2", "A", .low, .likely).epssLabel == nil)
+    }
+
+    @Test func epssDetailUsesFixedFormat() {
+        var f = finding("10.0.0.2", "A", .low, .likely, epss: 0.94358)
+        #expect(f.epssDetail == "94.4%")
+        f.epssPercentile = 0.99957
+        #expect(f.epssDetail == "94.4% (99.9th percentile)")
+        #expect(finding("10.0.0.2", "A", .low, .likely).epssDetail == nil)
+    }
+
+    @Test func epssOrdersWithinSeverityAndKev() {
+        let h = Harness()
+        h.model.apply(.assessFindings(AssessFindings(id: nil, engagementId: "e1", items: [
+            finding("10.0.0.9", "none", .high, .likely),
+            finding("10.0.0.8", "low", .high, .likely, epss: 0.1),
+            finding("10.0.0.7", "high", .high, .likely, epss: 0.8),
+            finding("10.0.0.3", "tie-b", .high, .likely, epss: 0.5),
+            finding("10.0.0.2", "tie-a", .high, .likely, epss: 0.5),
+            finding("10.0.0.1", "kev", .high, .likely, kev: true),
+        ])))
+        #expect(h.model.confirmedAndLikely.map(\.title) == ["kev", "high", "tie-a", "tie-b", "low", "none"])
     }
 
     @Test func engagementsReplyReplacesAndDropsStaleSelection() {

@@ -1013,6 +1013,9 @@ public struct AssessFinding: Codable, Sendable, Hashable, Identifiable {
     public var cveId: String?
     public var cvss: Float?
     public var kev: Bool
+    /// EPSS probability of exploitation in the next 30 days, 0 to 1.
+    public var epss: Float?
+    public var epssPercentile: Float?
     public var confidence: AssessConfidence
     /// "open", "acknowledged" or "resolved".
     public var state: String
@@ -1022,11 +1025,13 @@ public struct AssessFinding: Codable, Sendable, Hashable, Identifiable {
 
     public init(checkId: String, port: UInt16? = nil, severity: Severity, title: String, evidence: String = "",
                 remediation: String = "", deviceIp: String, deviceMac: String = "", cveId: String? = nil,
-                cvss: Float? = nil, kev: Bool = false, confidence: AssessConfidence, state: String = "open",
+                cvss: Float? = nil, kev: Bool = false, epss: Float? = nil, epssPercentile: Float? = nil,
+                confidence: AssessConfidence, state: String = "open",
                 firstSeenMs: Int64 = 0, lastSeenMs: Int64 = 0, sources: [String] = []) {
         self.checkId = checkId; self.port = port; self.severity = severity; self.title = title
         self.evidence = evidence; self.remediation = remediation; self.deviceIp = deviceIp
         self.deviceMac = deviceMac; self.cveId = cveId; self.cvss = cvss; self.kev = kev
+        self.epss = epss; self.epssPercentile = epssPercentile
         self.confidence = confidence; self.state = state; self.firstSeenMs = firstSeenMs
         self.lastSeenMs = lastSeenMs; self.sources = sources
     }
@@ -1044,6 +1049,8 @@ public struct AssessFinding: Codable, Sendable, Hashable, Identifiable {
         cveId = try c.decodeIfPresent(String.self, forKey: .cveId)
         cvss = try c.decodeIfPresent(Float.self, forKey: .cvss)
         kev = try c.decodeIfPresent(Bool.self, forKey: .kev) ?? false
+        epss = try c.decodeIfPresent(Float.self, forKey: .epss)
+        epssPercentile = try c.decodeIfPresent(Float.self, forKey: .epssPercentile)
         confidence = try c.decodeIfPresent(AssessConfidence.self, forKey: .confidence) ?? .potential
         state = try c.decodeIfPresent(String.self, forKey: .state) ?? "open"
         firstSeenMs = try c.decodeIfPresent(Int64.self, forKey: .firstSeenMs) ?? 0
@@ -1060,6 +1067,26 @@ public struct AssessFinding: Codable, Sendable, Hashable, Identifiable {
 
     public var id: String { key }
     public var isAcknowledged: Bool { state == "acknowledged" }
+
+    private static let posix = Locale(identifier: "en_US_POSIX")
+
+    /// "EPSS 94.4%", the same text as the report; nil without a score.
+    public var epssLabel: String? {
+        guard let epss else { return nil }
+        return "EPSS " + String(format: "%.1f%%", locale: Self.posix, Double(epss) * 100)
+    }
+
+    /// "94.4% (99.9th percentile)" for the detail row; nil without a score. The percentile is
+    /// cut, not rounded, to one decimal so that a score just below the top never reads 100.0th.
+    public var epssDetail: String? {
+        guard let epss else { return nil }
+        var text = String(format: "%.1f%%", locale: Self.posix, Double(epss) * 100)
+        if let p = epssPercentile {
+            let tenths = Int((Double(p) * 100_000).rounded()) / 100
+            text += String(format: " (%d.%dth percentile)", locale: Self.posix, tenths / 10, tenths % 10)
+        }
+        return text
+    }
 }
 
 public struct EngagementsReply: Codable, Sendable { public var id: UInt64?; public var items: [Engagement] }
@@ -1091,6 +1118,11 @@ public struct CveDbStatus: Codable, Sendable, Hashable {
     public var kev: UInt64
     public var nvdLastMs: Int64?
     public var kevLastMs: Int64?
+    /// Number of EPSS scores loaded (0 when the daemon sends none).
+    public var epss: UInt64
+    public var epssLastMs: Int64?
+    /// Why the last EPSS download failed, when it did.
+    public var epssError: String?
     public var updating: Bool
     public var progress: String?
     /// NVD records fetched / expected so far in the running update.
@@ -1100,11 +1132,29 @@ public struct CveDbStatus: Codable, Sendable, Hashable {
     public var etaSecs: UInt64?
 
     public init(id: UInt64? = nil, cves: UInt64, kev: UInt64, nvdLastMs: Int64? = nil, kevLastMs: Int64? = nil,
-                updating: Bool = false, progress: String? = nil,
+                epss: UInt64 = 0, epssLastMs: Int64? = nil, epssError: String? = nil, updating: Bool = false, progress: String? = nil,
                 progressDone: UInt64? = nil, progressTotal: UInt64? = nil, etaSecs: UInt64? = nil) {
         self.id = id; self.cves = cves; self.kev = kev; self.nvdLastMs = nvdLastMs
         self.kevLastMs = kevLastMs; self.updating = updating; self.progress = progress
         self.progressDone = progressDone; self.progressTotal = progressTotal; self.etaSecs = etaSecs
+        self.epss = epss; self.epssLastMs = epssLastMs; self.epssError = epssError
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UInt64.self, forKey: .id)
+        cves = try c.decode(UInt64.self, forKey: .cves)
+        kev = try c.decode(UInt64.self, forKey: .kev)
+        nvdLastMs = try c.decodeIfPresent(Int64.self, forKey: .nvdLastMs)
+        kevLastMs = try c.decodeIfPresent(Int64.self, forKey: .kevLastMs)
+        epss = try c.decodeIfPresent(UInt64.self, forKey: .epss) ?? 0
+        epssLastMs = try c.decodeIfPresent(Int64.self, forKey: .epssLastMs)
+        epssError = try c.decodeIfPresent(String.self, forKey: .epssError)
+        updating = try c.decode(Bool.self, forKey: .updating)
+        progress = try c.decodeIfPresent(String.self, forKey: .progress)
+        progressDone = try c.decodeIfPresent(UInt64.self, forKey: .progressDone)
+        progressTotal = try c.decodeIfPresent(UInt64.self, forKey: .progressTotal)
+        etaSecs = try c.decodeIfPresent(UInt64.self, forKey: .etaSecs)
     }
 }
 public struct ReportReply: Codable, Sendable { public var id: UInt64?; public var html: String }
