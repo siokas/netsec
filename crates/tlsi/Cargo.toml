@@ -1,0 +1,21 @@
+[package]
+name = "netsec-tlsi"
+description = "TLS inspection: local CA and per-host leaf certificates"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+rcgen.workspace = true
+rustls.workspace = true
+thiserror.workspace = true
+sha2.workspace = true
+lru.workspace = true
+
+[dev-dependencies]
+x509-parser.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true
