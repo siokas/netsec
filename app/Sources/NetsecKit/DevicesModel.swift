@@ -204,6 +204,14 @@ public enum NetworkChoice {
         return networks.first(where: \.attached) ?? networks.first
     }
 
+    /// The network to switch to when the one on screen is not attached (a
+    /// remembered network this Mac has left): the first attached network.
+    /// `nil` means keep the current choice.
+    public static func follow(current: ScanNetwork?, in networks: [ScanNetwork]) -> ScanNetwork? {
+        if current?.attached == true { return nil }
+        return networks.first(where: \.attached)
+    }
+
     /// Whether a scan target (a CIDR) lies inside this network, so a running
     /// scan can be shown on the right page.
     public static func contains(_ network: ScanNetwork, target: String) -> Bool {

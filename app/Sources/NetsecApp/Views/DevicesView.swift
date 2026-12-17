@@ -99,6 +99,9 @@ struct DevicesView: View {
             store.loadDevices(network: n.key)
         }
         .onChange(of: network?.key) { old, new in adopt(old: old, new: new) }
+        // Open on, and move to, the network this Mac is on now. A remembered
+        // network picked from the menu stays until the attached one changes.
+        .onChange(of: store.networks.filter(\.attached).map(\.key), initial: true) { followAttached() }
         .onChange(of: router.scanRequest) { takeScanRequest() }
         .onChange(of: store.lastFinished?.scan.scanId) { finished() }
         .onAppear { takeScanRequest() }
@@ -456,6 +459,12 @@ struct DevicesView: View {
             confirmedRaw = NetworkChoice.joinConfirmed(s)
         }
         savedNetwork = new
+    }
+
+    private func followAttached() {
+        if let n = NetworkChoice.follow(current: network, in: store.networks) {
+            savedNetwork = n.key
+        }
     }
 
     private func takeScanRequest() {

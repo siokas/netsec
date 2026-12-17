@@ -263,6 +263,18 @@ struct DevicesModelTests {
         #expect(NetworkChoice.resolve(saved: "x", in: []) == nil)
     }
 
+    @Test("A remembered network this Mac left gives way to the network it is attached to now")
+    func followAttached() {
+        let office = net("192.168.1.0/24@aa:bb:cc:dd:ee:ff", cidr: "192.168.1.0/24", attached: false, scanned: true)
+        let client = net("10.20.0.0/22@en0", cidr: "10.20.0.0/22")
+        #expect(NetworkChoice.follow(current: office, in: [office, client])?.key == client.key)
+        #expect(NetworkChoice.follow(current: nil, in: [office, client])?.key == client.key)
+        // Already on an attached network, or nothing attached: no change.
+        #expect(NetworkChoice.follow(current: client, in: [office, client]) == nil)
+        #expect(NetworkChoice.follow(current: office, in: [office]) == nil)
+        #expect(NetworkChoice.follow(current: nil, in: []) == nil)
+    }
+
     @Test func confirmedSetRoundTrips() {
         let set: Set<String> = ["192.168.1.0/24@aa:bb:cc:dd:ee:ff", "10.0.0.0/24@en0"]
         let joined = NetworkChoice.joinConfirmed(set)
