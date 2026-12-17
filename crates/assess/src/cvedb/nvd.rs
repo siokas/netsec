@@ -1,5 +1,6 @@
 //! NVD CVE API 2.0 parsing and the incremental update driver.
 
+use super::epss;
 use super::kev;
 use super::{CpeRange, CveRow, CveStore};
 use crate::error::AssessError;
@@ -28,16 +29,22 @@ pub struct NvdPage {
 pub enum UpdateProgress {
     NvdPage { done: u64, total: u64 },
     Kev,
+    Epss,
     Done,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct UpdateSummary {
     pub added: u64,
     pub updated: u64,
     pub kev: u64,
     pub nvd_ts_ms: i64,
     pub kev_ts_ms: i64,
+    /// Scores stored, or `None` when the EPSS step failed (see `epss_error`).
+    pub epss: Option<u64>,
+    pub epss_ts_ms: Option<i64>,
+    /// Why the EPSS step failed. It never fails the update; the old scores stay.
+    pub epss_error: Option<String>,
 }
 
 // ---- wire format ----
@@ -353,6 +360,8 @@ fn http_err(e: reqwest::Error) -> AssessError {
 /// Source of feed bodies; the real one is HTTP, tests supply canned strings.
 pub(crate) trait Fetch {
     async fn get(&self, url: &str, query: &[(&str, String)]) -> Result<String, AssessError>;
+    /// The whole body, failing once more than `max` bytes have arrived.
+    async fn get_bytes(&self, url: &str, max: usize) -> Result<Vec<u8>, AssessError>;
 }
 
 struct HttpFetch<'a> {
@@ -371,6 +380,33 @@ impl Fetch for HttpFetch<'_> {
             let resp = req.send().await.map_err(http_err)?;
             let resp = resp.error_for_status().map_err(http_err)?;
             resp.text().await.map_err(http_err)
+        };
+        tokio::select! {
+            () = self.cancel.cancelled() => Err(AssessError::Cancelled),
+            r = fut => r,
+        }
+    }
+
+    async fn get_bytes(&self, url: &str, max: usize) -> Result<Vec<u8>, AssessError> {
+        // No `apiKey`: that header is for NVD only.
+        let req = self.http.get(url);
+        let fut = async {
+            let mut resp = req
+                .send()
+                .await
+                .map_err(http_err)?
+                .error_for_status()
+                .map_err(http_err)?;
+            let mut body = Vec::new();
+            while let Some(chunk) = resp.chunk().await.map_err(http_err)? {
+                if body.len() + chunk.len() > max {
+                    return Err(AssessError::Http(format!(
+                        "download exceeds the {max} byte limit"
+                    )));
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(body)
         };
         tokio::select! {
             () = self.cancel.cancelled() => Err(AssessError::Cancelled),
@@ -507,6 +543,18 @@ pub(crate) async fn update_with<F: Fetch>(
     let kev_ts_ms = now_ms();
     store.meta_set(META_NVD_TS, &started.to_string())?;
     store.meta_set(META_KEV_TS, &kev_ts_ms.to_string())?;
+    if cancel.is_cancelled() {
+        return Err(AssessError::Cancelled);
+    }
+    progress(UpdateProgress::Epss);
+    let (epss_n, epss_ts_ms, epss_error) = match fetch_epss(store, fetch).await {
+        Ok(n) => (Some(n), Some(now_ms()), None),
+        Err(AssessError::Cancelled) => return Err(AssessError::Cancelled),
+        Err(e) => (None, None, Some(e.to_string())),
+    };
+    if let Some(ts) = epss_ts_ms {
+        store.meta_set(epss::META_EPSS_TS, &ts.to_string())?;
+    }
     progress(UpdateProgress::Done);
     Ok(UpdateSummary {
         added,
@@ -514,7 +562,23 @@ pub(crate) async fn update_with<F: Fetch>(
         kev: kev_n,
         nvd_ts_ms: started,
         kev_ts_ms,
+        epss: epss_n,
+        epss_ts_ms,
+        epss_error,
     })
+}
+
+/// Download, parse and store the EPSS file. Stores nothing, and keeps the old
+/// scores, unless the file parsed and has at least one score.
+async fn fetch_epss<F: Fetch>(store: &mut CveStore, fetch: &F) -> Result<u64, AssessError> {
+    let gz = fetch.get_bytes(epss::EPSS_URL, epss::MAX_GZ).await?;
+    let file = epss::parse(&gz)?;
+    if file.rows.is_empty() {
+        return Err(AssessError::Parse("EPSS file has no scores".into()));
+    }
+    let n = store.set_epss(&file.rows)? as u64;
+    store.meta_set(epss::META_EPSS_INFO, &file.info)?;
+    Ok(n)
 }
 
 #[cfg(test)]
@@ -622,18 +686,154 @@ mod tests {
         assert_eq!(store.meta_get(META_NVD_TS).unwrap().as_deref(), Some("5"));
     }
 
-    struct Canned(std::sync::Mutex<Vec<String>>);
+    struct Canned {
+        pages: std::sync::Mutex<Vec<String>>,
+        bytes: std::sync::Mutex<Option<Result<Vec<u8>, AssessError>>>,
+        urls: std::sync::Mutex<Vec<String>>,
+    }
+    impl Canned {
+        fn new(pages: Vec<String>, bytes: Result<Vec<u8>, AssessError>) -> Self {
+            Canned {
+                pages: std::sync::Mutex::new(pages),
+                bytes: std::sync::Mutex::new(Some(bytes)),
+                urls: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+        /// NVD fixture page and KEV fixture, then the given EPSS answer.
+        fn feeds(bytes: Result<Vec<u8>, AssessError>) -> Self {
+            let kev = include_str!("../../tests/fixtures/kev.json").to_string();
+            Canned::new(vec![fixture().to_string(), kev], bytes)
+        }
+    }
     impl Fetch for Canned {
         async fn get(&self, _: &str, _: &[(&str, String)]) -> Result<String, AssessError> {
-            Ok(self.0.lock().unwrap().remove(0))
+            Ok(self.pages.lock().unwrap().remove(0))
         }
+        async fn get_bytes(&self, url: &str, _: usize) -> Result<Vec<u8>, AssessError> {
+            self.urls.lock().unwrap().push(url.to_string());
+            self.bytes
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap_or_else(|| Err(AssessError::Http("no canned bytes".into())))
+        }
+    }
+
+    fn gz(text: &str) -> Vec<u8> {
+        use std::io::Write;
+        let mut e = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        e.write_all(text.as_bytes()).unwrap();
+        e.finish().unwrap()
+    }
+
+    const EPSS_SAMPLE: &str = "#model_version:v2026.06.15,score_date:2026-12-16T00:00:00+0000\n\
+cve,epss,percentile\nCVE-2021-44228,0.94358,0.99957\nCVE-2014-0160,0.00043,0.08123\n";
+
+    async fn run(store: &mut CveStore, fetch: &Canned) -> Result<UpdateSummary, AssessError> {
+        update_with(
+            store,
+            fetch,
+            None,
+            Duration::ZERO,
+            &|_| {},
+            &CancellationToken::new(),
+        )
+        .await
+    }
+
+    /// Store holding one old score and an old EPSS mark, then an update whose
+    /// EPSS answer is `bytes`. NVD and KEV must succeed and EPSS must not.
+    async fn assert_soft_epss_failure(bytes: Result<Vec<u8>, AssessError>) {
+        let mut store = CveStore::open_in_memory().unwrap();
+        store
+            .set_epss(&[epss::EpssRow {
+                cve_id: "CVE-2021-44228".into(),
+                score: 0.5,
+                percentile: 0.9,
+            }])
+            .unwrap();
+        store.meta_set(epss::META_EPSS_TS, "1").unwrap();
+        let s = run(&mut store, &Canned::feeds(bytes)).await.unwrap();
+        assert_eq!(s.kev, 2);
+        assert_eq!(s.epss, None);
+        assert_eq!(s.epss_ts_ms, None);
+        assert!(s.epss_error.is_some());
+        assert!(store.meta_get(META_NVD_TS).unwrap().is_some());
+        assert!(store.meta_get(META_KEV_TS).unwrap().is_some());
+        assert_eq!(
+            store.meta_get(epss::META_EPSS_TS).unwrap().as_deref(),
+            Some("1")
+        );
+        assert_eq!(
+            store.get("CVE-2021-44228").unwrap().unwrap().epss,
+            Some(0.5)
+        );
+    }
+
+    #[tokio::test]
+    async fn update_loads_epss() {
+        let fetch = Canned::feeds(Ok(gz(EPSS_SAMPLE)));
+        let mut store = CveStore::open_in_memory().unwrap();
+        let seen = std::sync::Mutex::new(Vec::new());
+        let s = update_with(
+            &mut store,
+            &fetch,
+            None,
+            Duration::ZERO,
+            &|p| seen.lock().unwrap().push(format!("{p:?}")),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(s.epss, Some(2));
+        assert_eq!(s.epss_error, None);
+        assert!(s.epss_ts_ms.is_some());
+        assert!(
+            store
+                .meta_get(epss::META_EPSS_INFO)
+                .unwrap()
+                .unwrap()
+                .starts_with("#model_version")
+        );
+        assert!(store.meta_get(epss::META_EPSS_TS).unwrap().is_some());
+        assert!(store.get("CVE-2021-44228").unwrap().unwrap().epss.is_some());
+        assert_eq!(*fetch.urls.lock().unwrap(), [epss::EPSS_URL]);
+        let seen = seen.into_inner().unwrap();
+        let pos = |name: &str| seen.iter().position(|p| p == name).unwrap();
+        assert!(pos("Kev") < pos("Epss") && pos("Epss") < pos("Done"));
+    }
+
+    #[tokio::test]
+    async fn epss_failure_is_soft() {
+        assert_soft_epss_failure(Ok(b"<html>error</html>".to_vec())).await;
+    }
+
+    #[tokio::test]
+    async fn epss_file_without_rows_is_soft_failure() {
+        assert_soft_epss_failure(Ok(gz(
+            "#model_version:v2026.06.15,score_date:2026-12-16T00:00:00+0000\ncve,epss,percentile\n",
+        )))
+        .await;
+    }
+
+    #[tokio::test]
+    async fn epss_fetch_error_is_soft() {
+        assert_soft_epss_failure(Err(AssessError::Http("boom".into()))).await;
+    }
+
+    #[tokio::test]
+    async fn cancel_during_epss_is_cancelled() {
+        let fetch = Canned::feeds(Err(AssessError::Cancelled));
+        let mut store = CveStore::open_in_memory().unwrap();
+        let r = run(&mut store, &fetch).await;
+        assert!(matches!(r, Err(AssessError::Cancelled)));
     }
 
     #[tokio::test]
     async fn failed_page_commits_earlier_pages_but_not_meta() {
         // total claims more results, so a second page is requested.
         let page1 = fixture().replace("\"totalResults\": 3", "\"totalResults\": 4000");
-        let fetch = Canned(std::sync::Mutex::new(vec![page1, "{ broken".to_string()]));
+        let fetch = Canned::new(vec![page1, "{ broken".to_string()], Ok(Vec::new()));
         let mut store = CveStore::open_in_memory().unwrap();
         let r = update_with(
             &mut store,
@@ -654,8 +854,7 @@ mod tests {
 
     #[tokio::test]
     async fn full_success_advances_meta() {
-        let kev = include_str!("../../tests/fixtures/kev.json").to_string();
-        let fetch = Canned(std::sync::Mutex::new(vec![fixture().to_string(), kev]));
+        let fetch = Canned::feeds(Ok(gz(EPSS_SAMPLE)));
         let mut store = CveStore::open_in_memory().unwrap();
         let s = update_with(
             &mut store,

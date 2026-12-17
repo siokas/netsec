@@ -1477,6 +1477,10 @@ impl Actor {
                             u.progress = "KEV".into();
                             u.eta_secs = None;
                         }
+                        UpdateProgress::Epss => {
+                            u.progress = "EPSS".into();
+                            u.eta_secs = None;
+                        }
                         UpdateProgress::Done => {
                             u.progress = "finishing".into();
                             u.eta_secs = None;
@@ -1902,6 +1906,9 @@ mod tests {
                         kev: 0,
                         nvd_ts_ms: 123,
                         kev_ts_ms: 124,
+                        epss: None,
+                        epss_ts_ms: None,
+                        epss_error: None,
                     })
                 })
             })
