@@ -10,7 +10,7 @@
 
 use regex::bytes::{Regex, RegexBuilder};
 use std::collections::BTreeMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock, RwLock};
 
 /// One bundled Recog file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -85,7 +85,8 @@ pub struct LoadStats {
 
 /// First fingerprint in file order whose pattern matches. Never panics.
 pub fn lookup(db: Db, input: &str) -> Option<RecogMatch> {
-    fingerprints(db).iter().find_map(|fp| {
+    let l = loaded(db);
+    l.fps.iter().find_map(|fp| {
         Some(RecogMatch {
             db,
             description: fp.description.clone(),
@@ -194,13 +195,29 @@ struct Loaded {
     fps: Vec<Fingerprint>,
 }
 
-fn fingerprints(db: Db) -> &'static [Fingerprint] {
-    &loaded(db).fps
+type Cell = RwLock<Option<Arc<Loaded>>>;
+static CELLS: [Cell; 8] = [const { RwLock::new(None) }; 8];
+
+/// The parsed file, built on first use. The caller's `Arc` keeps it alive across a `release`.
+fn loaded(db: Db) -> Arc<Loaded> {
+    let cell = &CELLS[db.slot()];
+    if let Some(l) = cell.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        return Arc::clone(l);
+    }
+    let mut w = cell.write().unwrap_or_else(|e| e.into_inner());
+    Arc::clone(w.get_or_insert_with(|| Arc::new(load(db))))
 }
 
-fn loaded(db: Db) -> &'static Loaded {
-    static CELLS: [OnceLock<Loaded>; 8] = [const { OnceLock::new() }; 8];
-    CELLS[db.slot()].get_or_init(|| load(db))
+/// Drops everything this module built lazily: the parsed files and their compiled patterns,
+/// for every `Db`. A full run that reaches every pattern holds about 66 MB (measured, release,
+/// worst case); the assessment run calls this when it ends. The next `lookup` or `stats`
+/// rebuilds what it needs (about 44 ms for all eight files). Safe to call at any time and from
+/// any thread: a lookup already in progress finishes on the data it holds, and calling it
+/// before first use or twice is a no-op.
+pub fn release() {
+    for cell in &CELLS {
+        *cell.write().unwrap_or_else(|e| e.into_inner()) = None;
+    }
 }
 
 fn load(db: Db) -> Loaded {
@@ -341,7 +358,7 @@ mod tests {
         let mut failures = Vec::new();
         for db in Db::ALL {
             let doc = roxmltree::Document::parse(db.xml()).unwrap();
-            let loaded = fingerprints(db);
+            let loaded = &loaded(db).fps;
             let elements = doc
                 .descendants()
                 .filter(|n| n.has_tag_name("fingerprint"))
@@ -404,6 +421,24 @@ mod tests {
     }
 
     #[test]
+    fn release_then_lookup_still_matches() {
+        let before = lookup(Db::SshBanners, "OpenSSH_8.9p1 Ubuntu-3ubuntu0.1").unwrap();
+        release();
+        release();
+        let after = lookup(Db::SshBanners, "OpenSSH_8.9p1 Ubuntu-3ubuntu0.1").unwrap();
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn release_before_first_use_is_noop() {
+        // Nothing may have been built for this file, or may have been, depending on test order;
+        // either way release must not panic and lookups must still work.
+        release();
+        release();
+        assert!(stats(Db::PopBanners).total > 0);
+    }
+
+    #[test]
     fn hostile_input_does_not_match_or_panic() {
         assert!(lookup(Db::SshBanners, "").is_none());
         let _ = lookup(Db::HttpServers, &"A".repeat(1 << 20));
@@ -444,5 +479,18 @@ mod tests {
     #[ignore]
     fn first_use_worst_case() {
         time_first_lookups(["x"; 8]);
+        eprintln!("RSS before release: {}", rss());
+        release();
+        eprintln!("RSS after release: {}", rss());
+    }
+
+    /// Resident set size of this process, from `ps`.
+    fn rss() -> String {
+        let out = std::process::Command::new("ps")
+            .args(["-o", "rss=", "-p", &std::process::id().to_string()])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+        format!("{out} KB")
     }
 }
