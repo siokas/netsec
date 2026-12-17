@@ -2,7 +2,7 @@
 //! inventory. It is the union of the Recog fingerprints and the older alias path (the 16
 //! `ALIASES`), so a finding that was produced before Recog still is. It sends nothing.
 
-use super::{Db, lookup};
+use super::{Db, RecogMatch, lookup};
 use crate::checks::split_product_version;
 use crate::cvedb::r#match::normalize;
 use netsec_proto::v1::PortDetail;
@@ -30,13 +30,14 @@ pub struct Recognised {
     /// The Recog description; `None` on the alias path.
     pub fingerprint: Option<String>,
     pub db: Option<Db>,
-    /// The text that was matched.
+    /// The text as stored (or as received live), not the bracketed form tried for FTP and SMTP.
     pub input: String,
 }
 
 /// `("openbsd", "openssh")` from `cpe:/a:openbsd:openssh:8.9p1` or
-/// `cpe:2.3:a:openbsd:openssh:8.9p1:*:...`. `None` when vendor or product is missing, empty or
-/// still holds an unfilled `{placeholder}`.
+/// `cpe:2.3:a:openbsd:openssh:8.9p1:*:...`. `None` when vendor or product is missing, empty,
+/// `*` or `-`, or still holds an unfilled `{placeholder}`, and for the 2.3 form when the part is
+/// not `a`, `o` or `h`.
 pub(crate) fn cpe_vendor_product(cpe: &str) -> Option<(String, String)> {
     let mut parts = cpe.split(':');
     if parts.next()? != "cpe" {
@@ -45,13 +46,15 @@ pub(crate) fn cpe_vendor_product(cpe: &str) -> Option<(String, String)> {
     let form = parts.next()?;
     // 2.2 URI form: `cpe:/a:vendor:product`; 2.3 formatted string: `cpe:2.3:a:vendor:product`.
     if form == "2.3" {
-        parts.next()?;
+        if !matches!(parts.next()?, "a" | "o" | "h") {
+            return None;
+        }
     } else if !form.starts_with('/') {
         return None;
     }
     let vendor = parts.next()?;
     let product = parts.next()?;
-    let ok = |s: &str| !s.is_empty() && !s.contains(['{', '}']);
+    let ok = |s: &str| !s.is_empty() && s != "*" && s != "-" && !s.contains(['{', '}']);
     (ok(vendor) && ok(product)).then(|| (vendor.to_ascii_lowercase(), product.to_ascii_lowercase()))
 }
 
@@ -111,9 +114,9 @@ fn prepared(port: &PortDetail, evidence: Evidence, text: &str) -> Vec<(Db, Strin
     }
 }
 
-/// The Recog inputs for a port: file, kind of evidence, text. Only forms the scanner really
-/// stores are fed to Recog (see `.superpowers/sdd/.../task-9-evidence-rows.md`).
-fn inputs(port: &PortDetail) -> Vec<(Db, Evidence, String)> {
+/// The Recog inputs for a port: file, kind of evidence, text tried, text as stored. Only forms
+/// the scanner really stores are fed to Recog (see `.superpowers/sdd/.../task-9-evidence-rows.md`).
+fn inputs(port: &PortDetail) -> Vec<(Db, Evidence, String, String)> {
     let mut out = Vec::new();
     let version = port.version.as_deref().filter(|v| !v.is_empty());
     let http = port.http.as_ref();
@@ -123,8 +126,9 @@ fn inputs(port: &PortDetail) -> Vec<(Db, Evidence, String)> {
         (Evidence::Title, http.and_then(|h| h.title.as_deref())),
     ];
     for (ev, text) in stored {
-        for (db, t) in prepared(port, ev, text.unwrap_or_default()) {
-            out.push((db, ev, t));
+        let text = text.unwrap_or_default();
+        for (db, t) in prepared(port, ev, text) {
+            out.push((db, ev, t, text.to_string()));
         }
     }
     out
@@ -135,19 +139,28 @@ fn inputs(port: &PortDetail) -> Vec<(Db, Evidence, String)> {
 pub(crate) fn recognise_live(port: &PortDetail, evidence: Evidence, live: &str) -> Vec<Recognised> {
     prepared(port, evidence, live)
         .into_iter()
-        .filter_map(|(db, t)| from_recog(db, evidence, &t))
+        .filter_map(|(db, t)| from_recog(db, evidence, &t, live))
         .collect()
 }
 
-fn from_recog(db: Db, evidence: Evidence, input: &str) -> Option<Recognised> {
-    let m = lookup(db, input)?;
+/// `tried` is the text fed to Recog, `stored` the text kept as `input` for the evidence.
+fn from_recog(db: Db, evidence: Evidence, tried: &str, stored: &str) -> Option<Recognised> {
+    from_match(lookup(db, tried)?, evidence, stored)
+}
+
+fn from_match(m: RecogMatch, evidence: Evidence, input: &str) -> Option<Recognised> {
+    let db = m.db;
     let (vendor, product) = cpe_vendor_product(m.params.get("service.cpe23")?)?;
     let version = digits_and_dots(m.params.get("service.version")?)?;
+    let mut display = display_name(
+        m.params.get("service.vendor").map(String::as_str),
+        m.params.get("service.product").map(String::as_str),
+    );
+    if display.is_empty() {
+        display = product.clone();
+    }
     Some(Recognised {
-        display: display_name(
-            m.params.get("service.vendor").map(String::as_str),
-            m.params.get("service.product").map(String::as_str),
-        ),
+        display,
         vendor,
         product,
         version,
@@ -181,7 +194,7 @@ pub fn recognise(port: &PortDetail) -> Vec<Recognised> {
     let found = from_alias(port).into_iter().chain(
         inputs(port)
             .into_iter()
-            .filter_map(|(db, ev, text)| from_recog(db, ev, &text)),
+            .filter_map(|(db, ev, tried, stored)| from_recog(db, ev, &tried, &stored)),
     );
     for r in found {
         let dup = out
@@ -238,6 +251,55 @@ mod tests {
         assert_eq!(cpe_vendor_product("garbage"), None);
         assert_eq!(cpe_vendor_product("cpe:/a:{service.vendor}:x:1"), None);
         assert_eq!(cpe_vendor_product(""), None);
+        // 2.3 form: the part must be a, o or h.
+        assert_eq!(
+            cpe_vendor_product("cpe:2.3:o:linux:linux_kernel:5.4"),
+            Some(("linux".into(), "linux_kernel".into()))
+        );
+        assert_eq!(
+            cpe_vendor_product("cpe:2.3:h:cisco:rv320:-"),
+            Some(("cisco".into(), "rv320".into()))
+        );
+        assert_eq!(cpe_vendor_product("cpe:2.3:x:nginx:nginx:1"), None);
+        assert_eq!(cpe_vendor_product("cpe:2.3:*:nginx:nginx:1"), None);
+        // `*` and `-` are not a vendor or product, in either form.
+        assert_eq!(cpe_vendor_product("cpe:2.3:a:*:nginx:1"), None);
+        assert_eq!(cpe_vendor_product("cpe:2.3:a:nginx:-:1"), None);
+        assert_eq!(cpe_vendor_product("cpe:/a:-:openssh:1"), None);
+        assert_eq!(cpe_vendor_product("cpe:/a:openbsd:*:1"), None);
+    }
+
+    #[test]
+    fn empty_display_falls_back_to_the_cpe_product() {
+        let m = RecogMatch {
+            db: crate::recog::Db::HttpServers,
+            description: "Nameless".into(),
+            params: [
+                (
+                    "service.cpe23".to_string(),
+                    "cpe:/a:acme:widget:5.6".to_string(),
+                ),
+                ("service.version".to_string(), "5.6".to_string()),
+            ]
+            .into_iter()
+            .collect(),
+        };
+        let r = from_match(m, Evidence::Server, "widget 5.6").unwrap();
+        assert_eq!(r.display, "widget");
+    }
+
+    #[test]
+    fn bracket_matched_banner_quotes_the_stored_text() {
+        let r = recognise(&with_version("ftp", "vsFTPd 3.0.5"));
+        let x = r
+            .iter()
+            .find(|x| x.db == Some(crate::recog::Db::FtpBanners))
+            .unwrap_or_else(|| panic!("{r:?}"));
+        assert_eq!(
+            (x.vendor.as_str(), x.version.as_str()),
+            ("vsftpd_project", "3.0.5")
+        );
+        assert_eq!(x.input, "vsFTPd 3.0.5");
     }
 
     /// Anti-goal: nothing recognised today is lost. One port per ALIASES entry.

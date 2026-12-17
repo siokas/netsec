@@ -141,8 +141,11 @@ impl Fingerprint {
     fn regex(&self) -> Option<&Regex> {
         self.re
             .get_or_init(|| {
+                // The lazy-DFA cache is bounded per pattern; past it the regex crate falls back
+                // to a slower engine with the same results.
                 RegexBuilder::new(&self.full_pattern)
                     .unicode(false)
+                    .dfa_size_limit(256 * 1024)
                     .build()
                     .ok()
             })
@@ -151,21 +154,28 @@ impl Fingerprint {
 
     fn extract(&self, input: &str) -> Option<BTreeMap<String, String>> {
         let caps = self.regex()?.captures(input.as_bytes())?;
-        let mut raw: BTreeMap<String, String> = BTreeMap::new();
+        // name -> (value, whether it is the fingerprint's literal `value`)
+        let mut raw: BTreeMap<String, (String, bool)> = BTreeMap::new();
         for p in &self.params {
             let value = match &p.source {
-                Source::Literal(v) => Some(v.clone()),
+                Source::Literal(v) => Some((v.clone(), true)),
                 Source::Group(n) => caps
                     .get(*n)
-                    .map(|m| String::from_utf8_lossy(m.as_bytes()).into_owned()),
+                    .map(|m| (String::from_utf8_lossy(m.as_bytes()).into_owned(), false)),
             };
             if let Some(v) = value {
                 raw.insert(p.name.clone(), v);
             }
         }
         let mut out = BTreeMap::new();
-        for (name, value) in &raw {
-            if let Some(v) = interpolate(value, &raw) {
+        for (name, (value, literal)) in &raw {
+            // Text captured from the device is data: returned as it is, never interpolated.
+            let v = if *literal {
+                interpolate(value, &raw)
+            } else {
+                Some(value.clone())
+            };
+            if let Some(v) = v {
                 out.insert(name.clone(), v);
             }
         }
@@ -173,9 +183,11 @@ impl Fingerprint {
     }
 }
 
-/// Replace each `{name}` by that param's value; `None` if one has no value. One pass, so a
-/// substituted value is never expanded again.
-fn interpolate(value: &str, params: &BTreeMap<String, String>) -> Option<String> {
+/// Replace each `{name}` in a literal value by that param's value. `None` when a placeholder
+/// stays unfilled: the param is missing, or is itself a literal that still holds a placeholder
+/// (a chain such as `x="{y}"`, `y="{z}"`). One pass, so a substituted value is never expanded
+/// again; a captured value is inserted as it is.
+fn interpolate(value: &str, params: &BTreeMap<String, (String, bool)>) -> Option<String> {
     let mut out = String::with_capacity(value.len());
     let mut rest = value;
     while let Some(open) = rest.find('{') {
@@ -183,11 +195,20 @@ fn interpolate(value: &str, params: &BTreeMap<String, String>) -> Option<String>
             break;
         };
         out.push_str(&rest[..open]);
-        out.push_str(params.get(&rest[open + 1..open + len])?);
+        let (v, literal) = params.get(&rest[open + 1..open + len])?;
+        if *literal && has_placeholder(v) {
+            return None;
+        }
+        out.push_str(v);
         rest = &rest[open + len + 1..];
     }
     out.push_str(rest);
     Some(out)
+}
+
+/// Whether `s` holds a `{...}` placeholder.
+fn has_placeholder(s: &str) -> bool {
+    s.find('{').is_some_and(|open| s[open..].contains('}'))
 }
 
 struct Loaded {
@@ -223,10 +244,15 @@ pub fn release() {
 }
 
 fn load(db: Db) -> Loaded {
-    let doc = match roxmltree::Document::parse(db.xml()) {
+    load_xml(db.name(), db.xml())
+}
+
+/// `load` on the text of one Recog file; `name` is only for the log.
+fn load_xml(name: &str, xml: &str) -> Loaded {
+    let doc = match roxmltree::Document::parse(xml) {
         Ok(d) => d,
         Err(e) => {
-            tracing::error!(file = db.name(), error = %e, "Recog file does not parse, treated as empty");
+            tracing::error!(file = name, error = %e, "Recog file does not parse, treated as empty");
             return Loaded {
                 total: 0,
                 unusable_flags: Vec::new(),
@@ -438,6 +464,45 @@ mod tests {
         release();
         release();
         assert!(stats(Db::PopBanners).total > 0);
+    }
+
+    fn one(xml_fingerprint: &str) -> Loaded {
+        load_xml(
+            "test",
+            &format!("<fingerprints matches=\"x\">{xml_fingerprint}</fingerprints>"),
+        )
+    }
+
+    #[test]
+    fn captured_values_are_never_interpolated() {
+        let l = one(
+            r#"<fingerprint pattern="^Foo (\S+)$"><description>Foo</description>
+            <param pos="1" name="service.version"/>
+            <param pos="0" name="service.cpe23" value="cpe:/a:foo:foo:{service.version}"/>
+            <param pos="0" name="service.vendor" value="Foo"/>
+            </fingerprint>"#,
+        );
+        let p = l.fps[0].extract("Foo {service.vendor}").unwrap();
+        assert_eq!(p["service.version"], "{service.vendor}");
+        assert_eq!(p["service.cpe23"], "cpe:/a:foo:foo:{service.vendor}");
+        assert_eq!(p["service.vendor"], "Foo");
+    }
+
+    #[test]
+    fn unfilled_placeholders_drop_the_value_also_through_a_chain() {
+        let l = one(
+            r#"<fingerprint pattern="^Bar$"><description>Bar</description>
+            <param pos="0" name="x" value="a-{y}"/>
+            <param pos="0" name="y" value="{z}"/>
+            <param pos="0" name="w" value="w-{missing}"/>
+            <param pos="0" name="k" value="kept"/>
+            </fingerprint>"#,
+        );
+        let p = l.fps[0].extract("Bar").unwrap();
+        assert!(!p.contains_key("x"), "{p:?}");
+        assert!(!p.contains_key("y"), "{p:?}");
+        assert!(!p.contains_key("w"), "{p:?}");
+        assert_eq!(p["k"], "kept");
     }
 
     #[test]
