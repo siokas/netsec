@@ -13,6 +13,52 @@ public enum TrustState: Sendable, Hashable {
     case trusted, notTrusted, unknown
 }
 
+/// How the trust settings of one domain (user or admin) treat the CA for SSL.
+public enum SslSetting: Sendable, Hashable { case none, trustRoot, deny }
+
+/// One entry of a trust-settings list, reduced to what the decision needs.
+public struct TrustSettingEntry: Sendable, Hashable {
+    /// OID of the policy the entry is limited to; nil when it applies to every policy.
+    public var policyOID: String?
+    /// The entry is limited by an application, a policy string or a key usage: not full trust.
+    public var constrained: Bool
+    /// `SecTrustSettingsResult` raw value; nil means the default, trust as root.
+    public var result: UInt32?
+    public init(policyOID: String? = nil, constrained: Bool = false, result: UInt32? = nil) {
+        self.policyOID = policyOID; self.constrained = constrained; self.result = result
+    }
+}
+
+/// The pure part of the CA trust check, over inputs the app extracts from Security.framework.
+public enum TrustDecision {
+    public static let sslPolicyOID = "1.2.840.113635.100.1.3"
+
+    /// SSL outcome of one domain's settings. An empty list means "always trust".
+    /// Entries for other policies, and constrained entries, are ignored.
+    public static func sslSetting(_ entries: [TrustSettingEntry]) -> SslSetting {
+        if entries.isEmpty { return .trustRoot }
+        var out = SslSetting.none
+        for e in entries where !e.constrained && (e.policyOID == nil || e.policyOID == sslPolicyOID) {
+            switch e.result ?? 1 {
+            case 1, 2: if out != .deny { out = .trustRoot }
+            case 3: out = .deny
+            default: break
+            }
+        }
+        return out
+    }
+
+    /// A deny for SSL always wins; an expired or not yet valid CA is never trusted; then the chain
+    /// evaluation, then an explicit trust-root setting.
+    public static func decide(now: Date, notBefore: Date, notAfter: Date,
+                              user: SslSetting, admin: SslSetting, chainTrusted: Bool) -> TrustState {
+        if now < notBefore || now > notAfter { return .notTrusted }
+        if user == .deny || admin == .deny { return .notTrusted }
+        if chainTrusted || user == .trustRoot || admin == .trustRoot { return .trusted }
+        return .notTrusted
+    }
+}
+
 /// Wording the page shows; pure, so it can be tested.
 public enum TlsiText {
     public static let unsupported = "TLS inspection needs a newer daemon. Update netsecd to use it."
@@ -73,7 +119,7 @@ public enum TlsiText {
         return Data(base64Encoded: lines[(start + 1)..<end].joined())
     }
 
-    /// "Safari (com.apple.Safari)"-style short label for an exchange row's body.
+    /// The note under a body preview ("Binary, 12 bytes, image/png"), or nil when the text itself is shown.
     public static func previewSummary(_ p: BodyPreview, size: UInt64) -> String? {
         switch p.kind {
         case .none: return nil
@@ -103,7 +149,9 @@ public final class TlsiModel {
     /// The CA certificate (public part) from `export_ca_cert`.
     public private(set) var caPem: String?
     public private(set) var exchanges: [Exchange] = []
-    /// Revealed header values, by exchange and header name. Memory only; never written back into `exchanges`.
+    /// Revealed header values, by exchange and header name. Kept so a HAR export can include them.
+    /// Memory only, never written back into `exchanges`; cleared on Clear, when an exchange is evicted,
+    /// when inspection stops, when the CA goes away and on reconnect.
     public private(set) var revealed: [RevealKey: String] = [:]
     public private(set) var actionError: String?
     public private(set) var appsError: String?
@@ -126,6 +174,8 @@ public final class TlsiModel {
 
     @ObservationIgnored private var watching = false
     @ObservationIgnored private var fetching = false
+    /// Bumped when the exchanges are cleared; a fetch from an older generation is dropped.
+    @ObservationIgnored private var generation = 0
     @ObservationIgnored private var fetchAgain = false
     @ObservationIgnored private var lastCount: UInt64?
     @ObservationIgnored private var requestedReveals: Set<RevealKey> = []
@@ -151,6 +201,12 @@ public final class TlsiModel {
         fetching = false; fetchAgain = false; lastCount = nil
     }
 
+    /// Records the result of a trust check made for `pem`; dropped if the certificate changed meanwhile.
+    public func setTrust(_ state: TrustState, forPem pem: String) {
+        guard caPem == pem else { return }
+        trust = state
+    }
+
     public func clearErrors() { actionError = nil }
     /// A failure the page found itself (a file that couldn’t be saved).
     public func reportError(_ message: String) { actionError = message }
@@ -164,7 +220,9 @@ public final class TlsiModel {
         switch msg {
         case .tlsiStatus(let s):
             let hadCa = status?.ca == .present
+            let wasActive = status?.active == true
             status = s
+            if wasActive, !s.active { revealed = [:]; requestedReveals = [] }
             if s.ca != .present {
                 caPem = nil; trust = .unknown
                 if hadCa { exchanges = []; revealed = [:]; requestedReveals = [] }
@@ -310,25 +368,44 @@ public final class TlsiModel {
     public func fetchExchanges() {
         guard supported == true else { return }
         if fetching { fetchAgain = true; return }
+        guard let send else { return }
         fetching = true
         let since = lastExchangeID
-        perform({ .getExchanges(id: $0, appKey: nil, host: nil, sinceId: since, limit: Self.fetchLimit) },
-                onError: { [weak self] _ in self?.fetching = false; self?.fetchAgain = false },
-                onReply: { [weak self] reply in
-                    guard let self else { return }
-                    self.fetching = false
-                    var more = self.fetchAgain
-                    self.fetchAgain = false
-                    if case .exchanges(let r) = reply, r.items.count >= Int(Self.fetchLimit) { more = true }
-                    if more { self.fetchExchanges() }
-                })
+        let gen = generation
+        send({ .getExchanges(id: $0, appKey: nil, host: nil, sinceId: since, limit: Self.fetchLimit) }) { [weak self] reply in
+            guard let self else { return }
+            // A Clear finished meanwhile: this reply holds exchanges that were deleted.
+            guard gen == self.generation else { self.fetching = false; self.fetchAgain = false; return }
+            self.fetching = false
+            var more = self.fetchAgain
+            self.fetchAgain = false
+            if case .exchanges(let r) = reply {
+                self.apply(reply)
+                if r.items.count >= Int(Self.fetchLimit) { more = true }
+            } else {
+                more = false
+            }
+            if more { self.fetchExchanges() }
+        }
+    }
+
+    /// Fetches new exchanges every 2 seconds until the task is cancelled (the view went away).
+    public func poll() async {
+        while !Task.isCancelled {
+            try? await Task.sleep(for: .seconds(2))
+            if Task.isCancelled { break }
+            fetchExchanges()
+        }
     }
 
     public func clearExchanges() {
         actionError = nil
+        generation += 1
         perform({ .clearExchanges(id: $0) }, onError: { [weak self] in self?.actionError = TlsiText.requestError($0) },
                 onReply: { [weak self] _ in
-                    self?.exchanges = []; self?.revealed = [:]; self?.requestedReveals = []
+                    guard let self else { return }
+                    self.generation += 1
+                    self.exchanges = []; self.revealed = [:]; self.requestedReveals = []
                 })
     }
 
@@ -353,6 +430,11 @@ public final class TlsiModel {
 
     /// How header `index` of `headers` is shown. A revealed value belongs to the first masked header of that name.
     public func display(_ headers: [HttpHeader], at index: Int, exchangeID: UInt64) -> HeaderDisplay {
+        Self.display(headers, at: index, exchangeID: exchangeID, revealed: revealed)
+    }
+
+    nonisolated static func display(_ headers: [HttpHeader], at index: Int, exchangeID: UInt64,
+                                    revealed: [RevealKey: String]) -> HeaderDisplay {
         let h = headers[index]
         guard h.isMasked else { return .plain(h.value) }
         let firstMasked = headers.firstIndex { $0.isMasked && $0.name.caseInsensitiveCompare(h.name) == .orderedSame }
@@ -365,12 +447,18 @@ public final class TlsiModel {
     /// A HAR 1.2 file of the exchanges held. Masked headers stay "<masked>" unless revealed this session;
     /// bodies are the daemon's previews.
     public func harData(version: String = "dev") throws -> Data {
+        try Self.harData(exchanges: exchanges, revealed: revealed, version: version)
+    }
+
+    /// The same from a snapshot, so the app can build it off the main actor.
+    public nonisolated static func harData(exchanges: [Exchange], revealed: [RevealKey: String],
+                                           version: String = "dev") throws -> Data {
         let iso = ISO8601DateFormatter()
         iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         func headers(_ list: [HttpHeader], _ ex: Exchange) -> [[String: String]] {
             list.indices.map { i in
                 let v: String
-                switch display(list, at: i, exchangeID: ex.id) {
+                switch display(list, at: i, exchangeID: ex.id, revealed: revealed) {
                 case .plain(let s), .revealed(let s): v = s
                 case .hidden: v = HttpHeader.maskedValue
                 }

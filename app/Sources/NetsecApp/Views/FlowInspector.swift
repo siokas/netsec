@@ -396,6 +396,7 @@ private struct FlowExchangesSection: View {
                     }
                 }
                 .onAppear { tlsi.startWatching() }
+                .task { await tlsi.poll() }
                 .sheet(item: $opened) { e in
                     VStack(spacing: 0) {
                         ExchangeDetail(exchange: e)

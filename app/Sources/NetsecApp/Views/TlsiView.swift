@@ -93,6 +93,7 @@ struct TlsiView: View {
                           exportCert: exportCert, removeCert: { confirmRemove = true })
             case .exchanges:
                 ExchangesTab(selection: $selection)
+                    .task { await model.poll() }
                     .inspector(isPresented: $showInspector) {
                         Group {
                             if let ex = model.exchanges.first(where: { $0.id == selection }) {
@@ -120,7 +121,8 @@ struct TlsiView: View {
         checking = true
         let state = await Task.detached { CaTrust.evaluate(certDER: der) }.value
         checking = false
-        model.trust = state
+        // The certificate may have been replaced while checking; then this result is stale.
+        model.setTrust(state, forPem: pem)
     }
 
     // MARK: Files
@@ -152,11 +154,19 @@ struct TlsiView: View {
         panel.allowedContentTypes = [UTType(filenameExtension: "har") ?? .json]
         panel.canCreateDirectories = true
         guard panel.runModal() == .OK, let url = panel.url else { return }
-        do {
-            let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"
-            try model.harData(version: version).write(to: url, options: .atomic)
-        } catch {
-            model.reportError("Couldn’t save the HAR file: \(error.localizedDescription)")
+        // Snapshot now; building and writing a large file stays off the main actor.
+        let exchanges = model.exchanges
+        let revealed = model.revealed
+        let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"
+        Task {
+            do {
+                try await Task.detached {
+                    try TlsiModel.harData(exchanges: exchanges, revealed: revealed, version: version)
+                        .write(to: url, options: .atomic)
+                }.value
+            } catch {
+                model.reportError("Couldn’t save the HAR file: \(error.localizedDescription)")
+            }
         }
     }
 }
@@ -243,6 +253,15 @@ private struct TlsiSetup: View {
                         .help("Check whether this Mac trusts the certificate now")
                     Spacer()
                     Button("Remove Certificate…", role: .destructive, action: removeCert)
+                }
+                if model.trust == .notTrusted, !(model.status?.apps ?? []).isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Label("Selected apps can’t connect while the certificate isn’t trusted.",
+                              systemImage: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        Button("Stop Inspecting All") { model.setApps([]) }
+                            .help("Remove every app from the list so they connect normally")
+                    }
                 }
                 if model.trust != .trusted { TrustSteps() }
             } else {

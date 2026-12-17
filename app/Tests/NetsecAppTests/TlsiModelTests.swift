@@ -233,4 +233,89 @@ struct TlsiModelTests {
         #expect(TlsiText.previewSummary(BodyPreview(kind: .binary, contentType: "image/png"), size: 12) == "Binary, 12 bytes, image/png")
         #expect(TlsiText.previewSummary(BodyPreview(kind: .compressed, encoding: "br"), size: 512) == "Compressed (br), 512 bytes")
     }
+
+    // MARK: Trust decision
+
+    private let t0 = Date(timeIntervalSince1970: 1_000_000)
+    private func decide(_ user: SslSetting = .none, _ admin: SslSetting = .none, chain: Bool = false,
+                        now: Date? = nil, from: Double = -100, to: Double = 100) -> TrustState {
+        TrustDecision.decide(now: now ?? t0, notBefore: t0.addingTimeInterval(from), notAfter: t0.addingTimeInterval(to),
+                             user: user, admin: admin, chainTrusted: chain)
+    }
+
+    @Test func sslDenyBeatsBasicTrust() {
+        // X.509 Basic trusted (chain ok) but SSL set to Never Trust.
+        let deny = TrustDecision.sslSetting([
+            TrustSettingEntry(policyOID: "1.2.840.113635.100.1.2", result: 1),                     // basic: trust
+            TrustSettingEntry(policyOID: TrustDecision.sslPolicyOID, result: 3),                   // SSL: deny
+        ])
+        #expect(deny == .deny)
+        #expect(decide(deny, .none, chain: true) == .notTrusted)
+        #expect(decide(.none, deny, chain: true) == .notTrusted)
+        #expect(decide(.trustRoot, .deny, chain: true) == .notTrusted)
+        #expect(decide(.none, .none, chain: true) == .trusted)
+        #expect(decide(.trustRoot, .none, chain: false) == .trusted)
+        #expect(decide() == .notTrusted)
+        #expect(TrustDecision.sslSetting([]) == .trustRoot)
+        #expect(TrustDecision.sslSetting([TrustSettingEntry(policyOID: "1.2.3", result: 1)]) == .none)
+    }
+
+    @Test func constrainedEntryIgnored() {
+        let limited = TrustSettingEntry(policyOID: TrustDecision.sslPolicyOID, constrained: true, result: 1)
+        #expect(TrustDecision.sslSetting([limited]) == .none)
+        #expect(decide(TrustDecision.sslSetting([limited]), .none, chain: false) == .notTrusted)
+        // A constrained deny is not a full SSL decision either; the unconstrained entry counts.
+        let both = [TrustSettingEntry(policyOID: TrustDecision.sslPolicyOID, constrained: true, result: 3),
+                    TrustSettingEntry(policyOID: nil, result: nil)]
+        #expect(TrustDecision.sslSetting(both) == .trustRoot)
+    }
+
+    @Test func expiredCaNotTrusted() {
+        #expect(decide(.trustRoot, chain: true, to: -1) == .notTrusted)
+        #expect(decide(.trustRoot, chain: true, from: 1) == .notTrusted)
+        #expect(decide(.trustRoot, chain: true) == .trusted)
+    }
+
+    @Test func staleTrustResultIgnored() {
+        let h = Harness()
+        h.model.apply(.caCert(CaCert(id: 1, pem: "old")))
+        // Remove, then Create: a new certificate arrives while the old check is still running.
+        h.model.apply(.caCert(CaCert(id: 2, pem: "new")))
+        h.model.setTrust(.trusted, forPem: "old")
+        #expect(h.model.trust == .unknown)
+        h.model.setTrust(.notTrusted, forPem: "new")
+        #expect(h.model.trust == .notTrusted)
+    }
+
+    @Test func fetchAfterClearDropped() {
+        let model = TlsiModel()
+        model.supported = true
+        var pending: [@MainActor (ServerMessage) -> Void] = []
+        var sent: [ClientMessage] = []
+        model.send = { make, reply in sent.append(make(1)); pending.append(reply) }
+        model.apply(.tlsiStatus(TlsiStatus(ca: .present, active: true)))
+        model.apply(.exchanges(ExchangesReply(id: 1, items: [exchange(1)])))
+        model.fetchExchanges()                       // in flight
+        model.clearExchanges()                       // Clear sent
+        #expect(pending.count == 2)
+        pending[1](.ok(Pong(id: 1)))                 // Clear completes
+        #expect(model.exchanges.isEmpty)
+        pending[0](.exchanges(ExchangesReply(id: 1, items: [exchange(2)])))   // late reply from before Clear
+        #expect(model.exchanges.isEmpty)
+        // A fresh fetch afterwards works.
+        model.fetchExchanges()
+        pending[2](.exchanges(ExchangesReply(id: 1, items: [exchange(3)])))
+        #expect(model.exchanges.map(\.id) == [3])
+    }
+
+    @Test func revealedClearedWhenInspectionStops() {
+        let h = Harness()
+        h.model.apply(.tlsiStatus(TlsiStatus(ca: .present, active: true)))
+        h.model.apply(.exchanges(ExchangesReply(id: 1, items: [exchange(101, req: [HttpHeader("Cookie", "<masked>")])])))
+        h.answer = { _ in .headerValue(HeaderValue(id: 1, exchangeId: 101, name: "Cookie", value: "s=1")) }
+        h.model.reveal(exchangeID: 101, name: "Cookie")
+        #expect(!h.model.revealed.isEmpty)
+        h.model.apply(.tlsiStatus(TlsiStatus(ca: .present, active: false, inactiveReason: "no_apps")))
+        #expect(h.model.revealed.isEmpty)
+    }
 }

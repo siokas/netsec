@@ -154,7 +154,7 @@ TLS inspection is additive: nothing in v1 changed. It is watch-only and opt-in p
 
 | Daemon → client | When |
 |---|---|
-| `tlsi_status` `{ca, ca_fingerprint?, active, inactive_reason?, port?, apps, bypass, pinned, tls_failed, cert_errors, counters}` | reply to the requests above and the `tlsi` topic. `ca` is `missing` or `present`. `pinned` and `tls_failed` are lists of `{app_key, host}` that are relayed untouched (certificate pinning; a server that cannot speak HTTP/1.1 through the proxy or failed repeatedly). `cert_errors` is `{app_key, host, reason, at_ms}`. `counters` is `{intercepted, tunneled, exchanges, dropped_events}` |
+| `tlsi_status` `{ca, ca_fingerprint?, active, inactive_reason?, port?, apps, bypass, pinned, tls_failed, cert_errors, counters}` | reply to the requests above and the `tlsi` topic. `ca` is `missing` or `present`. `pinned` and `tls_failed` are lists of `{app_key, host}` that are relayed untouched (certificate pinning; a server that cannot speak HTTP/1.1 through the proxy or failed repeatedly). `cert_errors` is `{app_key, host, reason, at_ms}`. `counters` is `{intercepted, tunneled, exchanges, dropped_events}`; each is a monotonic total since the daemon started (`exchanges` counts every exchange ever recorded, not the number stored, and does not drop on `clear_exchanges`), so a changed value means there are new exchanges to fetch |
 | `ca_cert` `{pem}` | reply to `export_ca_cert`. The public certificate only; the private key never leaves the daemon |
 | `exchanges` `{items}` | reply to `get_exchanges`. See below |
 | `header_value` `{exchange_id, name, value}` | reply to `reveal_header` only. Never pushed on a topic |
