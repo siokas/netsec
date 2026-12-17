@@ -14,9 +14,15 @@ sha2.workspace = true
 lru.workspace = true
 flate2.workspace = true
 brotli.workspace = true
+rustls-platform-verifier.workspace = true
+x509-parser.workspace = true
+netsec-core.workspace = true
+tokio.workspace = true
+tokio-rustls.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
-x509-parser.workspace = true
 tempfile.workspace = true
 proptest.workspace = true
 
