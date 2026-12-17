@@ -42,6 +42,9 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const EVENT_TIMEOUT: Duration = Duration::from_secs(1);
+/// Longest wait for the client resolver (`ProxyDeps::resolve_timeout` in
+/// the daemon): past it the client is unknown and the connection tunnelled.
+pub const RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
 const RELAY_BUF: usize = 16 * 1024;
 const LISTEN_BACKLOG: u32 = 1024;
 /// A second bare EOF/reset during our handshake within this window pins.
@@ -113,6 +116,9 @@ pub struct ProxyDeps {
     /// Idle timeout of intercepted relays only. Tunnelled relays have none
     /// (TCP keepalive on both legs reclaims dead peers).
     pub idle_timeout: Duration,
+    /// Longest wait for `resolver` per connection ([`RESOLVE_TIMEOUT`]).
+    /// Past it the client counts as unknown (the connection is tunnelled).
+    pub resolve_timeout: Duration,
     /// Events dropped because the channel was full (exchanges) or stuck.
     pub dropped_events: Arc<AtomicU64>,
 }
@@ -221,6 +227,7 @@ impl Proxy {
             pins: deps.pins,
             tls_failed: deps.tls_failed,
             idle: deps.idle_timeout,
+            resolve_timeout: deps.resolve_timeout,
             tunnels: Arc::new(Semaphore::new(deps.max_tunnels.max(1))),
             intercepts: Arc::new(Semaphore::new(deps.max_conns.max(1))),
             dropped: deps.dropped_events,
@@ -326,6 +333,7 @@ struct Shared {
     tls_failed: Arc<PinSet>,
     /// Idle timeout of intercepted relays.
     idle: Duration,
+    resolve_timeout: Duration,
     /// `max_tunnels`: taken at accept, kept by tunnelled connections.
     tunnels: Arc<Semaphore>,
     /// `max_conns`: taken in exchange for the accept slot when intercepting.
@@ -676,12 +684,22 @@ async fn serve(
         return;
     };
     // Blocking pool: under a burst of new connections resolution may queue
-    // (slower decisions), but the relays themselves never wait on it.
+    // (slower decisions), but the relays themselves never wait on it. A
+    // resolution that takes too long leaves the client unknown (tunnelled);
+    // the blocking call itself finishes in the background.
     let resolver = sh.resolver.clone();
-    let info = tokio::task::spawn_blocking(move || resolver.resolve(peer, local))
-        .await
-        .ok()
-        .flatten();
+    let info = match tokio::time::timeout(
+        sh.resolve_timeout,
+        tokio::task::spawn_blocking(move || resolver.resolve(peer, local)),
+    )
+    .await
+    {
+        Ok(joined) => joined.ok().flatten(),
+        Err(_) => {
+            debug!(%peer, "tlsi: client resolution timed out; client unknown");
+            None
+        }
+    };
     match req {
         Request::Http { host, port, head } => {
             plain_http(sh, client, peer, info, host, port, head, rest).await;
@@ -1253,11 +1271,14 @@ async fn intercept(
     // Deselecting the app or bypassing the host ends decryption at once:
     // both legs are dropped without close_notify (the client sees an
     // abrupt close and reconnects; the new connection is tunnelled).
+    // Biased, revoke first: once the policy changed, no exchange still
+    // buffered in `work` is emitted under it.
     tokio::select! {
-        _ = work => {}
+        biased;
         _ = revoked(&mut policy, info, app_key, host) => {
             debug!(%host, port, "tlsi: no longer selected or bypassed; closing");
         }
+        _ = work => {}
     }
     drop(slot);
 }

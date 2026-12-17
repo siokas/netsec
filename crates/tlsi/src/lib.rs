@@ -16,6 +16,6 @@ pub use ca::{LeafCache, LocalCa};
 pub use decide::{ClientInfo, ClientResolver, Decision, PinSet, Policy, TunnelReason, decide};
 pub use error::TlsiError;
 pub use http1::{Exchange, ExchangeState, Http1Observer};
-pub use proxy::{Proxy, ProxyDeps, ProxyEvent};
+pub use proxy::{Proxy, ProxyDeps, ProxyEvent, RESOLVE_TIMEOUT};
 pub use store::{ExchangeFilter, ExchangeStore};
 pub use upstream::{UpstreamTls, reject_own_ca, upstream_client_config, upstream_verifier};

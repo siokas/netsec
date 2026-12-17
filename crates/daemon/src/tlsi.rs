@@ -873,6 +873,7 @@ impl Actor {
             max_conns: self.cfg.max_conns,
             max_tunnels: self.cfg.max_tunnels,
             idle_timeout: IDLE_TIMEOUT,
+            resolve_timeout: netsec_tlsi::RESOLVE_TIMEOUT,
             dropped_events: self.dropped.clone(),
         };
         // The hub hides the loopback legs and holds netsecd's flows for links.

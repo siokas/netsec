@@ -177,6 +177,9 @@ struct Opts {
     event_cap: usize,
     /// Allow loopback origins (all tests use them) — the listener itself stays refused.
     allow_local: bool,
+    /// Replaces the `FakeResolver(client)`.
+    resolver: Option<Arc<dyn ClientResolver>>,
+    resolve_timeout: Duration,
 }
 
 impl Default for Opts {
@@ -191,6 +194,8 @@ impl Default for Opts {
             idle: Duration::from_secs(10),
             event_cap: 256,
             allow_local: true,
+            resolver: None,
+            resolve_timeout: netsec_tlsi::RESOLVE_TIMEOUT,
         }
     }
 }
@@ -227,13 +232,16 @@ async fn proxy(o: Opts) -> H {
     let dropped = Arc::new(AtomicU64::new(0));
     let deps = ProxyDeps {
         leaves: Arc::new(LeafCache::new(proxy_ca.clone(), 16)),
-        resolver: Arc::new(FakeResolver(o.client)),
+        resolver: o
+            .resolver
+            .unwrap_or_else(|| Arc::new(FakeResolver(o.client))),
         upstream,
         pins: pins.clone(),
         tls_failed: tls_failed.clone(),
         max_conns: o.max_conns,
         max_tunnels: o.max_tunnels,
         idle_timeout: o.idle,
+        resolve_timeout: o.resolve_timeout,
         dropped_events: dropped.clone(),
     };
     let policy = Policy {
@@ -509,6 +517,7 @@ async fn upstream_chain_to_own_ca_rejected() {
             max_conns: 8,
             max_tunnels: 8,
             idle_timeout: Duration::from_secs(10),
+            resolve_timeout: netsec_tlsi::RESOLVE_TIMEOUT,
             dropped_events: Arc::new(AtomicU64::new(0)),
         },
         tx,
@@ -607,6 +616,37 @@ async fn unknown_client_tunnels() {
     let t = tls(s, &h.origin_ca, "localhost", &["http/1.1"])
         .await
         .unwrap();
+    assert_eq!(peer_cert(&t), der.to_vec());
+    assert_eq!(
+        decision(&mut h.events).await,
+        Decision::Tunnel(TunnelReason::UnknownClient)
+    );
+}
+
+/// Knows the client (a selected app), but only after `0`.
+struct SlowResolver(Duration);
+
+impl ClientResolver for SlowResolver {
+    fn resolve(&self, _peer: SocketAddr, _local: SocketAddr) -> Option<ClientInfo> {
+        std::thread::sleep(self.0);
+        Some(info())
+    }
+}
+
+#[tokio::test]
+async fn slow_resolver_times_out_as_unknown_client() {
+    let mut h = proxy(Opts {
+        resolver: Some(Arc::new(SlowResolver(Duration::from_secs(1)))),
+        resolve_timeout: Duration::from_millis(100),
+        ..Default::default()
+    })
+    .await;
+    let (port, der) = origin(&h.origin_ca, &["http/1.1"], Mode::Echo).await;
+    let s = connect_via(h.port, port).await;
+    let t = tls(s, &h.origin_ca, "localhost", &["http/1.1"])
+        .await
+        .unwrap();
+    // Tunnelled: the client sees the origin's own certificate, not a leaf.
     assert_eq!(peer_cert(&t), der.to_vec());
     assert_eq!(
         decision(&mut h.events).await,
