@@ -25,7 +25,7 @@ use netsec_tlsi::{
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -275,7 +275,10 @@ impl ClientResolver for ProcClientResolver {
 impl AppResolver for ProcClientResolver {
     fn app_ref(&self, pid: i32) -> Option<p::AppRef> {
         let st = self.st.lock().unwrap_or_else(|p| p.into_inner());
-        st.apps.get(&pid).map(|(a, _)| a.clone())
+        st.apps
+            .get(&pid)
+            .filter(|(_, t)| t.elapsed() < APP_CACHE_AGE)
+            .map(|(a, _)| a.clone())
     }
 }
 
@@ -615,7 +618,7 @@ impl Actor {
                     }
                 }
                 _ = tick.tick() => {
-                    if self.dirty {
+                    if self.check_proxy_alive().await || self.dirty {
                         self.publish_status();
                     }
                 }
@@ -653,9 +656,25 @@ impl Actor {
         }
     }
 
+    /// The proxy task ended on its own (panic or unexpected exit): remove
+    /// the entry so it never points at a dead port. The next poll starts
+    /// it again. Returns true when it had died.
+    async fn check_proxy_alive(&mut self) -> bool {
+        if !self.running.as_ref().is_some_and(|r| r.task.is_finished()) {
+            return false;
+        }
+        tracing::error!("tlsi: the proxy stopped unexpectedly; removing the system proxy entry");
+        self.stop().await;
+        self.failure = Some(REASON_LISTENER);
+        true
+    }
+
     /// While active: another proxy appeared, or our entry went stale (e.g.
     /// the primary service changed)?
     async fn recheck(&mut self, port: u16) {
+        if self.check_proxy_alive().await {
+            return;
+        }
         let env = self.seams.env.clone();
         let existing = blocking(
             move || env.existing_proxy(port),
@@ -900,8 +919,10 @@ impl Actor {
                 let app = client
                     .as_ref()
                     .and_then(|c| self.seams.resolver.app_ref(c.pid));
-                if let (Some(app), Some(upstream_local), Some(upstream_remote)) =
-                    (app, upstream_local, upstream_remote)
+                // Sent even when the client is unresolved: the hub then uses
+                // what capture attributes to the client's loopback leg.
+                if let (Some(upstream_local), Some(upstream_remote)) =
+                    (upstream_local, upstream_remote)
                 {
                     let _ = self
                         .hub
@@ -1017,7 +1038,7 @@ impl Actor {
             let dir = self.cfg.ca_dir.clone();
             let made = blocking(
                 move || -> Result<LocalCa, String> {
-                    ensure_dir(&dir).map_err(|e| e.to_string())?;
+                    ensure_dir(&dir, own_uid()).map_err(|e| e.to_string())?;
                     let ca = LocalCa::create(&env.host_name(), SystemTime::now())
                         .map_err(|e| e.to_string())?;
                     ca.save(&dir).map_err(|e| e.to_string())?;
@@ -1103,16 +1124,38 @@ impl Actor {
     }
 }
 
-/// Creates the CA directory (root-owned when the daemon runs as root).
-fn ensure_dir(dir: &PathBuf) -> std::io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
-    if dir.is_dir() {
-        return Ok(());
+/// This process's uid (root in production).
+fn own_uid() -> u32 {
+    netsec_procmap::uid_of(i32::try_from(std::process::id()).unwrap_or(-1)).unwrap_or(0)
+}
+
+/// Creates the CA directory (owned by `owner`, 0755), or accepts an existing
+/// one only if it is a real directory owned by `owner` and not writable by
+/// group or others.
+fn ensure_dir(dir: &Path, owner: u32) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt};
+    match std::fs::symlink_metadata(dir) {
+        Ok(md) => {
+            if !md.is_dir() {
+                return Err(std::io::Error::other(format!(
+                    "{} is not a directory",
+                    dir.display()
+                )));
+            }
+            if md.uid() != owner || md.mode() & 0o022 != 0 {
+                return Err(std::io::Error::other(format!(
+                    "{} must be owned by uid {owner} and not writable by group or others",
+                    dir.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o755)
+            .create(dir),
+        Err(e) => Err(e),
     }
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o755)
-        .create(dir)
 }
 
 #[cfg(test)]
@@ -1625,6 +1668,109 @@ mod tests {
         (dir, actor, events)
     }
 
+    /// Like `test_actor`, with the env and the hub's request queue.
+    fn test_actor_env() -> (
+        tempfile::TempDir,
+        Actor,
+        Arc<FakeEnv>,
+        mpsc::Receiver<HubReq>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = test_cfg(dir.path());
+        let (h, rx, _events) = hub();
+        let env = Arc::new(FakeEnv::default());
+        let seams = Seams {
+            env: env.clone(),
+            resolver: Arc::new(FakeResolver),
+            upstream: test_upstream(None),
+            net_poll: Duration::from_secs(3600),
+        };
+        let (actor, _ev) = build(&cfg, Ok(()), Some(UID), h, seams);
+        (dir, actor, env, rx)
+    }
+
+    #[tokio::test]
+    async fn dead_proxy_task_removes_override() {
+        let (_d, mut a, env, mut hub_rx) = test_actor_env();
+        a.call(ClientMessage::CreateCa(p::Simple { id: None }))
+            .await;
+        a.call(ClientMessage::SetInspectedApps(p::SetInspectedApps {
+            id: None,
+            apps: vec![APP.into()],
+        }))
+        .await;
+        assert!(a.running.is_some());
+        assert!(matches!(
+            hub_rx.recv().await,
+            Some(HubReq::ProxyActive { port: Some(_) })
+        ));
+        // The proxy task dies on its own.
+        a.running.as_ref().unwrap().task.abort();
+        while !a.running.as_ref().unwrap().task.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        assert!(a.check_proxy_alive().await);
+        assert!(a.running.is_none());
+        assert_eq!(
+            env.calls(),
+            vec!["start listening=true", "stop listening=false"]
+        );
+        assert!(!env.on.load(Ordering::SeqCst));
+        assert!(matches!(
+            hub_rx.recv().await,
+            Some(HubReq::ProxyActive { port: None })
+        ));
+        let s = a.status(None);
+        assert!(!s.active);
+        assert_eq!(s.inactive_reason.as_deref(), Some("listener_failed"));
+        // The next poll starts it again.
+        a.reconcile().await;
+        assert!(a.running.is_some());
+        assert_eq!(env.calls().len(), 3);
+        a.stop().await;
+    }
+
+    #[tokio::test]
+    async fn unresolved_connection_still_linked() {
+        let (_d, mut a, _env, mut hub_rx) = test_actor_env();
+        a.on_event(ProxyEvent::Connection {
+            client: None,
+            host: "example.com".into(),
+            port: 443,
+            decision: Decision::Tunnel(netsec_tlsi::TunnelReason::UnknownClient),
+            client_local: "127.0.0.1:55000".parse().unwrap(),
+            upstream_local: Some("192.168.1.2:61000".parse().unwrap()),
+            upstream_remote: Some("93.184.216.34:443".parse().unwrap()),
+            client_hello: None,
+        })
+        .await;
+        let got = tokio::time::timeout(Duration::from_secs(2), hub_rx.recv())
+            .await
+            .expect("no ProxyLink sent");
+        assert!(matches!(got, Some(HubReq::ProxyLink { app: None, .. })));
+        assert_eq!(a.status(None).counters.tunneled, 1);
+    }
+
+    #[test]
+    fn ca_dir_must_be_private_and_owned() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let d = tempfile::tempdir().unwrap();
+        let me = std::fs::metadata(d.path()).unwrap().uid();
+        let new = d.path().join("ca");
+        ensure_dir(&new, me).unwrap();
+        assert_eq!(std::fs::metadata(&new).unwrap().mode() & 0o777, 0o755);
+        ensure_dir(&new, me).unwrap();
+        assert!(ensure_dir(&new, me + 1).is_err(), "wrong owner accepted");
+        std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(ensure_dir(&new, me).is_err(), "world-writable accepted");
+        std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o775)).unwrap();
+        assert!(ensure_dir(&new, me).is_err(), "group-writable accepted");
+        let link = d.path().join("link");
+        std::os::unix::fs::symlink(d.path().join("elsewhere"), &link).unwrap();
+        std::fs::create_dir(d.path().join("elsewhere")).unwrap();
+        assert!(ensure_dir(&link, me).is_err(), "symlink accepted");
+    }
+
     #[tokio::test]
     async fn reveal_returns_single_value() {
         let (_d, mut a, mut events) = test_actor();
@@ -1785,6 +1931,13 @@ mod tests {
         assert!(!features(dep).iter().any(|f| f == "test-util"));
         let wsdep = &ws["workspace"]["dependencies"]["netsec-tlsi"];
         assert!(!features(wsdep).iter().any(|f| f == "test-util"));
+        // No feature of netsecd may turn it on either.
+        if let Some(f) = daemon.get("features") {
+            assert!(
+                !f.to_string().contains("test-util"),
+                "a netsecd feature enables test-util"
+            );
+        }
         for section in ["build-dependencies", "target"] {
             assert!(
                 !daemon

@@ -112,7 +112,10 @@ pub enum HubReq {
         upstream_local: SocketAddr,
         upstream_remote: SocketAddr,
         client_local: SocketAddr,
-        app: p::AppRef,
+        /// The client as the proxy resolved it; `None` when it could not.
+        /// The hub prefers what capture attributes to the client's loopback
+        /// leg (pktap's effective process), as without the proxy.
+        app: Option<p::AppRef>,
         client_hello: Option<Vec<u8>>,
     },
     /// The proxied client connection closed.
@@ -141,26 +144,48 @@ fn tuple(local: (IpAddr, u16), remote: (IpAddr, u16)) -> Tuple {
 struct LinkTls {
     /// `None`: no parsable hello; the flow shows no TLS info rather than
     /// netsecd's.
-    tls: Option<p::TlsInfo>,
+    client: Option<p::TlsInfo>,
 }
 
 impl LinkTls {
     fn from_hello(hello: Option<&[u8]>) -> Self {
         use netsec_core::parse::tls::{parse_client_hello, version_str};
-        let tls = hello.and_then(parse_client_hello).map(|ch| p::TlsInfo {
+        let client = hello.and_then(parse_client_hello).map(|ch| p::TlsInfo {
             ja4: Some(netsec_core::parse::ja4::ja4(&ch, false)),
             sni: ch.sni.clone(),
             alpn: ch.alpn.to_vec(),
             version: version_str(ch.max_version).map(str::to_owned),
         });
-        LinkTls { tls }
+        LinkTls { client }
     }
 
-    /// Replaces the flow's TLS info and SNI-derived name. `dns_name`: the
-    /// capture's DNS name for the remote, used when the client sent no SNI.
+    /// SNI, JA4 and the SNI-derived name come from the client's hello. The
+    /// negotiated version and selected ALPN seen by capture (the
+    /// ServerHello) are kept where present, as on the non-proxy path; the
+    /// client's offer fills them otherwise. `dns_name`: the capture's DNS
+    /// name for the remote, used when the client sent no SNI.
     fn apply(&self, f: &mut p::Flow, dns_name: Option<&str>) {
-        f.tls = self.tls.clone();
-        match self.tls.as_ref().and_then(|t| t.sni.clone()) {
+        let captured = f.tls.take();
+        f.tls = self.client.as_ref().map(|c| {
+            let (version, alpn) = match captured {
+                Some(cap) => (
+                    cap.version.or_else(|| c.version.clone()),
+                    if cap.alpn.is_empty() {
+                        c.alpn.clone()
+                    } else {
+                        cap.alpn
+                    },
+                ),
+                None => (c.version.clone(), c.alpn.clone()),
+            };
+            p::TlsInfo {
+                sni: c.sni.clone(),
+                ja4: c.ja4.clone(),
+                version,
+                alpn,
+            }
+        });
+        match self.client.as_ref().and_then(|t| t.sni.clone()) {
             Some(sni) => {
                 f.remote_name = p::RemoteName {
                     name: Some(sni),
@@ -184,18 +209,45 @@ impl LinkTls {
     }
 }
 
-struct PendingLink {
-    app: p::AppRef,
+/// What the proxy said about one upstream connection.
+struct Link {
+    /// The resolver's app (fallback when the leg's app is unknown).
+    app: Option<p::AppRef>,
     tls: LinkTls,
-    client_local: (IpAddr, u16),
+    /// The client's endpoint (its side of the loopback leg).
+    client: (IpAddr, u16),
+}
+
+struct PendingLink {
+    link: Link,
     expires: Instant,
 }
 
-/// A netsecd-owned flow waiting for its proxy link.
+/// What attribution says about a loopback leg's client side.
+enum LegApp {
+    Pending,
+    /// `None`: no process, or only netsecd's own socket was found.
+    Done(Option<Box<p::AppRef>>),
+}
+
+/// The client side of a client↔proxy loopback connection.
+struct Leg {
+    /// Capture time of the leg's first packet.
+    first_seen_ms: i64,
+    expires: Instant,
+    app: LegApp,
+    linked: bool,
+    closed: bool,
+    flow_id: u64,
+}
+
+/// A flow waiting for its proxy link and/or its leg's attribution.
 struct Held {
     until: Instant,
-    /// What attribution found (netsecd), used if no link arrives.
+    /// What attribution found for the flow itself (netsecd, or nothing),
+    /// used if no link arrives.
     app: Option<p::AppRef>,
+    link: Option<Link>,
 }
 
 /// Values remembered for [`RESOLVER_WINDOW_MS`]; the newest value per key wins.
@@ -380,6 +432,10 @@ pub struct Hub {
     /// Links whose upstream flow has not been captured yet.
     pending_links: HashMap<Tuple, PendingLink>,
     held: HashMap<u64, Held>,
+    /// Client↔proxy loopback legs by client endpoint, and leg flow id →
+    /// client endpoint.
+    legs: HashMap<(IpAddr, u16), Leg>,
+    leg_ids: HashMap<u64, (IpAddr, u16)>,
     /// Flow ids by (local, remote).
     by_tuple: HashMap<Tuple, u64>,
 }
@@ -441,6 +497,8 @@ impl Hub {
             proxy_port_linger: None,
             pending_links: HashMap::new(),
             held: HashMap::new(),
+            legs: HashMap::new(),
+            leg_ids: HashMap::new(),
             by_tuple: HashMap::new(),
         };
         hub.send_policy();
@@ -541,21 +599,90 @@ impl Hub {
 
     /// A loopback connection to the TLS inspection proxy's listener: the
     /// client's side of a proxied connection, never shown.
-    fn is_proxy_leg(&self, v: &FlowView) -> bool {
+    /// Returns the client's endpoint (the side not on the proxy port).
+    fn proxy_leg_client(&self, v: &FlowView) -> Option<(IpAddr, u16)> {
         if v.kind != L4Kind::Tcp || !v.local.0.is_loopback() || !v.remote.0.is_loopback() {
-            return false;
+            return None;
         }
-        let hit = |port: u16| v.local.1 == port || v.remote.1 == port;
-        self.proxy_port.is_some_and(hit)
-            || self
-                .proxy_port_linger
-                .is_some_and(|(port, until)| Instant::now() < until && hit(port))
+        let port = self.proxy_port.or_else(|| {
+            self.proxy_port_linger
+                .filter(|(_, until)| Instant::now() < *until)
+                .map(|(p, _)| p)
+        })?;
+        if v.remote.1 == port {
+            Some(canon(v.local.0, v.local.1))
+        } else if v.local.1 == port {
+            Some(canon(v.remote.0, v.remote.1))
+        } else {
+            None
+        }
+    }
+
+    /// A hidden leg was seen: remember it and ask who its client is, the
+    /// same way as for any flow (pktap's effective process when present).
+    fn on_leg(&mut self, v: &FlowView, client: (IpAddr, u16)) {
+        let closed = v.state == netsec_core::flow::FlowState::Closed;
+        if let Some(&c) = self.leg_ids.get(&v.id) {
+            if closed && let Some(l) = self.legs.get_mut(&c) {
+                l.closed = true;
+            }
+            return;
+        }
+        if self.legs.contains_key(&client) {
+            return;
+        }
+        if self.legs.len() >= PROXY_PENDING_MAX {
+            let now = Instant::now();
+            self.expire_legs(now);
+            if self.legs.len() >= PROXY_PENDING_MAX
+                && let Some(oldest) = self
+                    .legs
+                    .iter()
+                    .min_by_key(|(_, l)| l.expires)
+                    .map(|(k, _)| *k)
+                && let Some(l) = self.legs.remove(&oldest)
+            {
+                self.leg_ids.remove(&l.flow_id);
+            }
+        }
+        self.legs.insert(
+            client,
+            Leg {
+                first_seen_ms: v.first_seen.as_millis(),
+                expires: Instant::now() + PROXY_LINK_TTL,
+                app: LegApp::Pending,
+                linked: false,
+                closed,
+                flow_id: v.id,
+            },
+        );
+        self.leg_ids.insert(v.id, client);
+        let hint = v.proc.map(|h| (h.epid, h.ecomm.as_str().into_owned()));
+        let _ = self.attrib.send(AttribReq::Flow {
+            flow_id: v.id,
+            proto: SockProto::Tcp,
+            local: v.local,
+            remote: v.remote,
+            hint,
+        });
+    }
+
+    fn expire_legs(&mut self, now: Instant) {
+        let ids = &mut self.leg_ids;
+        self.legs.retain(|_, l| {
+            let keep = l.expires > now;
+            if !keep {
+                ids.remove(&l.flow_id);
+            }
+            keep
+        });
     }
 
     fn apply_view(&mut self, v: &FlowView) {
         let id = v.id;
         let is_new = !self.flows.contains_key(&id);
-        if is_new && self.is_proxy_leg(v) {
+        if is_new && let Some(client) = self.proxy_leg_client(v) {
+            self.on_leg(v, client);
             return;
         }
         let existing_app = self.flows.get(&id).and_then(|e| e.flow.app.clone());
@@ -583,8 +710,9 @@ impl Hub {
                 },
             );
             if let Some(pl) = self.pending_links.remove(&t) {
-                // The proxy already said whose connection this is.
-                self.apply_link(id, pl.app, pl.tls, v.dns_name.as_deref());
+                // The proxy already said whose connection this is; no
+                // attribution request for netsecd's own socket.
+                self.link_flow(id, pl.link, None);
                 if v.state == netsec_core::flow::FlowState::Closed {
                     self.mark_closed(id);
                 }
@@ -630,28 +758,59 @@ impl Hub {
 
     // ------------------------------------------------------------ TLS inspection proxy
 
-    /// Attribution result. While the proxy runs, a TCP flow attributed to
-    /// netsecd itself may be a proxy upstream leg: it waits for its link (or
-    /// [`PROXY_LINK_TTL`]) so rules never see it as netsecd's first.
+    /// Attribution result, for a flow or for a hidden proxy leg.
+    ///
+    /// While a client↔proxy leg is waiting for its link, a TCP flow that
+    /// attribution gives to netsecd itself (or to nothing) and that started
+    /// after that leg may be the leg's upstream connection: it waits for its
+    /// link (or [`PROXY_LINK_TTL`]) so rules never see it as netsecd's, or
+    /// with netsecd's ClientHello.
     fn on_attrib(&mut self, r: AttribRes) {
-        let hold = self.proxy_port.is_some()
-            && r.app.as_ref().is_some_and(|a| a.pid == self.own_pid)
-            && self.held.len() < PROXY_PENDING_MAX
-            && self.flows.get(&r.flow_id).is_some_and(|e| {
-                e.app_key.is_none() && e.flow.proto == p::L4Proto::Tcp && e.link_tls.is_none()
-            });
-        if hold {
+        if let Some(&client) = self.leg_ids.get(&r.flow_id) {
+            let own = self.own_pid;
+            let app = r.app.filter(|a| a.pid != own && a.pid != 0);
+            if let Some(l) = self.legs.get_mut(&client) {
+                l.app = LegApp::Done(app.map(Box::new));
+            }
+            self.finish_waiting_on(client);
+            return;
+        }
+        if let Some(h) = self.held.get_mut(&r.flow_id) {
+            h.app = r.app;
+            return;
+        }
+        if self.should_hold(r.flow_id, r.app.as_ref()) {
             self.held.insert(
                 r.flow_id,
                 Held {
                     until: Instant::now() + PROXY_LINK_TTL,
                     app: r.app,
+                    link: None,
                 },
             );
             return;
         }
         self.assign_app(r.flow_id, r.app);
         self.evaluate(r.flow_id, now_ms());
+    }
+
+    fn should_hold(&self, id: u64, app: Option<&p::AppRef>) -> bool {
+        if self.held.len() >= PROXY_PENDING_MAX
+            || !app.is_none_or(|a| a.pid == self.own_pid || a.pid == 0)
+        {
+            return false;
+        }
+        let Some(e) = self.flows.get(&id) else {
+            return false;
+        };
+        if e.app_key.is_some() || e.flow.proto != p::L4Proto::Tcp || e.link_tls.is_some() {
+            return false;
+        }
+        let now = Instant::now();
+        let first = e.flow.first_seen_ms;
+        self.legs
+            .values()
+            .any(|l| !l.linked && !l.closed && l.expires > now && l.first_seen_ms <= first)
     }
 
     fn on_proxy_active(&mut self, port: Option<u16>) {
@@ -671,18 +830,26 @@ impl Hub {
         upstream_local: SocketAddr,
         upstream_remote: SocketAddr,
         client_local: SocketAddr,
-        app: p::AppRef,
+        app: Option<p::AppRef>,
         client_hello: Option<Vec<u8>>,
     ) {
         let t = tuple(
             (upstream_local.ip(), upstream_local.port()),
             (upstream_remote.ip(), upstream_remote.port()),
         );
-        let tls = LinkTls::from_hello(client_hello.as_deref());
+        let client = canon(client_local.ip(), client_local.port());
+        if let Some(l) = self.legs.get_mut(&client) {
+            l.linked = true;
+        }
+        let link = Link {
+            app,
+            tls: LinkTls::from_hello(client_hello.as_deref()),
+            client,
+        };
         if let Some(&id) = self.by_tuple.get(&t)
             && self.flows.contains_key(&id)
         {
-            self.apply_link(id, app, tls, None);
+            self.link_flow(id, link, None);
             return;
         }
         if self.pending_links.len() >= PROXY_PENDING_MAX {
@@ -701,9 +868,7 @@ impl Hub {
         self.pending_links.insert(
             t,
             PendingLink {
-                app,
-                tls,
-                client_local: canon(client_local.ip(), client_local.port()),
+                link,
                 expires: Instant::now() + PROXY_LINK_TTL,
             },
         );
@@ -713,31 +878,100 @@ impl Hub {
         let c = canon(client_local.ip(), client_local.port());
         let soon = Instant::now() + PROXY_UNLINK_GRACE;
         for l in self.pending_links.values_mut() {
-            if l.client_local == c && l.expires > soon {
+            if l.link.client == c && l.expires > soon {
                 l.expires = soon;
+            }
+        }
+        if let Some(l) = self.legs.get_mut(&c) {
+            l.closed = true;
+        }
+    }
+
+    /// The link for flow `id` is known: apply it now if the leg's
+    /// attribution is in (or there is no leg), else hold the flow until it is.
+    fn link_flow(&mut self, id: u64, link: Link, held_app: Option<p::AppRef>) {
+        let leg_pending = self
+            .legs
+            .get(&link.client)
+            .is_some_and(|l| matches!(l.app, LegApp::Pending));
+        let already = self.flows.get(&id).is_some_and(|e| e.app_key.is_some());
+        if leg_pending && !already {
+            let h = self.held.entry(id).or_insert(Held {
+                until: Instant::now() + PROXY_LINK_TTL,
+                app: held_app,
+                link: None,
+            });
+            h.link = Some(link);
+            return;
+        }
+        let app = self.final_app(&link);
+        self.apply_link(id, app, link.tls, None);
+    }
+
+    /// The leg's attributed app (pktap's effective process, as Live Flows
+    /// would show without the proxy), else the proxy resolver's.
+    fn final_app(&self, link: &Link) -> Option<p::AppRef> {
+        match self.legs.get(&link.client).map(|l| &l.app) {
+            Some(LegApp::Done(Some(a))) => Some((**a).clone()),
+            _ => link.app.clone(),
+        }
+    }
+
+    /// The leg at `client` was attributed: finish held flows linked to it.
+    fn finish_waiting_on(&mut self, client: (IpAddr, u16)) {
+        let ids: Vec<u64> = self
+            .held
+            .iter()
+            .filter(|(_, h)| h.link.as_ref().is_some_and(|l| l.client == client))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            self.release_one(id);
+        }
+    }
+
+    /// Ends the wait of held flow `id` with what is known now.
+    fn release_one(&mut self, id: u64) {
+        let Some(h) = self.held.remove(&id) else {
+            return;
+        };
+        match h.link {
+            Some(link) => {
+                let app = self.final_app(&link);
+                self.apply_link(id, app, link.tls, None);
+            }
+            None => {
+                self.assign_app(id, h.app);
+                self.evaluate(id, now_ms());
             }
         }
     }
 
-    /// Makes flow `id` the client app's, with the client's TLS info, and runs
-    /// the rules on it.
-    fn apply_link(&mut self, id: u64, app: p::AppRef, tls: LinkTls, dns_name: Option<&str>) {
+    /// Makes flow `id` the client app's (`None`: unknown), with the client's
+    /// TLS info, and runs the rules on it.
+    fn apply_link(
+        &mut self,
+        id: u64,
+        app: Option<p::AppRef>,
+        tls: LinkTls,
+        dns_name: Option<&str>,
+    ) {
         self.held.remove(&id);
         let Some(e) = self.flows.get_mut(&id) else {
             return;
         };
         tls.apply(&mut e.flow, dns_name);
         e.link_tls = Some(tls);
-        let new_key = convert::app_key(&app);
+        let new_key = convert::app_key(app.as_ref().unwrap_or(&convert::unknown_app()));
         match e.app_key.clone() {
-            None => self.assign_app(id, Some(app)),
+            None => self.assign_app(id, app),
             Some(old) if old == new_key => {
-                e.flow.app = Some(app);
+                e.flow.app = Some(app.unwrap_or_else(convert::unknown_app));
                 self.reattributed.push(id);
             }
             Some(old) => {
                 self.unassign_app(id, &old);
-                self.assign_app(id, Some(app));
+                self.assign_app(id, app);
             }
         }
         self.evaluate(id, now_ms());
@@ -763,8 +997,8 @@ impl Hub {
         }
     }
 
-    /// Gives held flows the app attribution found: all of them (`all`), or
-    /// those whose wait is over.
+    /// Ends the wait of held flows: all of them (`all`), or those whose wait
+    /// is over.
     fn release_held(&mut self, all: bool) {
         let now = Instant::now();
         let due: Vec<u64> = self
@@ -773,20 +1007,17 @@ impl Hub {
             .filter(|(_, h)| all || h.until <= now)
             .map(|(id, _)| *id)
             .collect();
-        let ms = now_ms();
         for id in due {
-            if let Some(h) = self.held.remove(&id) {
-                self.assign_app(id, h.app);
-                self.evaluate(id, ms);
-            }
+            self.release_one(id);
         }
     }
 
-    /// Expires pending links and held flows (called every second).
+    /// Expires pending links, legs and held flows (called every second).
     fn expire_proxy(&mut self) {
         let now = Instant::now();
         self.pending_links.retain(|_, l| l.expires > now);
         self.release_held(false);
+        self.expire_legs(now);
         if self
             .proxy_port_linger
             .is_some_and(|(_, until)| now >= until)
@@ -820,12 +1051,32 @@ impl Hub {
         }
         let mut removed = Vec::new();
         for id in d.closed {
+            if let Some(c) = self.leg_ids.get(&id)
+                && let Some(l) = self.legs.get_mut(c)
+            {
+                l.closed = true;
+            }
             self.mark_closed(id);
             let _ = self.attrib.send(AttribReq::Forget(id));
             upserts.push(id);
         }
-        // Drop flows that have been closed for a while.
+        // Drop flows that have been closed for a while. A held flow is
+        // attributed and evaluated first, so it never escapes the rules.
         let now = Instant::now();
+        let purge_held: Vec<u64> = self
+            .held
+            .keys()
+            .copied()
+            .filter(|id| {
+                self.flows.get(id).is_some_and(|e| {
+                    e.closed_at
+                        .is_some_and(|t| now.duration_since(t) >= CLOSED_VISIBLE)
+                })
+            })
+            .collect();
+        for id in purge_held {
+            self.release_one(id);
+        }
         let by_tuple = &mut self.by_tuple;
         let held = &mut self.held;
         self.flows.retain(|id, e| {
@@ -2101,12 +2352,54 @@ mod tests {
     }
 
     fn link(hello: &[u8]) -> HubReq {
+        link_with(hello, Some(client_app()))
+    }
+
+    fn link_with(hello: &[u8], app: Option<p::AppRef>) -> HubReq {
         HubReq::ProxyLink {
             upstream_local: UP_LOCAL.parse().unwrap(),
             upstream_remote: UP_REMOTE.parse().unwrap(),
             client_local: CLIENT_LOCAL.parse().unwrap(),
-            app: client_app(),
+            app,
             client_hello: Some(hello.to_vec()),
+        }
+    }
+
+    const LEG_ID: u64 = 100;
+
+    /// The client's loopback leg to the proxy on 8443, as capture sees it.
+    fn leg_view(hint: Option<(i32, &str)>) -> FlowView {
+        let c: SocketAddr = CLIENT_LOCAL.parse().unwrap();
+        FlowView {
+            local: (c.ip(), c.port()),
+            remote: (c.ip(), 8443),
+            proc: hint.map(|(pid, name)| netsec_core::source::ProcHint {
+                pid,
+                comm: netsec_core::source::Comm::from_bytes(name.as_bytes()),
+                epid: pid,
+                ecomm: netsec_core::source::Comm::from_bytes(name.as_bytes()),
+            }),
+            ..flow_view(LEG_ID, "127.0.0.1")
+        }
+    }
+
+    /// Attribution requests sent so far: (flow id, hint).
+    fn attrib_reqs(t: &TestHub) -> Vec<(u64, Option<(i32, String)>)> {
+        let mut out = Vec::new();
+        while let Ok(r) = t._attrib.try_recv() {
+            if let AttribReq::Flow { flow_id, hint, .. } = r {
+                out.push((flow_id, hint));
+            }
+        }
+        out
+    }
+
+    fn webkit_app() -> p::AppRef {
+        p::AppRef {
+            name: "com.apple.WebKit.Networking".into(),
+            pid: 4243,
+            exe_path: Some("/System/Library/WebKit.Networking".into()),
+            ..convert::unknown_app()
         }
     }
 
@@ -2184,6 +2477,12 @@ mod tests {
             )
             .rule_id;
             t.hub.on_request(HubReq::ProxyActive { port: Some(8443) });
+            // The client's leg (no pktap hint; attribution finds nothing).
+            t.hub.on_delta(delta(vec![leg_view(None)]));
+            t.hub.on_attrib(AttribRes {
+                flow_id: LEG_ID,
+                app: None,
+            });
             if link_first {
                 t.hub.on_request(link(&hello));
                 t.hub.on_delta(delta(vec![upstream_view(1)]));
@@ -2217,7 +2516,8 @@ mod tests {
             let tls = f.tls.as_ref().unwrap();
             assert_eq!(tls.ja4.as_deref(), Some(client_ja4.as_str()));
             assert_eq!(tls.sni.as_deref(), Some("client.example"));
-            assert_eq!(tls.alpn, vec!["h2".to_string(), "http/1.1".to_string()]);
+            // Negotiated values seen by capture (the ServerHello) are kept.
+            assert_eq!(tls.alpn, vec!["http/1.1".to_string()]);
             assert_eq!(tls.version.as_deref(), Some("1.3"));
             assert_eq!(f.remote_name.name.as_deref(), Some("client.example"));
             // Rules saw the client app and the client's JA4, never netsecd's.
@@ -2229,6 +2529,137 @@ mod tests {
             assert!(t.hub.apps.contains_key(&key));
             assert!(!t.hub.apps.contains_key("/usr/local/sbin/netsecd"));
         }
+    }
+
+    #[test]
+    fn link_without_capture_values_uses_client_offer() {
+        let hello = rustls_hello("client.example");
+        let mut t = test_hub(p::EnforcementState::Idle, 100);
+        t.hub.on_request(link(&hello));
+        let mut v = upstream_view(1);
+        (v.sni, v.ja4, v.tls_version, v.alpn) = (None, None, None, Default::default());
+        t.hub.on_delta(delta(vec![v]));
+        let tls = get_flows(&mut t.hub)[0].tls.clone().unwrap();
+        assert_eq!(tls.alpn, vec!["h2".to_string(), "http/1.1".to_string()]);
+        assert_eq!(tls.version.as_deref(), Some("1.3"));
+    }
+
+    /// Live Flows shows what pktap's effective process says for the client's
+    /// connection (here Safari), as it would without the proxy, not the
+    /// connecting helper the proxy resolved.
+    #[test]
+    fn proxied_flow_shows_pktap_effective_app() {
+        let hello = rustls_hello("client.example");
+        let mut t = test_hub(p::EnforcementState::Idle, 100);
+        t.hub.own_pid = 777;
+        let as_safari = save_rule(
+            &mut t.hub,
+            alert_rule(
+                "safari",
+                p::RuleMatch {
+                    app: Some("Safari".into()),
+                    ..Default::default()
+                },
+            ),
+        )
+        .rule_id;
+        let as_webkit = save_rule(
+            &mut t.hub,
+            alert_rule(
+                "webkit",
+                p::RuleMatch {
+                    app: Some("com.apple.WebKit.Networking".into()),
+                    ..Default::default()
+                },
+            ),
+        )
+        .rule_id;
+        t.hub.on_request(HubReq::ProxyActive { port: Some(8443) });
+        attrib_reqs(&t);
+        t.hub.on_delta(delta(vec![leg_view(Some((42, "Safari")))]));
+        // The hidden leg is attributed like any flow, with its pktap hint.
+        assert_eq!(
+            attrib_reqs(&t),
+            vec![(LEG_ID, Some((42, "Safari".to_string())))]
+        );
+        assert!(get_flows(&mut t.hub).is_empty());
+        t.hub.on_delta(delta(vec![upstream_view(1)]));
+        t.hub.on_attrib(AttribRes {
+            flow_id: 1,
+            app: Some(netsecd_app(777)),
+        });
+        // The link (helper app) arrives before the leg's attribution: still held.
+        t.hub.on_request(link_with(&hello, Some(webkit_app())));
+        assert!(get_flows(&mut t.hub)[0].app.is_none());
+        t.hub.on_attrib(AttribRes {
+            flow_id: LEG_ID,
+            app: Some(safari()),
+        });
+        let f = &get_flows(&mut t.hub)[0];
+        assert_eq!(f.app.as_ref().unwrap().name, "Safari");
+        assert_eq!(rule_alerts(&t.hub, as_safari), 1);
+        assert_eq!(rule_alerts(&t.hub, as_webkit), 0);
+
+        // Link first, then the flow, then the leg's attribution.
+        let mut t = test_hub(p::EnforcementState::Idle, 100);
+        t.hub.on_request(HubReq::ProxyActive { port: Some(8443) });
+        t.hub.on_delta(delta(vec![leg_view(Some((42, "Safari")))]));
+        t.hub.on_request(link_with(&hello, Some(webkit_app())));
+        t.hub.on_delta(delta(vec![upstream_view(1)]));
+        assert!(get_flows(&mut t.hub)[0].app.is_none());
+        t.hub.on_attrib(AttribRes {
+            flow_id: LEG_ID,
+            app: Some(safari()),
+        });
+        assert_eq!(
+            get_flows(&mut t.hub)[0].app.as_ref().unwrap().name,
+            "Safari"
+        );
+    }
+
+    #[test]
+    fn unresolved_client_still_linked() {
+        let hello = rustls_hello("client.example");
+        let ch = netsec_core::parse::tls::parse_client_hello(&hello).unwrap();
+        let client_ja4 = netsec_core::parse::ja4::ja4(&ch, false);
+        // The proxy could not resolve the client; the leg's attribution can.
+        let mut t = test_hub(p::EnforcementState::Idle, 100);
+        t.hub.own_pid = 777;
+        t.hub.on_request(HubReq::ProxyActive { port: Some(8443) });
+        t.hub.on_delta(delta(vec![leg_view(None)]));
+        t.hub.on_delta(delta(vec![upstream_view(1)]));
+        t.hub.on_attrib(AttribRes {
+            flow_id: 1,
+            app: Some(netsecd_app(777)),
+        });
+        t.hub.on_request(link_with(&hello, None));
+        t.hub.on_attrib(AttribRes {
+            flow_id: LEG_ID,
+            app: Some(client_app()),
+        });
+        let f = &get_flows(&mut t.hub)[0];
+        assert_eq!(f.app.as_ref().unwrap().name, "Client App");
+        assert_eq!(
+            f.tls.as_ref().unwrap().ja4.as_deref(),
+            Some(client_ja4.as_str())
+        );
+        // Neither knows the client (no leg captured): Unknown, never netsecd,
+        // and still the client's TLS info.
+        let mut t = test_hub(p::EnforcementState::Idle, 100);
+        t.hub.own_pid = 777;
+        t.hub.on_request(HubReq::ProxyActive { port: Some(8443) });
+        t.hub.on_delta(delta(vec![upstream_view(1)]));
+        t.hub.on_request(link_with(&hello, None));
+        t.hub.on_attrib(AttribRes {
+            flow_id: 1,
+            app: Some(netsecd_app(777)),
+        });
+        let f = &get_flows(&mut t.hub)[0];
+        assert_eq!(f.app.as_ref().unwrap().name, "Unknown");
+        assert_eq!(
+            f.tls.as_ref().unwrap().ja4.as_deref(),
+            Some(client_ja4.as_str())
+        );
     }
 
     #[test]
@@ -2254,7 +2685,7 @@ mod tests {
     }
 
     #[test]
-    fn held_flow_released_without_link() {
+    fn own_flow_not_held_without_pending_legs() {
         let mut t = test_hub(p::EnforcementState::Idle, 100);
         t.hub.own_pid = 777;
         t.hub.on_request(HubReq::ProxyActive { port: Some(8443) });
@@ -2263,12 +2694,67 @@ mod tests {
             flow_id: 1,
             app: Some(netsecd_app(777)),
         });
+        assert_eq!(
+            get_flows(&mut t.hub)[0].app.as_ref().unwrap().name,
+            "netsecd"
+        );
+        // A leg that was already linked does not hold later flows either.
+        let mut t = test_hub(p::EnforcementState::Idle, 100);
+        t.hub.own_pid = 777;
+        t.hub.on_request(HubReq::ProxyActive { port: Some(8443) });
+        t.hub.on_delta(delta(vec![leg_view(None)]));
+        t.hub.on_request(HubReq::ProxyLink {
+            upstream_local: "192.168.1.2:61999".parse().unwrap(),
+            upstream_remote: UP_REMOTE.parse().unwrap(),
+            client_local: CLIENT_LOCAL.parse().unwrap(),
+            app: Some(client_app()),
+            client_hello: None,
+        });
+        t.hub.on_delta(delta(vec![upstream_view(1)]));
+        t.hub.on_attrib(AttribRes {
+            flow_id: 1,
+            app: None,
+        });
+        assert_eq!(
+            get_flows(&mut t.hub)[0].app.as_ref().unwrap().name,
+            "Unknown"
+        );
+        // A flow that started before the waiting leg is not held.
+        let mut t = test_hub(p::EnforcementState::Idle, 100);
+        t.hub.own_pid = 777;
+        t.hub.on_request(HubReq::ProxyActive { port: Some(8443) });
+        let mut leg = leg_view(None);
+        leg.first_seen = netsec_core::Timestamp(5_000_000);
+        t.hub.on_delta(delta(vec![leg]));
+        t.hub.on_delta(delta(vec![upstream_view(1)]));
+        t.hub.on_attrib(AttribRes {
+            flow_id: 1,
+            app: Some(netsecd_app(777)),
+        });
+        assert_eq!(
+            get_flows(&mut t.hub)[0].app.as_ref().unwrap().name,
+            "netsecd"
+        );
+    }
+
+    #[test]
+    fn held_flow_released_without_link() {
+        let mut t = test_hub(p::EnforcementState::Idle, 100);
+        t.hub.own_pid = 777;
+        t.hub.on_request(HubReq::ProxyActive { port: Some(8443) });
+        t.hub.on_delta(delta(vec![leg_view(None)]));
+        t.hub.on_delta(delta(vec![upstream_view(1)]));
+        // Unknown results are held too (M1): rules never see netsecd's hello.
+        t.hub.on_attrib(AttribRes {
+            flow_id: 1,
+            app: None,
+        });
         assert!(get_flows(&mut t.hub)[0].app.is_none());
         t.hub.held.get_mut(&1).unwrap().until = Instant::now();
         t.hub.expire_proxy();
         assert_eq!(
             get_flows(&mut t.hub)[0].app.as_ref().unwrap().name,
-            "netsecd"
+            "Unknown"
         );
         // Other apps' flows are never held.
         t.hub.on_delta(delta(vec![flow_view(2, "93.184.216.35")]));
@@ -2282,6 +2768,45 @@ mod tests {
     }
 
     #[test]
+    fn held_flow_closed_still_evaluated() {
+        let mut t = test_hub(p::EnforcementState::Idle, 100);
+        t.hub.own_pid = 777;
+        let rule = save_rule(
+            &mut t.hub,
+            alert_rule(
+                "to example",
+                p::RuleMatch {
+                    ip: Some("93.184.216.34".into()),
+                    ..Default::default()
+                },
+            ),
+        )
+        .rule_id;
+        t.hub.on_request(HubReq::ProxyActive { port: Some(8443) });
+        t.hub.on_delta(delta(vec![leg_view(None)]));
+        t.hub.on_delta(delta(vec![upstream_view(1)]));
+        t.hub.on_attrib(AttribRes {
+            flow_id: 1,
+            app: Some(netsecd_app(777)),
+        });
+        assert!(t.hub.held.contains_key(&1));
+        let mut closing = delta(Vec::new());
+        closing.closed = vec![1];
+        t.hub.on_delta(closing);
+        assert_eq!(rule_alerts(&t.hub, rule), 0);
+        // Closed long enough to be purged: attributed and evaluated first.
+        t.hub.flows.get_mut(&1).unwrap().closed_at =
+            Some(Instant::now() - CLOSED_VISIBLE - Duration::from_secs(1));
+        t.hub.on_delta(delta(Vec::new()));
+        assert!(!t.hub.flows.contains_key(&1));
+        assert!(t.hub.held.is_empty());
+        assert_eq!(rule_alerts(&t.hub, rule), 1);
+        assert_eq!(t.hub.apps["/usr/local/sbin/netsecd"].flows_total, 1);
+        t.hub.on_delta(delta(Vec::new()));
+        assert_eq!(rule_alerts(&t.hub, rule), 1);
+    }
+
+    #[test]
     fn pending_links_are_bounded_and_expire() {
         let mut t = test_hub(p::EnforcementState::Idle, 100);
         for i in 0..(PROXY_PENDING_MAX + 10) {
@@ -2289,7 +2814,7 @@ mod tests {
                 upstream_local: SocketAddr::from(([192, 168, 1, 2], (i % 60000) as u16 + 1)),
                 upstream_remote: SocketAddr::from(([10, 0, (i / 60000) as u8, 1], 443)),
                 client_local: CLIENT_LOCAL.parse().unwrap(),
-                app: client_app(),
+                app: Some(client_app()),
                 client_hello: None,
             });
         }
@@ -2308,6 +2833,21 @@ mod tests {
         }
         t.hub.expire_proxy();
         assert!(t.hub.pending_links.is_empty());
+        // Legs are bounded and expire too.
+        t.hub.on_request(HubReq::ProxyActive { port: Some(8443) });
+        for i in 0..(PROXY_PENDING_MAX + 10) {
+            let mut v = leg_view(None);
+            v.id = 10_000 + i as u64;
+            v.local.1 = 1024 + i as u16;
+            t.hub.on_delta(delta(vec![v]));
+        }
+        assert!(t.hub.legs.len() <= PROXY_PENDING_MAX);
+        assert_eq!(t.hub.legs.len(), t.hub.leg_ids.len());
+        for l in t.hub.legs.values_mut() {
+            l.expires = Instant::now();
+        }
+        t.hub.expire_proxy();
+        assert!(t.hub.legs.is_empty() && t.hub.leg_ids.is_empty());
     }
 
     #[test]
