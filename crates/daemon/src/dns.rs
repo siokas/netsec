@@ -38,12 +38,6 @@ const HEARTBEAT: Duration = Duration::from_secs(60);
 const RECORD_BATCH: usize = 256;
 /// Records queued between the forwarder and the hub.
 const RECORD_QUEUE: usize = 4096;
-/// Descriptors kept for everything but the resolver's sockets.
-const FD_RESERVE: u64 = 64;
-/// Soft open-file limit asked for at start.
-pub const WANT_NOFILE: u64 = 4096;
-/// The open-file limit assumed when it cannot be read: launchd's default.
-pub const FALLBACK_NOFILE: u64 = 256;
 pub const GAP_ALERT_KEY: &str = "dns:gap";
 const TOOL_ID: &str = "dns.resolver";
 /// The status while the override is off because the network has no DNS servers.
@@ -97,14 +91,6 @@ pub fn system_factory() -> SysFactory {
         netsec_dns::sysdns::SysDns::start(SYSDNS_POLL, tx)
             .map(|s| Box::new(s) as Box<dyn SystemDns>)
     })
-}
-
-/// Largest `max_in_flight` whose sockets fit `nofile` descriptors: one UDP
-/// socket per query in flight plus as many TCP connections, and
-/// [`FD_RESERVE`] for the rest of the daemon. At least 1.
-pub fn fit_in_flight(want: usize, nofile: u64) -> usize {
-    let room = nofile.saturating_sub(FD_RESERVE) / 2;
-    want.min(usize::try_from(room).unwrap_or(usize::MAX)).max(1)
 }
 
 pub enum DnsReq {
@@ -1504,20 +1490,6 @@ mod tests {
         assert!(matches!(got, Some(HubReq::ResolverRecords(v)) if v.len() == 1));
         drop(tx);
         task.await.unwrap();
-    }
-
-    #[test]
-    fn in_flight_fits_descriptor_limit() {
-        // launchd's default soft limit: 256 → (256 - 64) / 2 = 96.
-        assert_eq!(fit_in_flight(512, 256), 96);
-        assert_eq!(fit_in_flight(512, 4096), 512);
-        assert_eq!(fit_in_flight(512, 1088), 512);
-        assert_eq!(fit_in_flight(512, 1087), 511);
-        // Never zero, even with almost no descriptors.
-        assert_eq!(fit_in_flight(512, 10), 1);
-        // An unreadable limit is taken as launchd's default.
-        assert_eq!(FALLBACK_NOFILE, 256);
-        assert_eq!(fit_in_flight(512, FALLBACK_NOFILE), 96);
     }
 
     #[test]

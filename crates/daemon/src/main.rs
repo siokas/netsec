@@ -12,6 +12,7 @@ mod devices;
 mod dns;
 mod enforce;
 mod engine;
+mod fds;
 mod frames;
 mod hub;
 mod inventory;
@@ -124,26 +125,56 @@ fn main() -> anyhow::Result<()> {
     result
 }
 
-/// launchd's default soft open-file limit (256) is below what the resolver
-/// needs: raise it, and if it stays low, lower `max_in_flight` to fit.
-/// If the limit cannot be read, `max_in_flight` is fitted to launchd's default (256).
-fn fit_open_files(dns: &mut config::DnsConfig) {
-    let nofile = match netsec_dns::sysdns::raise_open_files(dns::WANT_NOFILE) {
+/// Raises the open-file limit and lowers the resolver, scan and proxy
+/// limits that do not fit it ([`fds::fit`]); `None` parts cannot run and
+/// reserve nothing. If the limit cannot be read, launchd's default (256) is assumed.
+fn fit_open_files(
+    dns: Option<&mut config::DnsConfig>,
+    devices: Option<&mut config::DevicesConfig>,
+    tlsi: Option<&mut config::TlsiConfig>,
+) {
+    let want = fds::Shares {
+        dns: dns.as_ref().map(|d| d.max_in_flight),
+        devices: devices.as_ref().map(|d| d.max_in_flight),
+        tlsi: tlsi.as_ref().map(|t| fds::TlsiShare {
+            max_conns: t.max_conns,
+            max_tunnels: t.max_tunnels,
+        }),
+    };
+    if want.fds() == 0 {
+        return;
+    }
+    let nofile = match netsec_dns::sysdns::raise_open_files(fds::WANT_NOFILE) {
         Ok(nofile) => nofile,
         Err(e) => {
-            tracing::warn!(error = %e, assumed = dns::FALLBACK_NOFILE, "cannot read the open-file limit");
-            dns::FALLBACK_NOFILE
+            tracing::warn!(error = %e, assumed = fds::FALLBACK_NOFILE, "cannot read the open-file limit");
+            fds::FALLBACK_NOFILE
         }
     };
-    let fit = dns::fit_in_flight(dns.max_in_flight, nofile);
-    if fit < dns.max_in_flight {
-        tracing::warn!(
-            nofile,
-            configured = dns.max_in_flight,
-            max_in_flight = fit,
-            "open-file limit too low; resolver max_in_flight lowered"
-        );
-        dns.max_in_flight = fit;
+    let fit = fds::fit(want, nofile);
+    let lower = |what: &str, old: usize, new: usize| {
+        if new < old {
+            tracing::warn!(
+                nofile,
+                configured = old,
+                lowered = new,
+                "open-file limit too low; {what} lowered"
+            );
+        }
+    };
+    if let (Some(d), Some(n)) = (dns, fit.dns) {
+        lower("dns.max_in_flight", d.max_in_flight, n);
+        d.max_in_flight = n;
+    }
+    if let (Some(d), Some(n)) = (devices, fit.devices) {
+        lower("devices.max_in_flight", d.max_in_flight, n);
+        d.max_in_flight = n;
+    }
+    if let (Some(t), Some(n)) = (tlsi, fit.tlsi) {
+        lower("tlsi.max_conns", t.max_conns, n.max_conns);
+        lower("tlsi.max_tunnels", t.max_tunnels, n.max_tunnels);
+        t.max_conns = n.max_conns;
+        t.max_tunnels = n.max_tunnels;
     }
 }
 
@@ -223,10 +254,24 @@ async fn run(cfg: Config, args: Args) -> anyhow::Result<()> {
     } else {
         Ok(())
     };
+    // TLS inspection changes the Mac's proxy setting: never from a replay, and only when allowed.
+    let tlsi_allowed = if replaying {
+        Err("replay mode".to_string())
+    } else if args.no_tlsi {
+        Err("started with --no-tlsi".to_string())
+    } else if !cfg.tlsi.enabled {
+        Err("tlsi.enabled = false".to_string())
+    } else {
+        Ok(())
+    };
     let mut dns_cfg = cfg.dns.clone();
-    if dns_allowed.is_ok() {
-        fit_open_files(&mut dns_cfg);
-    }
+    let mut devices_cfg = cfg.devices.clone();
+    let mut tlsi_cfg = cfg.tlsi.clone();
+    fit_open_files(
+        dns_allowed.is_ok().then_some(&mut dns_cfg),
+        scans.is_ok().then_some(&mut devices_cfg),
+        tlsi_allowed.is_ok().then_some(&mut tlsi_cfg),
+    );
     let (dns, dns_task) = dns::start(
         &dns_cfg,
         dns_allowed,
@@ -238,7 +283,7 @@ async fn run(cfg: Config, args: Args) -> anyhow::Result<()> {
 
     let inventory = inventory::Inventory::load(&cfg.devices.path);
     let (devices, devices_task) = devices::start(
-        &cfg.devices,
+        &devices_cfg,
         inventory,
         scans,
         handle.clone(),
@@ -264,18 +309,8 @@ async fn run(cfg: Config, args: Args) -> anyhow::Result<()> {
         std::sync::Arc::new(netsec_scan::SystemEnv),
     );
 
-    // TLS inspection changes the Mac's proxy setting: never from a replay, and only when allowed.
-    let tlsi_allowed = if replaying {
-        Err("replay mode".to_string())
-    } else if args.no_tlsi {
-        Err("started with --no-tlsi".to_string())
-    } else if !cfg.tlsi.enabled {
-        Err("tlsi.enabled = false".to_string())
-    } else {
-        Ok(())
-    };
     let (tlsi, tlsi_task) = tlsi::start(
-        &cfg.tlsi,
+        &tlsi_cfg,
         tlsi_allowed,
         cfg.socket.allowed_uid,
         handle.clone(),

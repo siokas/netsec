@@ -67,7 +67,7 @@ impl Default for TlsiConfig {
             max_exchanges: 5000,
             max_bytes: 64 << 20,
             max_conns: 512,
-            max_tunnels: 8192,
+            max_tunnels: 1024,
             bypass_default: [
                 "*.apple.com",
                 "*.icloud.com",
@@ -743,7 +743,7 @@ mod tests {
         assert_eq!(t.max_exchanges, 5000);
         assert_eq!(t.max_bytes, 64 * 1024 * 1024);
         assert_eq!(t.max_conns, 512);
-        assert_eq!(t.max_tunnels, 8192);
+        assert_eq!(t.max_tunnels, 1024);
         assert_eq!(
             t.bypass_default,
             [
