@@ -271,6 +271,28 @@ mod tests {
     }
 
     #[test]
+    fn app_key_matches_procmap() {
+        for (status, id, exe) in [
+            (SignStatus::Valid, Some("com.x"), Some("/a/x")),
+            (SignStatus::Adhoc, Some("x-1234"), Some("/a/x")),
+            (SignStatus::Unsigned, None, Some("/a/x")),
+            (SignStatus::Unknown, None, Some("/a/x")),
+            (SignStatus::Valid, Some("com.x"), None),
+            (SignStatus::Unknown, None, None),
+        ] {
+            let mut i = info(None);
+            i.signing.status = status;
+            i.signing.signing_id = id.map(Into::into);
+            i.exe_path = exe.map(Into::into);
+            assert_eq!(
+                app_key(&app(&i)),
+                netsec_procmap::app_key(&i),
+                "{status:?} {id:?} {exe:?}"
+            );
+        }
+    }
+
+    #[test]
     fn app_converts_details_and_start_time() {
         let r = app(&info(Some(ProcDetails {
             ppid: 400,

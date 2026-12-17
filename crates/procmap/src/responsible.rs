@@ -41,8 +41,8 @@ fn responsible_fn() -> Option<ResponsibleFn> {
         if sym.is_null() {
             None
         } else {
-            // SAFETY: the symbol is the private libsystem function with this exact signature
-            // (pid_t -> pid_t); a non-null address is therefore callable as such.
+            // SAFETY: this assumes the private libsystem symbol has the signature
+            // (pid_t -> pid_t); it may be absent on other macOS versions, hence the Option.
             Some(unsafe { std::mem::transmute::<*mut libc::c_void, ResponsibleFn>(sym) })
         }
     })
@@ -84,8 +84,14 @@ impl Ident {
     }
 }
 
-/// Pure core of [`app_keys_for`]: own key, then the responsible process's key
-/// (skipped for shared daemons), then the outermost bundle's key; deduplicated.
+/// Pure core of [`app_keys_for`]: own key, then the responsible process's key,
+/// then the outermost bundle's key; deduplicated.
+///
+/// Neither promotion happens when `own` is a shared daemon, and the
+/// responsible process's key is not added when that process is itself a shared
+/// daemon. `SHARED_DAEMONS` is an explicit list on purpose: there is no
+/// `/System` path rule, because system helpers inside an app bundle (WebKit
+/// networking for Safari) must promote to their host app.
 pub fn compose_keys(
     own: &Ident,
     responsible: impl FnOnce() -> Option<Ident>,
@@ -98,7 +104,9 @@ pub fn compose_keys(
         }
     };
     if !own.is_shared_daemon() {
-        if let Some(r) = responsible() {
+        if let Some(r) = responsible()
+            && !r.is_shared_daemon()
+        {
             push(r.key);
         }
         if let Some(b) = own.exe_path.as_deref().and_then(outermost_bundle)
@@ -111,39 +119,56 @@ pub fn compose_keys(
 }
 
 /// Every app key `pid` should be matched under, own key first.
+///
+/// Callers must check the uid of the connecting `pid`, never of the
+/// responsible process, and treat an unreadable uid (`None`) as deny.
 pub fn app_keys_for(pm: &mut ProcMap, pid: i32) -> Vec<String> {
     let own_info = pm.app_info(pid, "unknown");
     let own = Ident::of(&own_info);
-    // Both lookups need `pm`; collect them lazily one after the other.
-    let resp = std::cell::RefCell::new(pm);
+    let responsible = if own.is_shared_daemon() {
+        None
+    } else {
+        responsible_pid(pid)
+            .filter(|r| *r != pid)
+            .map(|r| Ident::of(&pm.app_info(r, "unknown")))
+    };
+    let bundle = if own.is_shared_daemon() {
+        None
+    } else {
+        own.exe_path
+            .as_deref()
+            .and_then(outermost_bundle)
+            .map(|b| (pm.bundle_key(&b), b))
+    };
     compose_keys(
         &own,
-        || {
-            let rp = responsible_pid(pid).filter(|r| *r != pid)?;
-            Some(Ident::of(&resp.borrow_mut().app_info(rp, "unknown")))
-        },
-        |bundle| Some(resp.borrow_mut().bundle_key(bundle)),
+        || responsible,
+        |b| bundle.filter(|(_, p)| p == b).map(|(k, _)| k),
     )
 }
 
 impl ProcMap {
-    /// Key of the app at `bundle`: its main executable's key (as the rules
-    /// engine would compute it), else the bundle path.
+    /// Key of the app at `bundle` as the rules engine computes it for its main
+    /// process: the bundle's valid signing id, else its main executable path,
+    /// else (last resort) the bundle path.
     fn bundle_key(&mut self, bundle: &str) -> String {
-        let stem = Path::new(bundle)
-            .file_stem()
-            .map(|s| s.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let exe = Path::new(bundle).join("Contents/MacOS").join(&stem);
-        if exe.is_file() {
-            let sign = self.signature(&exe);
-            if let (Some(id), SignStatus::Valid) = (&sign.signing_id, sign.status) {
-                return id.clone();
-            }
-            return exe.to_string_lossy().into_owned();
+        let dir = Path::new(bundle);
+        let stamp = dir.join("Contents/Info.plist");
+        let sign = self.signature_with_mtime(dir, &stamp);
+        if let (Some(id), SignStatus::Valid) = (&sign.signing_id, sign.status) {
+            return id.clone();
         }
-        bundle.to_owned()
+        main_executable(dir).unwrap_or_else(|| bundle.to_owned())
     }
+}
+
+/// Main executable of the bundle at `dir`, from CFBundle.
+fn main_executable(dir: &Path) -> Option<String> {
+    use core_foundation::bundle::CFBundle;
+    use core_foundation::url::CFURL;
+    let url = CFURL::from_path(dir, true)?;
+    let exe = CFBundle::new(url)?.executable_url()?;
+    exe.to_path().map(|p| p.to_string_lossy().into_owned())
 }
 
 #[cfg(test)]
@@ -166,9 +191,8 @@ mod tests {
         let own = app_key(&pm.app_info(me, "x"));
         assert_eq!(keys[0], own);
         assert!(!keys.is_empty());
-        let mut d = keys.clone();
-        d.dedup();
-        assert_eq!(d, keys);
+        let set: std::collections::HashSet<_> = keys.iter().collect();
+        assert_eq!(set.len(), keys.len());
     }
 
     #[test]
@@ -217,6 +241,31 @@ mod tests {
         // Same key as own: not repeated.
         let keys = compose_keys(&own, || None, |_| Some("com.foo.helper".into()));
         assert_eq!(keys, vec!["com.foo.helper"]);
+    }
+
+    #[test]
+    fn responsible_shared_daemon_not_added() {
+        let own = id("com.foo.helper", "/opt/foo/helper");
+        let keys = compose_keys(
+            &own,
+            || Some(id("com.apple.trustd", "/usr/libexec/trustd")),
+            |_| None,
+        );
+        assert_eq!(keys, vec!["com.foo.helper"]);
+    }
+
+    #[test]
+    fn bundle_key_from_signature() {
+        let calc = "/System/Applications/Calculator.app";
+        if !Path::new(calc).exists() {
+            return;
+        }
+        let mut pm = ProcMap::new(ProcMapConfig::default());
+        assert_eq!(pm.bundle_key(calc), "com.apple.calculator");
+        assert!(
+            main_executable(Path::new(calc))
+                .is_some_and(|e| e.ends_with("Contents/MacOS/Calculator"))
+        );
     }
 
     #[test]

@@ -211,7 +211,13 @@ impl ProcMap {
     }
 
     fn signature(&mut self, path: &Path) -> SignInfo {
-        let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+        self.signature_with_mtime(path, path)
+    }
+
+    /// Signature of `path`, cached by the mtime of `stamp` (for a bundle
+    /// directory the mtime of `Contents/Info.plist`, which changes on update).
+    fn signature_with_mtime(&mut self, path: &Path, stamp: &Path) -> SignInfo {
+        let mtime = std::fs::metadata(stamp).and_then(|m| m.modified()).ok();
         if let (Some(mt), Some((cached_mt, info))) = (mtime, self.signs.get(path))
             && *cached_mt == mt
         {
