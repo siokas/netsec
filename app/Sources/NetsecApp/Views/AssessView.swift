@@ -201,6 +201,9 @@ struct AssessView: View {
                 LabeledContent("Vulnerabilities", value: db.cves.formatted())
                 LabeledContent("Known exploited (CISA KEV)", value: db.kev.formatted())
                 LabeledContent("EPSS scores", value: db.epss == 0 ? "Not loaded" : db.epss.formatted())
+                LabeledContent("EPSS updated") {
+                    if let ms = db.epssLastMs { Text(Date(ms: ms), format: .dateTime) } else { Text("Never") }
+                }
                 if let error = db.epssError {
                     Text("EPSS update failed: \(error)").font(.caption).foregroundStyle(.secondary)
                 }
