@@ -57,6 +57,8 @@ rustls = { version = "0.23.49", default-features = false, features = ["ring", "s
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12"] }
 x509-parser = "0.18.1"
 rcgen = { version = "0.14", default-features = false, features = ["ring", "pem", "x509-parser"] }
+flate2 = "1.1.11"
+brotli = "9.1.6"
 
 [workspace.lints.rust]
 unsafe_code = "deny"

@@ -12,10 +12,13 @@ rustls.workspace = true
 thiserror.workspace = true
 sha2.workspace = true
 lru.workspace = true
+flate2.workspace = true
+brotli.workspace = true
 
 [dev-dependencies]
 x509-parser.workspace = true
 tempfile.workspace = true
+proptest.workspace = true
 
 [lints]
 workspace = true
