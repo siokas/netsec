@@ -8,6 +8,11 @@
 
 #[allow(unsafe_code)]
 mod ffi;
+mod proxy;
+
+pub use proxy::{
+    PROXY_KEY, ProxyOverride, ProxySettings, ProxyTarget, existing_proxy, proxy_settings,
+};
 
 use core_foundation::array::CFArray;
 use core_foundation::base::{CFType, TCFType};

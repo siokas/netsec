@@ -1,0 +1,39 @@
+# Proxy override spike (Phase 5, Task 1)
+
+Question: does a temporary `State:` Proxies value make macOS apps use our loopback
+proxy, and does it vanish when the process dies? Run by hand, as root.
+
+## Build
+
+```sh
+cd /Users/siokas/Documents/Code/rust/netsec
+~/.cargo/bin/cargo build --offline -p netsec-dns --example proxy_override_spike
+```
+
+## Run A: own service key (`State:/Network/Service/netsec/Proxies`)
+
+```sh
+sudo ./target/debug/examples/proxy_override_spike --target own
+```
+
+In a second terminal:
+
+- a) `scutil --proxy` shows HTTPS 127.0.0.1:8443 (HTTPEnable/HTTPSEnable 1).
+- b) `curl -v https://example.com`, then open https://example.com in Safari. The spike prints `CONNECT example.com:443 HTTP/1.1`.
+- c) `sudo kill -9 $(pgrep proxy_override_spike)`, then within 2 s `scutil --proxy` no longer shows 127.0.0.1:8443.
+
+Stop with Ctrl-C between runs.
+
+## Run B: primary service key (`State:/Network/Service/<primary id>/Proxies`)
+
+Only needed if Run A's check (b) failed. It refuses to run if that service already has a Proxies value.
+
+```sh
+sudo ./target/debug/examples/proxy_override_spike --target primary
+```
+
+Repeat checks a, b, c.
+
+## Results
+
+(to be filled in)

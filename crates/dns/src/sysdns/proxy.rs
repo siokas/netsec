@@ -1,0 +1,305 @@
+//! The system proxy override: a temporary dynamic-store value that points
+//! HTTP and HTTPS at our loopback listener, and detection of a proxy that
+//! someone else already set.
+//!
+//! The value is written with `SCDynamicStoreAddTemporaryValue` on a store
+//! session owned by [`ProxyOverride`]. It is removed on drop, and it
+//! disappears by itself when the session ends or the process dies, so apps
+//! connect directly again (fail-open).
+
+use super::ffi::{Plist, Store};
+use core_foundation::array::CFArray;
+use core_foundation::base::{CFType, TCFType};
+use core_foundation::dictionary::CFDictionary;
+use core_foundation::number::CFNumber;
+use core_foundation::string::CFString;
+
+/// Our own service id's Proxies key (`ProxyTarget::OwnService`).
+pub const PROXY_KEY: &str = "State:/Network/Service/netsec/Proxies";
+const GLOBAL_PROXIES: &str = "State:/Network/Global/Proxies";
+const GLOBAL_V4: &str = "State:/Network/Global/IPv4";
+
+/// Which key the override is written to. Which one configd honours is what
+/// the spike finds out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxyTarget {
+    /// `State:/Network/Service/netsec/Proxies`.
+    OwnService,
+    /// `State:/Network/Service/<primary IPv4 service id>/Proxies`, only if
+    /// that service has no Proxies value yet.
+    PrimaryService,
+}
+
+/// The proxy settings we publish, as plain data.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxySettings {
+    pub http: Option<(String, u16)>,
+    pub https: Option<(String, u16)>,
+    pub exceptions: Vec<String>,
+    pub exclude_simple: bool,
+}
+
+/// HTTP and HTTPS through `127.0.0.1:port`, no exceptions.
+pub fn proxy_settings(port: u16) -> ProxySettings {
+    ProxySettings {
+        http: Some(("127.0.0.1".to_owned(), port)),
+        https: Some(("127.0.0.1".to_owned(), port)),
+        exceptions: Vec::new(),
+        exclude_simple: false,
+    }
+}
+
+fn to_cf(s: &ProxySettings) -> CFDictionary<CFString, CFType> {
+    let mut pairs: Vec<(CFString, CFType)> = Vec::new();
+    let num = |n: i32| CFNumber::from(n).as_CFType();
+    for (prefix, v) in [("HTTP", &s.http), ("HTTPS", &s.https)] {
+        pairs.push((
+            CFString::new(&format!("{prefix}Enable")),
+            num(i32::from(v.is_some())),
+        ));
+        if let Some((host, port)) = v {
+            pairs.push((
+                CFString::new(&format!("{prefix}Proxy")),
+                CFString::new(host).as_CFType(),
+            ));
+            pairs.push((
+                CFString::new(&format!("{prefix}Port")),
+                num(i32::from(*port)),
+            ));
+        }
+    }
+    let items: Vec<CFString> = s.exceptions.iter().map(|e| CFString::new(e)).collect();
+    pairs.push((
+        CFString::new("ExceptionsList"),
+        CFArray::from_CFTypes(&items).as_CFType(),
+    ));
+    pairs.push((
+        CFString::new("ExcludeSimpleHostnames"),
+        num(i32::from(s.exclude_simple)),
+    ));
+    CFDictionary::from_CFType_pairs(&pairs)
+}
+
+/// A live override. The value is temporary: it ends with this session.
+pub struct ProxyOverride {
+    store: Store,
+    key: String,
+}
+
+impl ProxyOverride {
+    /// Writes the temporary Proxies value for `target`, pointing at
+    /// `127.0.0.1:port`. Errs (and writes nothing) if the primary service
+    /// already has a State: Proxies value.
+    pub fn start(target: ProxyTarget, port: u16) -> Result<ProxyOverride, String> {
+        let store = Store::new("netsec.proxy")?;
+        let key = match target {
+            ProxyTarget::OwnService => PROXY_KEY.to_owned(),
+            ProxyTarget::PrimaryService => {
+                let id = store
+                    .value(GLOBAL_V4)
+                    .and_then(|v| {
+                        v.get("PrimaryService")
+                            .and_then(|s| s.as_str().map(str::to_owned))
+                    })
+                    .ok_or("no primary IPv4 service")?;
+                let key = format!("State:/Network/Service/{id}/Proxies");
+                if store.value(&key).is_some() {
+                    return Err(format!("{key} already exists; not overwriting it"));
+                }
+                key
+            }
+        };
+        store.add_temporary(&key, &to_cf(&proxy_settings(port)).as_CFType())?;
+        Ok(ProxyOverride { store, key })
+    }
+
+    /// The key that was written.
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    /// Removes the value now.
+    pub fn stop(self) {
+        drop(self);
+    }
+}
+
+impl Drop for ProxyOverride {
+    fn drop(&mut self) {
+        if let Err(e) = self.store.remove(&self.key) {
+            tracing::warn!(error = %e, "removing the proxy override failed; it ends with the session");
+        }
+    }
+}
+
+/// The flags of `State:/Network/Global/Proxies` that matter, as plain data.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GlobalProxies {
+    pub http: Option<(String, u16)>,
+    pub https: Option<(String, u16)>,
+    pub pac: bool,
+    pub auto_discovery: bool,
+    pub socks: bool,
+}
+
+fn flag(p: &Plist, name: &str) -> bool {
+    matches!(p.get(name), Some(Plist::Num(n)) if *n != 0)
+}
+
+fn endpoint(p: &Plist, prefix: &str) -> Option<(String, u16)> {
+    if !flag(p, &format!("{prefix}Enable")) {
+        return None;
+    }
+    let host = p
+        .get(&format!("{prefix}Proxy"))
+        .and_then(Plist::as_str)
+        .unwrap_or("");
+    let port = match p.get(&format!("{prefix}Port")) {
+        Some(Plist::Num(n)) => u16::try_from(*n).unwrap_or(0),
+        _ => 0,
+    };
+    Some((host.to_owned(), port))
+}
+
+fn parse_global(p: &Plist) -> GlobalProxies {
+    GlobalProxies {
+        http: endpoint(p, "HTTP"),
+        https: endpoint(p, "HTTPS"),
+        pac: flag(p, "ProxyAutoConfigEnable"),
+        auto_discovery: flag(p, "ProxyAutoDiscoveryEnable"),
+        socks: flag(p, "SOCKSEnable"),
+    }
+}
+
+/// Describes a proxy in force that is not ours; `None` if there is none.
+/// An HTTP/HTTPS proxy at `127.0.0.1`/`::1` on `own_port` is ours, and does
+/// not count unless something else (PAC, auto-discovery, SOCKS) is set too.
+fn describe(g: &GlobalProxies, own_port: Option<u16>) -> Option<String> {
+    let ours =
+        |e: &(String, u16)| own_port == Some(e.1) && matches!(e.0.as_str(), "127.0.0.1" | "::1");
+    let mut parts = Vec::new();
+    for (name, e) in [("HTTP", &g.http), ("HTTPS", &g.https)] {
+        if let Some(e) = e
+            && !ours(e)
+        {
+            parts.push(format!("{name} proxy {}:{}", e.0, e.1));
+        }
+    }
+    if g.pac {
+        parts.push("automatic proxy configuration (PAC)".to_owned());
+    }
+    if g.auto_discovery {
+        parts.push("proxy auto-discovery".to_owned());
+    }
+    if g.socks {
+        parts.push("SOCKS proxy".to_owned());
+    }
+    (!parts.is_empty()).then(|| parts.join(", "))
+}
+
+/// A proxy already set on this Mac by something other than us, described in
+/// words; `None` if there is none. `own_port` is the port of our own
+/// listener, whose loopback entry is not reported.
+pub fn existing_proxy(own_port: Option<u16>) -> Result<Option<String>, String> {
+    let store = Store::new("netsec.proxy.read")?;
+    Ok(store
+        .value(GLOBAL_PROXIES)
+        .and_then(|p| describe(&parse_global(&p), own_port)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn n(v: i64) -> Plist {
+        Plist::Num(v)
+    }
+    fn s(v: &str) -> Plist {
+        Plist::Str(v.to_owned())
+    }
+
+    #[test]
+    fn proxies_dict_shape() {
+        let p = proxy_settings(8443);
+        assert_eq!(p.http, Some(("127.0.0.1".to_owned(), 8443)));
+        assert_eq!(p.https, p.http);
+        assert!(p.exceptions.is_empty());
+        assert!(!p.exclude_simple);
+        let d = to_cf(&p);
+        let names = [
+            "ExceptionsList",
+            "ExcludeSimpleHostnames",
+            "HTTPEnable",
+            "HTTPPort",
+            "HTTPProxy",
+            "HTTPSEnable",
+            "HTTPSPort",
+            "HTTPSProxy",
+        ];
+        assert_eq!(d.len(), names.len());
+        for k in names {
+            assert!(d.find(CFString::new(k)).is_some(), "missing {k}");
+        }
+    }
+
+    #[test]
+    fn existing_proxy_parses_flags() {
+        let none = Plist::Dict(vec![("HTTPEnable".into(), n(0))]);
+        assert_eq!(describe(&parse_global(&none), None), None);
+
+        let corp = Plist::Dict(vec![
+            ("HTTPEnable".into(), n(1)),
+            ("HTTPPort".into(), n(3128)),
+            ("HTTPProxy".into(), s("proxy.corp")),
+            ("ProxyAutoConfigEnable".into(), n(1)),
+        ]);
+        let d = describe(&parse_global(&corp), Some(8443)).unwrap();
+        assert!(
+            d.contains("HTTP proxy proxy.corp:3128") && d.contains("PAC"),
+            "{d}"
+        );
+
+        let ours = Plist::Dict(vec![
+            ("HTTPEnable".into(), n(1)),
+            ("HTTPPort".into(), n(8443)),
+            ("HTTPProxy".into(), s("127.0.0.1")),
+            ("HTTPSEnable".into(), n(1)),
+            ("HTTPSPort".into(), n(8443)),
+            ("HTTPSProxy".into(), s("127.0.0.1")),
+        ]);
+        assert_eq!(describe(&parse_global(&ours), Some(8443)), None);
+        // Another port, or no own port given, is someone else's.
+        assert!(describe(&parse_global(&ours), Some(9000)).is_some());
+        assert!(describe(&parse_global(&ours), None).is_some());
+
+        let socks = Plist::Dict(vec![("SOCKSEnable".into(), n(1))]);
+        assert!(
+            describe(&parse_global(&socks), None)
+                .unwrap()
+                .contains("SOCKS")
+        );
+        let ours_plus_pac = Plist::Dict(vec![
+            ("HTTPEnable".into(), n(1)),
+            ("HTTPPort".into(), n(8443)),
+            ("HTTPProxy".into(), s("::1")),
+            ("ProxyAutoDiscoveryEnable".into(), n(1)),
+        ]);
+        assert!(
+            describe(&parse_global(&ours_plus_pac), Some(8443))
+                .unwrap()
+                .contains("auto-discovery")
+        );
+    }
+
+    /// Needs root (writing the dynamic store). Run by hand:
+    /// `sudo cargo test -p netsec-dns --lib -- --ignored override_removed_on_drop`
+    #[test]
+    #[ignore = "needs root"]
+    fn override_removed_on_drop() {
+        let reader = Store::new("netsec.proxy.test").unwrap();
+        let o = ProxyOverride::start(ProxyTarget::OwnService, 18443).unwrap();
+        assert!(reader.value(PROXY_KEY).is_some());
+        drop(o);
+        assert!(reader.value(PROXY_KEY).is_none());
+    }
+}
