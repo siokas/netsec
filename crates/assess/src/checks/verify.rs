@@ -8,6 +8,7 @@ use crate::cvedb::r#match::{CveMatch, match_cves};
 use crate::recog::recognise::{Evidence, Recognised, recognise, recognise_live};
 use futures::future::BoxFuture;
 use netsec_proto::v1::{DeviceDetail, PortDetail, Severity};
+use netsec_scan::probe::identify_banner_for_port;
 
 pub struct VerifyHttpUnauth;
 pub struct VerifyBanner;
@@ -127,6 +128,7 @@ impl Check for VerifyHttpUnauth {
     }
     fn applies(&self, _: &DeviceDetail, port: &PortDetail) -> bool {
         port.http.is_some()
+            && !CONNECT_ONLY.contains(&port.port)
             && (port
                 .version
                 .as_deref()
@@ -139,7 +141,11 @@ impl Check for VerifyHttpUnauth {
     fn run<'a>(&'a self, ctx: &'a CheckCtx<'a>) -> BoxFuture<'a, Vec<AssessFinding>> {
         // The store is not Sync: resolve everything that needs it before the future is built.
         let ip = device_ip(ctx.dev);
-        let ts = targets(ctx, &HTTP_KINDS);
+        let ts = if CONNECT_ONLY.contains(&ctx.port.port) {
+            Vec::new()
+        } else {
+            targets(ctx, &HTTP_KINDS)
+        };
         let Some(ip) = ip.filter(|_| !ts.is_empty()) else {
             return Box::pin(async { vec![] });
         };
@@ -232,9 +238,12 @@ impl Check for VerifyBanner {
             }
             let raw = conn.banner(ip, port.port).await;
             let text = String::from_utf8_lossy(&raw);
-            // Recog sees the greeting line as the scanner stores it; the alias path keeps
+            // Recog sees the text the scanner would have stored for this greeting, and only
+            // when the scanner reads the same service as the stored port. The alias path keeps
             // searching the whole reply.
-            let line = text.lines().next().unwrap_or_default().trim();
+            let (svc, stored) = identify_banner_for_port(port.port, &raw);
+            let same_service = format!("{svc:?}").eq_ignore_ascii_case(&port.service);
+            let stored = stored.filter(|_| same_service).unwrap_or_default();
             ts.into_iter()
                 .filter(|(r, _)| {
                     is_confirmed(
@@ -243,7 +252,7 @@ impl Check for VerifyBanner {
                         if r.evidence == Evidence::Alias {
                             &text
                         } else {
-                            line
+                            &stored
                         },
                     )
                 })
@@ -556,6 +565,105 @@ mod tests {
         };
         assert!(!VerifyBanner.applies(&dev(vec![]), &p));
         let (f, audit) = run_on(&recog_store(), &VerifyBanner, p, &conn, "r5").await;
+        assert!(f.is_empty() && audit.is_empty());
+        assert!(conn.calls.lock().unwrap().is_empty());
+    }
+
+    /// Recog-only banner product: Dropbear is not one of the 16 aliases.
+    fn dropbear_store() -> crate::cvedb::CveStore {
+        let mut s = store();
+        s.upsert(
+            &[crate::cvedb::CveRow {
+                id: "CVE-2099-0002".into(),
+                published_ms: 1,
+                modified_ms: 1,
+                cvss: Some(8.0),
+                severity: Severity::High,
+                summary: "x".into(),
+                kev: false,
+                kev_added_ms: None,
+                epss: None,
+                epss_percentile: None,
+            }],
+            &[crate::cvedb::CpeRange {
+                cve_id: "CVE-2099-0002".into(),
+                vendor: "dropbear_ssh_project".into(),
+                product: "dropbear_ssh".into(),
+                version_start: Some("2019.78".into()),
+                version_end: Some("2019.78".into()),
+                start_incl: true,
+                end_incl: true,
+            }],
+        )
+        .unwrap();
+        s
+    }
+
+    fn dropbear_port(service: &str) -> PortDetail {
+        let mut p = port(22, service);
+        p.version = Some("dropbear_2019.78".into());
+        p
+    }
+
+    fn greeting(g: &str) -> FakeConnector {
+        FakeConnector {
+            banner_reply: g.as_bytes().to_vec(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn banner_confirms_recog_recognition_from_live_greeting() {
+        let p = dropbear_port("ssh");
+        let r = crate::recog::recognise::recognise(&p);
+        assert_eq!(r.len(), 1, "{r:?}");
+        assert_eq!(r[0].evidence, Evidence::Banner);
+        let conn = greeting("SSH-2.0-dropbear_2019.78\r\n");
+        let (f, audit) = run_on(&dropbear_store(), &VerifyBanner, p, &conn, "b1").await;
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].cve_id.as_deref(), Some("CVE-2099-0002"));
+        assert_eq!(f[0].confidence, Confidence::Confirmed);
+        assert_eq!(audit.len(), 1);
+        assert_eq!(conn.calls.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn banner_does_not_confirm_other_live_version() {
+        let conn = greeting("SSH-2.0-dropbear_2020.81\r\n");
+        let (f, audit) = run_on(
+            &dropbear_store(),
+            &VerifyBanner,
+            dropbear_port("ssh"),
+            &conn,
+            "b2",
+        )
+        .await;
+        assert!(f.is_empty());
+        assert_eq!(audit.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn banner_does_not_confirm_when_live_service_differs() {
+        // The stored port says ssh; the live greeting is an FTP one with the same text.
+        let conn = greeting("220 dropbear_2019.78\r\n");
+        let (f, _) = run_on(
+            &dropbear_store(),
+            &VerifyBanner,
+            dropbear_port("ssh"),
+            &conn,
+            "b3",
+        )
+        .await;
+        assert!(f.is_empty());
+    }
+
+    #[tokio::test]
+    async fn http_verify_never_probes_connect_only_ports() {
+        let mut p = http_with(Some("monit 5.6"), None);
+        p.port = 9100;
+        assert!(!VerifyHttpUnauth.applies(&dev(vec![]), &p));
+        let conn = reply("monit 5.6");
+        let (f, audit) = run_on(&recog_store(), &VerifyHttpUnauth, p, &conn, "b4").await;
         assert!(f.is_empty() && audit.is_empty());
         assert!(conn.calls.lock().unwrap().is_empty());
     }
