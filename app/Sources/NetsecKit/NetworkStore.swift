@@ -32,6 +32,8 @@ public final class NetworkStore {
     public let assess = AssessModel()
     /// The TLS Inspection page's CA, apps, bypass list and exchanges.
     public let tlsi = TlsiModel()
+    /// The Threat Intel page's lists and update.
+    public let intel = IntelModel()
     /// Bumped on every change so views can animate or throttle.
     public private(set) var revision: UInt64 = 0
     /// When paused, updates are buffered by the daemon-side snapshot instead.
@@ -64,6 +66,14 @@ public final class NetworkStore {
             }
             self.request(make, reply: reply)
         }
+        intel.send = { [weak self] make, reply in
+            guard let self else { return }
+            guard self.client.state.isConnected else {
+                reply(.error(ErrorMsg(id: nil, code: ErrorCode.unavailable.rawValue, message: "Not connected to the daemon.")))
+                return
+            }
+            self.request(make, reply: reply)
+        }
     }
 
     public func start() { client.start() }
@@ -86,12 +96,16 @@ public final class NetworkStore {
         assess.supported = client.capabilities.contains("assess")
         tlsi.reset()
         tlsi.supported = client.capabilities.contains("tlsi")
+        intel.reset()
+        intel.supported = client.capabilities.contains("intel")
         var topics: [Topic] = [.flows, .apps, .dns, .status, .findings, .rules, .devices]
         if assess.supported == true { topics.append(.assess) }
         if tlsi.supported == true { topics.append(.tlsi) }
+        if intel.supported == true { topics.append(.intel) }
         client.send(.subscribe(id: client.makeID(), topics: topics))
         if tlsi.supported == true { tlsi.refresh() }
         if assess.supported == true { assess.refresh() }
+        if intel.supported == true { intel.refresh() }
     }
 
     private func failPending(_ message: String) {
@@ -365,6 +379,8 @@ public final class NetworkStore {
             assess.apply(msg)
         case .tlsiStatus:
             tlsi.apply(msg)
+        case .intelStatus:
+            intel.apply(msg)
         default:
             break
         }

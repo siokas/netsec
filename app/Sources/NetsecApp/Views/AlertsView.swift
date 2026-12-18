@@ -211,6 +211,7 @@ struct AlertDetail: View {
         case "scan.detect": "Scan detection"
         case "rules": "Rule"
         case "devices.scan": "Devices"
+        case "intel.match": "Threat intel"
         default: finding.toolId
         }
     }
@@ -251,6 +252,17 @@ struct AlertDetail: View {
             add("Port", "port")
             add("Evidence", "evidence")
             add("What to do", "remediation")
+        case "intel.match":
+            add("Listed", "indicator")
+            add("List", "feed_name")
+            add("Threat", "threat")
+            add("First seen", "first_seen")
+            add("Host", "host")
+            add("Address", "remote_ip")
+            add("Port", "remote_port")
+            if let ms = d["list_updated_ms"]?.number {
+                out.append(("List updated", Date(timeIntervalSince1970: ms / 1000).formatted(date: .abbreviated, time: .shortened)))
+            }
         default:
             if case .object(let o) = d {
                 for k in o.keys.sorted() { out.append((k, o[k]!.display)) }

@@ -15,7 +15,7 @@ public enum FlowState: String, Codable, Sendable { case active, closed }
 public enum NameSource: String, Codable, Sendable { case sni, dns, none }
 public enum SigningStatus: String, Codable, Sendable { case valid, adhoc, unsigned, invalid, unknown }
 public enum CaptureMode: String, Codable, Sendable { case pktap, bpf, replay }
-public enum Topic: String, Codable, Sendable { case flows, apps, dns, status, findings, rules, devices, assess, tlsi }
+public enum Topic: String, Codable, Sendable { case flows, apps, dns, status, findings, rules, devices, assess, tlsi, intel }
 public enum Severity: String, Codable, Sendable, CaseIterable, Comparable, Hashable {
     case info, low, medium, high, critical
     /// A severity this app does not know (a newer daemon). Shown as a risk, never as clean.
@@ -690,6 +690,7 @@ public enum ServerMessage: Sendable {
     case caCert(CaCert)
     case exchanges(ExchangesReply)
     case headerValue(HeaderValue)
+    case intelStatus(IntelStatus)
     case ok(Pong)
     case pong(Pong)
     case error(ErrorMsg)
@@ -715,6 +716,7 @@ public enum ServerMessage: Sendable {
         case .caCert(let m): m.id
         case .exchanges(let m): m.id
         case .headerValue(let m): m.id
+        case .intelStatus(let m): m.id
         case .ok(let m), .pong(let m): m.id
         case .error(let m): m.id
         default: nil
@@ -757,6 +759,7 @@ extension ServerMessage: Decodable {
         case "ca_cert": self = .caCert(try CaCert(from: decoder))
         case "exchanges": self = .exchanges(try ExchangesReply(from: decoder))
         case "header_value": self = .headerValue(try HeaderValue(from: decoder))
+        case "intel_status": self = .intelStatus(try IntelStatus(from: decoder))
         case "ok": self = .ok(try Pong(from: decoder))
         case "pong": self = .pong(try Pong(from: decoder))
         case "error": self = .error(try ErrorMsg(from: decoder))
@@ -818,6 +821,10 @@ public enum ClientMessage: Sendable {
     case getExchanges(id: UInt64, appKey: String?, host: String?, sinceId: UInt64?, limit: UInt32)
     case revealHeader(id: UInt64, exchangeId: UInt64, name: String)
     case clearExchanges(id: UInt64)
+    case getIntelStatus(id: UInt64)
+    /// `abuseChKey` is optional and is sent in this one request only. Never log it.
+    case updateIntel(id: UInt64, abuseChKey: String?)
+    case cancelIntelUpdate(id: UInt64)
 
     public static let protocolVersion: UInt32 = 1
 
@@ -909,12 +916,19 @@ public enum ClientMessage: Sendable {
             ["type": "reveal_header", "id": id, "exchange_id": exchangeId, "name": name]
         case .clearExchanges(let id):
             ["type": "clear_exchanges", "id": id]
+        case .getIntelStatus(let id):
+            ["type": "get_intel_status", "id": id]
+        case .updateIntel(let id, let key):
+            ["type": "update_intel", "id": id].merging(key.map { ["abuse_ch_key": $0] } ?? [:]) { a, _ in a }
+        case .cancelIntelUpdate(let id):
+            ["type": "cancel_intel_update", "id": id]
         }
         return try JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys])
     }
 }
 
-/// Prints only the message type, so a request can never leak its contents (the NVD API key)
+/// Prints only the message type, so a request can never leak its contents (the NVD API key,
+/// the abuse.ch Auth-Key)
 /// into a log or a debugger line.
 extension ClientMessage: CustomStringConvertible, CustomDebugStringConvertible {
     public var description: String {
@@ -1332,3 +1346,56 @@ public struct ExchangesReply: Codable, Sendable { public var id: UInt64?; public
 
 /// Reply to `reveal_header` only.
 public struct HeaderValue: Codable, Sendable { public var id: UInt64?; public var exchangeId: UInt64; public var name: String; public var value: String }
+
+// MARK: Threat intel
+
+public enum IntelFeedState: String, Codable, Sendable, Hashable {
+    case ok, needsKey = "needs_key", failed, never
+    /// A state this app does not know (a newer daemon).
+    case unknown
+
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = IntelFeedState(rawValue: raw) ?? .unknown
+    }
+}
+
+/// One abuse.ch list as the daemon holds it.
+public struct IntelFeedStatus: Codable, Sendable, Hashable, Identifiable {
+    public var id: String
+    public var name: String
+    public var entries: UInt64
+    public var updatedMs: Int64?
+    public var state: IntelFeedState
+    /// Why the last update of this list failed; never holds a URL.
+    public var error: String?
+
+    public init(id: String, name: String, entries: UInt64, updatedMs: Int64? = nil,
+                state: IntelFeedState, error: String? = nil) {
+        self.id = id; self.name = name; self.entries = entries
+        self.updatedMs = updatedMs; self.state = state; self.error = error
+    }
+}
+
+public struct IntelStatus: Codable, Sendable, Hashable {
+    public var id: UInt64?
+    public var feeds: [IntelFeedStatus]
+    public var updating: Bool
+    public var total: UInt64
+    /// The list being downloaded, or a note on the last update.
+    public var progress: String?
+
+    public init(id: UInt64? = nil, feeds: [IntelFeedStatus], updating: Bool = false, total: UInt64,
+                progress: String? = nil) {
+        self.id = id; self.feeds = feeds; self.updating = updating; self.total = total; self.progress = progress
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UInt64.self, forKey: .id)
+        feeds = try c.decodeIfPresent([IntelFeedStatus].self, forKey: .feeds) ?? []
+        updating = try c.decodeIfPresent(Bool.self, forKey: .updating) ?? false
+        total = try c.decodeIfPresent(UInt64.self, forKey: .total) ?? 0
+        progress = try c.decodeIfPresent(String.self, forKey: .progress)
+    }
+}

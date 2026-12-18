@@ -169,6 +169,38 @@ struct ProtocolTests {
         #expect(!without.contains("nvd_api_key"))
     }
 
+    @Test("Threat intel messages match the Rust fixtures, and the abuse.ch key is never printed")
+    func intelMessages() throws {
+        func object(_ d: Data) throws -> NSDictionary {
+            try #require(JSONSerialization.jsonObject(with: d) as? NSDictionary)
+        }
+        guard case .intelStatus(let s) = try ServerMessage.decode(try fixture("server_intel_status.json")) else {
+            Issue.record("intel_status"); return
+        }
+        #expect(s.id == 60)
+        #expect(s.feeds.map(\.id) == ["feodo", "threatfox", "urlhaus"])
+        #expect(s.feeds[1].state == .needsKey && s.feeds[2].state == .failed)
+        #expect(s.feeds[2].error?.contains("HTTP 403") == true && s.feeds[0].updatedMs == 1765823000000)
+        #expect(s.updating && s.total == 1205 && s.progress == "Feodo Tracker")
+        // An older or newer daemon: missing optional fields and an unknown state still decode.
+        let odd = Data(#"{"type":"intel_status","feeds":[{"id":"new","name":"New","entries":1,"state":"paused"}],"updating":false,"total":1}"#.utf8)
+        guard case .intelStatus(let o) = try ServerMessage.decode(odd) else { Issue.record("odd"); return }
+        #expect(o.feeds[0].state == .unknown && o.progress == nil)
+        let pairs: [(ClientMessage, String)] = [
+            (.getIntelStatus(id: 60), "client_get_intel_status.json"),
+            (.updateIntel(id: 61, abuseChKey: nil), "client_update_intel.json"),
+            (.cancelIntelUpdate(id: 62), "client_cancel_intel_update.json"),
+        ]
+        for (msg, file) in pairs {
+            #expect(try object(msg.encoded()) == (try object(fixture(file))), "\(file)")
+        }
+        let with = ClientMessage.updateIntel(id: 1, abuseChKey: "SECRET-KEY-123")
+        #expect(String(decoding: try with.encoded(), as: UTF8.self).contains("\"abuse_ch_key\":\"SECRET-KEY-123\""))
+        for text in ["\(with)", String(reflecting: with), String(describing: with)] {
+            #expect(!text.contains("SECRET"))
+        }
+    }
+
     @Test("Devices client messages match the Rust fixtures field for field")
     func deviceClientMessagesMatchRust() throws {
         func object(_ d: Data) throws -> NSDictionary {
