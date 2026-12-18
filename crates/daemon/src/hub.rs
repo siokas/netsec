@@ -1461,7 +1461,12 @@ impl Hub {
     /// New lists: a pointer swap, then every flow whose app is known is
     /// checked again (each flow alerts at most once per indicator).
     fn set_intel(&mut self, m: Arc<netsec_intel::Matcher>) {
-        self.intel = m;
+        let old = std::mem::replace(&mut self.intel, m);
+        // Freeing millions of entries takes a while: not on the hub's task.
+        // (Outside a runtime, in unit tests, it is freed here.)
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn_blocking(move || drop(old));
+        }
         let now = now_ms();
         let ids: Vec<u64> = self.flows.keys().copied().collect();
         for id in ids {

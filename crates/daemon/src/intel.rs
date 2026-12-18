@@ -185,6 +185,8 @@ pub fn start_with(
     }
     let (tx, rx) = mpsc::channel(32);
     let (jobs_tx, jobs_rx) = mpsc::unbounded_channel();
+    let (matchers, matchers_rx) = mpsc::unbounded_channel();
+    tokio::spawn(forward_matchers(matchers_rx, hub.req.clone()));
     let handle = IntelHandle {
         tx,
         enabled: cfg.enabled,
@@ -205,6 +207,7 @@ pub fn start_with(
         hub,
         seams,
         jobs_tx,
+        matchers,
     };
     (handle, tokio::spawn(actor.run(rx, jobs_rx)))
 }
@@ -288,6 +291,20 @@ struct Actor {
     hub: HubHandle,
     seams: Seams,
     jobs_tx: mpsc::UnboundedSender<JobMsg>,
+    /// New matchers for the hub, in order (see [`forward_matchers`]).
+    matchers: mpsc::UnboundedSender<Arc<Matcher>>,
+}
+
+/// Hands the hub each new matcher in turn, one send finished before the next.
+async fn forward_matchers(
+    mut rx: mpsc::UnboundedReceiver<Arc<Matcher>>,
+    hub: mpsc::Sender<HubReq>,
+) {
+    while let Some(m) = rx.recv().await {
+        if hub.send(HubReq::SetIntel(m)).await.is_err() {
+            break;
+        }
+    }
 }
 
 impl Actor {
@@ -355,12 +372,11 @@ impl Actor {
         }
     }
 
-    /// The hub swaps the pointer; nothing is built on its task.
+    /// The hub swaps the pointer; nothing is built on its task. Matchers
+    /// go through one queue to [`forward_matchers`], so they reach the hub
+    /// in the order they were made without holding up the actor.
     fn send_matcher(&self, m: Arc<Matcher>) {
-        let req = self.hub.req.clone();
-        tokio::spawn(async move {
-            let _ = req.send(HubReq::SetIntel(m)).await;
-        });
+        let _ = self.matchers.send(m);
     }
 
     async fn shutdown(&mut self, jobs: &mut mpsc::UnboundedReceiver<JobMsg>) {
@@ -1200,6 +1216,25 @@ mod tests {
         r.handle.shutdown().await;
         let (code, _) = err_code(&r.handle.call(upd(None)).await);
         assert!(matches!(code, ErrorCode::Unavailable | ErrorCode::Internal));
+    }
+
+    #[tokio::test]
+    async fn matchers_reach_the_hub_in_order() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        // A hub queue with room for one: later sends wait their turn.
+        let (hub_tx, mut hub_rx) = mpsc::channel(1);
+        tokio::spawn(forward_matchers(rx, hub_tx));
+        let made: Vec<Arc<Matcher>> = (0..20).map(|_| Arc::new(Matcher::default())).collect();
+        for m in &made {
+            tx.send(Arc::clone(m)).unwrap();
+        }
+        drop(tx);
+        let mut got = Vec::new();
+        while let Some(HubReq::SetIntel(m)) = hub_rx.recv().await {
+            got.push(m);
+        }
+        assert_eq!(got.len(), made.len());
+        assert!(got.iter().zip(&made).all(|(a, b)| Arc::ptr_eq(a, b)));
     }
 
     #[test]
