@@ -142,6 +142,7 @@ mod tests {
             now_ms: 0,
             audit: &audit,
             engagement_id: "e1",
+            cancel: Default::default(),
         };
         let c = CveMatch;
         assert!(!c.intrusive());
@@ -173,6 +174,7 @@ mod tests {
             now_ms: 0,
             audit,
             engagement_id: "e1",
+            cancel: Default::default(),
         }
     }
 

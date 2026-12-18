@@ -14,11 +14,14 @@ use futures::future::BoxFuture;
 use netsec_proto::v1::{DeviceDetail, PortDetail, Severity};
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
+use tokio_util::sync::CancellationToken;
 
 /// Re-probe seam. Reads only; the real impl reuses scan's deadline- and size-bounded probes.
 pub trait Connector: Send + Sync {
     /// Plain `GET path` (no body, no credentials); returns the raw reply, empty on failure.
     fn get<'a>(&'a self, ip: IpAddr, port: u16, path: &'a str) -> BoxFuture<'a, Vec<u8>>;
+    /// As [`Connector::get`], over TLS (certificate not validated, as in the Devices scan).
+    fn get_tls<'a>(&'a self, ip: IpAddr, port: u16, path: &'a str) -> BoxFuture<'a, Vec<u8>>;
     /// Connect and read the server-first banner; sends nothing.
     fn banner<'a>(&'a self, ip: IpAddr, port: u16) -> BoxFuture<'a, Vec<u8>>;
 }
@@ -26,16 +29,34 @@ pub trait Connector: Send + Sync {
 /// The real connector, wrapping `netsec_scan::probe`.
 pub struct ScanConnector;
 
+/// The one request the connector sends. `None` for a path that could break out of the
+/// request line.
+fn get_request(ip: IpAddr, path: &str) -> Option<String> {
+    (path.starts_with('/') && !path.bytes().any(|b| b <= b' ' || b == 0x7f)).then(|| {
+        format!(
+            "GET {path} HTTP/1.1\r\nHost: {ip}\r\nUser-Agent: netsec\r\nConnection: close\r\n\r\n"
+        )
+    })
+}
+
 impl Connector for ScanConnector {
     fn get<'a>(&'a self, ip: IpAddr, port: u16, path: &'a str) -> BoxFuture<'a, Vec<u8>> {
         Box::pin(async move {
-            if !path.starts_with('/') || path.bytes().any(|b| b <= b' ' || b == 0x7f) {
-                return Vec::new();
+            match get_request(ip, path) {
+                Some(req) => netsec_scan::probe::reprobe_exchange(ip, port, req.as_bytes()).await,
+                None => Vec::new(),
             }
-            let req = format!(
-                "GET {path} HTTP/1.1\r\nHost: {ip}\r\nUser-Agent: netsec\r\nConnection: close\r\n\r\n"
-            );
-            netsec_scan::probe::reprobe_exchange(ip, port, req.as_bytes()).await
+        })
+    }
+
+    fn get_tls<'a>(&'a self, ip: IpAddr, port: u16, path: &'a str) -> BoxFuture<'a, Vec<u8>> {
+        Box::pin(async move {
+            match get_request(ip, path) {
+                Some(req) => {
+                    netsec_scan::probe::reprobe_exchange_tls(ip, port, req.as_bytes()).await
+                }
+                None => Vec::new(),
+            }
         })
     }
 
@@ -53,6 +74,8 @@ pub struct CheckCtx<'a> {
     pub audit: &'a AuditLog,
     /// Engagement the audit entries are recorded under.
     pub engagement_id: &'a str,
+    /// The run's cancel token, for a check that sends more than one request.
+    pub cancel: CancellationToken,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -87,11 +110,17 @@ pub trait Check: Send + Sync {
 }
 
 pub fn builtin_checks() -> Vec<Box<dyn Check>> {
+    builtin_checks_with(crate::nuclei::check::DEFAULT_MAX_REQUESTS)
+}
+
+/// The built-in checks; `nuclei_max_requests` caps what `nuclei.http` sends to one port.
+pub fn builtin_checks_with(nuclei_max_requests: usize) -> Vec<Box<dyn Check>> {
     vec![
         Box::new(cve::CveMatch),
         Box::new(cred::CredExposure),
         Box::new(verify::VerifyHttpUnauth),
         Box::new(verify::VerifyBanner),
+        Box::new(crate::nuclei::NucleiHttp::bundled(nuclei_max_requests)),
     ]
 }
 
@@ -170,6 +199,8 @@ pub(crate) mod testutil {
     #[derive(Default)]
     pub struct FakeConnector {
         pub get_reply: Vec<u8>,
+        /// Reply per path; `get_reply` for a path not listed.
+        pub replies: std::collections::HashMap<String, Vec<u8>>,
         pub banner_reply: Vec<u8>,
         pub forbid: bool,
         pub calls: Mutex<Vec<String>>,
@@ -182,7 +213,16 @@ pub(crate) mod testutil {
                 .lock()
                 .unwrap()
                 .push(format!("get {port} {path}"));
-            let r = self.get_reply.clone();
+            let r = self.replies.get(path).unwrap_or(&self.get_reply).clone();
+            Box::pin(async move { r })
+        }
+        fn get_tls<'a>(&'a self, _: IpAddr, port: u16, path: &'a str) -> BoxFuture<'a, Vec<u8>> {
+            assert!(!self.forbid, "connector must not be used");
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("get_tls {port} {path}"));
+            let r = self.replies.get(path).unwrap_or(&self.get_reply).clone();
             Box::pin(async move { r })
         }
         fn banner<'a>(&'a self, _: IpAddr, port: u16) -> BoxFuture<'a, Vec<u8>> {
@@ -225,7 +265,8 @@ mod tests {
                 "cve.match",
                 "cred.exposure",
                 "verify.http.unauth",
-                "verify.banner"
+                "verify.banner",
+                "nuclei.http"
             ]
         );
         assert!(builtin_checks().iter().all(|c| !c.sends().is_empty()));

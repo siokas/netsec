@@ -23,6 +23,9 @@ impl Connector for NoTraffic {
     fn get<'a>(&'a self, _: IpAddr, _: u16, _: &'a str) -> BoxFuture<'a, Vec<u8>> {
         panic!("no probe expected")
     }
+    fn get_tls<'a>(&'a self, _: IpAddr, _: u16, _: &'a str) -> BoxFuture<'a, Vec<u8>> {
+        panic!("no probe expected")
+    }
     fn banner<'a>(&'a self, _: IpAddr, _: u16) -> BoxFuture<'a, Vec<u8>> {
         panic!("no probe expected")
     }

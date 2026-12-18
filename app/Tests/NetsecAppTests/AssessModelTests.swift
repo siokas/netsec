@@ -271,6 +271,11 @@ struct AssessModelTests {
         #expect(h.model.selectedEngagementID == "new")
     }
 
+    @Test func intrusiveChecksMatchTheDaemon() {
+        #expect(IntrusiveCheck.known.map(\.id) == ["verify.http.unauth", "verify.banner", "nuclei.http"])
+        #expect(IntrusiveCheck.known.allSatisfy { !$0.sends.isEmpty && $0.warning == nil })
+    }
+
     @Test func reportFilenameFromClientAndDate() {
         let d = Date(timeIntervalSince1970: 1_765_900_000)
         let name = AssessText.reportFilename(client: "Acme Ltd / Athens", date: d, ext: "pdf")

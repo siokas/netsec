@@ -8,13 +8,14 @@ pub mod cvedb;
 pub mod engagement;
 pub mod error;
 pub mod gate;
+pub mod nuclei;
 pub mod recog;
 pub mod remediation;
 pub mod report;
 pub mod run;
 
 pub use audit::{AuditEntry, AuditLog};
-pub use checks::{AssessFinding, Check, CheckCtx, Connector, builtin_checks};
+pub use checks::{AssessFinding, Check, CheckCtx, Connector, builtin_checks, builtin_checks_with};
 pub use engagement::{Engagement, EngagementState, Engagements};
 pub use error::AssessError;
 pub use gate::{DenyReason, GateDecision, NetworkContext, gate};

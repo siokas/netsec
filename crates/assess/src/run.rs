@@ -181,6 +181,13 @@ pub type RanSet = BTreeSet<(String, u16, String)>;
 fn base_check(f: &AssessFinding) -> &str {
     if f.cve_id.is_some() {
         "cve.match"
+    } else if f
+        .check_id
+        .strip_prefix(crate::nuclei::check::CHECK_ID)
+        .is_some_and(|rest| rest.starts_with('/'))
+    {
+        // One finding per template (`nuclei.http/<template id>`), all from one check.
+        crate::nuclei::check::CHECK_ID
     } else {
         &f.check_id
     }
@@ -280,6 +287,7 @@ struct ReleaseRecog;
 impl Drop for ReleaseRecog {
     fn drop(&mut self) {
         crate::recog::release();
+        crate::nuclei::release();
     }
 }
 
@@ -349,6 +357,7 @@ pub async fn run_assessment_detailed(
                     now_ms: now(),
                     audit,
                     engagement_id: &eng.id,
+                    cancel: cancel.clone(),
                 };
                 let fs = c.run(&ctx).await;
                 *summary.ran.entry(c.id().into()).or_default() += 1;
@@ -1425,5 +1434,90 @@ mod tests {
         .await;
         assert_eq!(a.state, "cancelled");
         assert!(a.findings.is_empty());
+    }
+
+    fn nuclei_checks() -> Vec<Box<dyn Check>> {
+        use crate::nuclei::tests::{tpl, word};
+        let ts = vec![tpl(
+            "git-config",
+            netsec_proto::v1::Severity::Medium,
+            &["/.git/config"],
+            vec![word(&["[core]"])],
+        )];
+        vec![Box::new(crate::nuclei::NucleiHttp::with(
+            std::sync::Arc::new(crate::nuclei::Compiled::new(ts)),
+            10,
+        ))]
+    }
+
+    async fn go_nuclei(
+        eng: &Engagement,
+        conn: &FakeConnector,
+        env: &Env,
+        existing: Option<&Assessment>,
+    ) -> (Assessment, RunSummary) {
+        let n = net();
+        run_assessment_detailed(
+            vec![apache_dev()],
+            &nuclei_checks(),
+            eng,
+            Some(&n),
+            KEY,
+            &store(),
+            conn,
+            &env.audit,
+            &|| 1_000,
+            &|_| {},
+            &CancellationToken::new(),
+            existing,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn nuclei_is_skipped_until_opted_in() {
+        let env = Env::new("nuclei-off");
+        let conn = FakeConnector {
+            forbid: true,
+            ..Default::default()
+        };
+        let (a, s) = go_nuclei(&eng("10.0.0.0/24", vec![]), &conn, &env, None).await;
+        assert_eq!(s.skipped.get("nuclei.http"), Some(&1));
+        assert!(a.findings.is_empty());
+    }
+
+    #[tokio::test]
+    async fn nuclei_finding_is_stored_per_template_and_resolved_when_gone() {
+        let env = Env::new("nuclei-on");
+        let hit = FakeConnector {
+            get_reply: b"HTTP/1.1 200 OK\r\n\r\n[core]\n".to_vec(),
+            ..Default::default()
+        };
+        // The family id opts the check in.
+        let e = eng("10.0.0.0/24", vec!["nuclei"]);
+        let (a, s) = go_nuclei(&e, &hit, &env, None).await;
+        assert_eq!(s.ran.get("nuclei.http"), Some(&1));
+        assert_eq!(a.findings.len(), 1);
+        assert_eq!(
+            finding_key(&a.findings[0].finding),
+            "10.0.0.5|80|check|nuclei.http/git-config"
+        );
+        assert_eq!(a.findings[0].state, "open");
+
+        let miss = FakeConnector {
+            get_reply: b"HTTP/1.1 404 Not Found\r\n\r\nno".to_vec(),
+            ..Default::default()
+        };
+        let (b, _) = go_nuclei(&e, &miss, &env, Some(&a)).await;
+        assert_eq!(b.findings.len(), 1);
+        assert_eq!(b.findings[0].state, "resolved");
+
+        // Not opted in on a later run: the finding is carried forward, not resolved.
+        let off = FakeConnector {
+            forbid: true,
+            ..Default::default()
+        };
+        let (c, _) = go_nuclei(&eng("10.0.0.0/24", vec![]), &off, &env, Some(&a)).await;
+        assert_eq!(c.findings[0].state, "open");
     }
 }

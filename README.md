@@ -56,7 +56,7 @@ The design and the phase history are in [docs/PROPOSAL.md](docs/PROPOSAL.md).
 | `crates/capture-bpf` | `PacketSource` over libpcap (pktap, or per-interface BPF) |
 | `crates/procmap` | socket → pid → executable / bundle / code signature |
 | `crates/scan` | `netsec-scan`: the Devices scanner (target checks, ARP discovery, TCP connect scan, read-only service probes, risk checks, OS guess) |
-| `crates/assess` | `netsec-assess`: the Assessment engine (SQLite CVE store with NVD, CISA KEV and EPSS updates, product recognition with bundled Rapid7 Recog fingerprints, version matching, the check plugins `cve.match`, `cred.exposure` and `verify.*`, the engagement gate, the audit log, the HTML report) |
+| `crates/assess` | `netsec-assess`: the Assessment engine (SQLite CVE store with NVD, CISA KEV and EPSS updates, product recognition with bundled Rapid7 Recog fingerprints, version matching, the check plugins `cve.match`, `cred.exposure`, `verify.*` and `nuclei.http` (with a bundled safe subset of the Nuclei templates), the engagement gate, the audit log, the HTML report) |
 | `crates/intel` | `netsec-intel`: the abuse.ch list parsers (Feodo Tracker, URLhaus, ThreatFox), a single-file ZIP reader, the local list store, the exact-match matcher and the update job. No FFI |
 | `crates/tlsi` | `netsec-tlsi`: the local CA and leaf certificates, the CONNECT proxy (tunnel or intercept), the HTTP/1.1 exchange parser, body previews and the bounded in-memory exchange store. No FFI |
 | `crates/dns` | `netsec-dns`: the forwarder (UDP and TCP on loopback, limits, decision trait) and `sysdns`, the configd session that adds and removes the DNS override |
@@ -139,6 +139,7 @@ The Assessment page turns the device inventory from a Devices scan into a vulner
 - **Default-credential exposure.** A device is flagged as likely exposed to default credentials from what the Devices probes already saw: a login page on a product known to ship with factory defaults, or a service that asks for no authentication. netsec never tries a login.
 - **Safe active verification.** An opt-in check can confirm that a service behaves like a vulnerable version. It sends a plain `GET /` or reads a banner. It sends no payload and never logs in.
   An enabled verify check now also reaches ports that were recognised from a `Server` header (`verify.http.unauth`) or from a banner (`verify.banner`), not only the ports it reached before. It never acts on a product recognised from a page title, and never on the raw-print and LPD ports. It sends one probe and writes one audit entry per port and check. A finding from a Recog recognition is confirmed only when the live reply is recognised as the same product and version and, for banners, the same service. A finding from the built-in alias list is confirmed when the live reply shows the same version text, as before this change. It stays inside the engagement gate and the audit log.
+- **Web interface checks with Nuclei templates.** An opt-in check, `nuclei.http`, requests fixed paths on each web port and reports exposed files, misconfigurations and admin panels. It sends plain `GET` requests only. See [Nuclei templates](#nuclei-templates).
 
 **Authorised use only.** Use it only on networks you own or have written permission to assess. The daemon enforces this itself; the app cannot widen it. An assessment belongs to an **engagement**, which records the client, the scope (private IPv4 CIDRs), who authorised the work, an optional reference (ticket or statement of work line) and the time window. Before any active check:
 - an engagement must be active and the device must be inside its scope;
@@ -174,7 +175,30 @@ Recognising products compiles the fingerprint patterns the first time they are n
 
 Includes fingerprints from Rapid7 Recog (BSD-2-clause), see `crates/assess/recog/LICENSE`.
 
-**No exploits, no logins.** netsec ships no exploit code and performs no logins. Default-credential risk is detected from existing probe data only. Trying credentials against a device is not built in: it is a documented plugin point that BACKLOG can supply for an engagement, and nothing in this repository does it.
+#### Nuclei templates
+
+The check `nuclei.http` runs a safe subset of the [ProjectDiscovery Nuclei templates](https://github.com/projectdiscovery/nuclei-templates). netsec does not run the `nuclei` program: it reads the templates itself, so every request goes through the engagement gate, the rate limit and the audit log. The check is off until you switch on "Check web interfaces with Nuclei templates" for an engagement.
+
+**What is bundled.** A pinned copy, converted to netsec's own format: `crates/assess/nuclei/templates.json`. `COMMIT` names the upstream commit, and `SKIPPED` lists what was left out and why. The copy is refreshed only when someone runs `scripts/update-nuclei.sh <commit>` by hand; templates are never downloaded at build time or at run time. The current copy has 1,616 templates (989 info, 185 low, 166 medium, 258 high, 18 critical) out of 3,361 read from the upstream folders `http/exposures`, `http/misconfiguration` and `http/exposed-panels`. The `cves`, `default-logins` and `technologies` folders are not read.
+
+**What counts as safe.** A template is accepted only when all of this holds:
+
+- It is one HTTP `GET` request block with no raw request, body, custom header, cookie, payload list, fuzzing, variable or scripting.
+- It does not ask to follow redirects.
+- Every path starts at the site root and uses only letters, digits and `/ . - _ ~`. No query string, no `%`, no `..`. At most 8 paths.
+- Every matcher is a word, a regular expression or a status code, on the body, the headers or both.
+- At least one word or regular expression must be found in the reply. A template that would match on a status code alone is refused.
+- It is not tagged as intrusive, as an attack class (for example `rce`, `sqli`, `lfi`) or as a CVE.
+
+The bundled format has no field for a method, a header, a body or a variable, so it cannot carry one. The daemon checks each template again when it loads the file. Extractors are dropped: nothing is pulled out of a reply.
+
+**What it sends.** On each port where the Devices scan saw HTTP (never the raw-print and LPD ports), one `GET` per distinct path, over TLS on an HTTPS port (certificate not validated, as in Devices). Many templates share a path, so `/` is requested once for all of them. Each request is written to the audit log before it is sent, and is paced by `rate_per_sec`. A run sends at most `nuclei_max_requests_per_port` requests to one port (default 200): `/` first, then the paths of the most severe templates. The default reaches 725 of the 1,616 templates, including every critical one and 242 of the 258 high ones. Covering all of them takes 1,259 requests per web port, about a minute per port at the default rate; set the limit to 1300 for that.
+
+**What a finding says.** One finding per matched template and port: the template's name and severity, and the evidence "Nuclei template <id> matched: GET <path> answered <status>". Nothing from the reply is stored, because an exposed file can contain secrets. The confidence is "likely": the reply was seen live, but a template can match a page that only looks like the product. A finding is resolved when the check runs on that port again and the template no longer matches.
+
+Includes templates from ProjectDiscovery nuclei-templates (MIT), see `crates/assess/nuclei/LICENSE`.
+
+**No exploits, no logins.** netsec ships no exploit code and performs no logins. Default-credential risk is detected from existing probe data only. Trying credentials against a device is not built in: it is a documented plugin point that BACKLOG can supply for an engagement, and nothing in this repository does it. The Nuclei check keeps to this: it reads fixed paths with plain `GET` requests, and templates that exploit, inject or log in are not bundled.
 
 **Active checks need the network.** Checks that send traffic run only while this Mac is on the scoped network (see the gate above). Without it they are skipped and counted in the run summary, and the passive findings still appear.
 
@@ -182,7 +206,7 @@ Includes fingerprints from Rapid7 Recog (BSD-2-clause), see `crates/assess/recog
 
 **The report.** The report is a BACKLOG-branded HTML document: an executive summary, recommended actions, findings by severity, per-device detail with evidence, and the engagement's authorisation record with the audit entries. "Recommended actions" lists the first step for each affected service, most urgent first; several findings that one upgrade settles are one row naming the newest fixed version. On screen and as HTML the report is dark navy; printed or saved as PDF it uses dark text on white, because a PDF does not carry the dark page background. The app saves it or prints it to PDF; the daemon writes no report file. Resolved findings are left out of it. Findings can be acknowledged on the page.
 
-**Configuration.** In `[assess]` of `netsecd.toml`: `enabled` (default `true`), `rate_per_sec` (default 20, probes per second during a run), `max_in_flight` (default 64, range 1 to 256), `connect_timeout_ms` (default 3000), `nvd_api_key`, and the paths `engagements_path`, `assessments_path`, `cve_db_path` and `audit_path`. `--no-assess` and replay mode turn the actor off, and the Assessment requests then return `unavailable`.
+**Configuration.** In `[assess]` of `netsecd.toml`: `enabled` (default `true`), `rate_per_sec` (default 20, probes per second during a run), `max_in_flight` (default 64, range 1 to 256), `connect_timeout_ms` (default 3000), `nuclei_max_requests_per_port` (default 200, range 1 to 2000), `nvd_api_key`, and the paths `engagements_path`, `assessments_path`, `cve_db_path` and `audit_path`. `--no-assess` and replay mode turn the actor off, and the Assessment requests then return `unavailable`.
 
 **Limits.**
 - A run needs a device inventory from a Devices scan. It warns when that inventory is more than 24 hours old, and still runs.
@@ -456,6 +480,7 @@ One trace stays outside this list. macOS keeps a record of past background items
 - **Devices: guesses.** The OS guess and the service version come from what the device says about itself and can be wrong. A device that does not answer ARP (for example one that sleeps) is shown offline until a scan finds it again.
 - **Assessment: matches are leads, not proof.** A CVE match comes from the version a service reports, so a backported fix or an unclear version can give a false positive or a miss. Only a verification that confirms it raises the confidence.
 - **Assessment: no credential login and no exploits.** Default-credential findings are exposure only. Whether a default login works is not tested.
+- **Assessment: Nuclei templates are a subset.** About half of the upstream templates in the three folders are left out, most of them because they follow redirects. A device that redirects `/` to a login page is therefore missed by many panel templates. A template match is a lead to check by hand, not proof. A request that gets no reply counts as "no match", so a finding can be marked resolved by a run in which the device did not answer; it comes back on the next run that reaches it.
 - **Assessment: the CVE database is manual.** It is only as fresh as your last update, and an empty one blocks runs.
 - **Assessment: reports are one frame.** A very large report may need findings acknowledged or resolved, or the scope narrowed. A device inventory older than 24 hours still runs, with a warning.
 - **Threat intel: exact hosts, public lists, this Mac only.** A subdomain of a listed host does not match, a match is not proof of infection, and the URLhaus and ThreatFox parsers have not been verified against a live keyed download. See [Threat intelligence](#threat-intelligence).
