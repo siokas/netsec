@@ -1807,6 +1807,13 @@
           "type": "boolean",
           "default": false
         },
+        "fingerprints": {
+          "description": "Passive fingerprint evidence, at most one entry per kind (TCP SYN,\nTCP SYN+ACK, DHCP, LLDP, CDP, SSDP server, SSDP user agent).",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/FingerprintEvidence"
+          }
+        },
         "names": {
           "$ref": "#/$defs/DeviceNames"
         },
@@ -2014,6 +2021,10 @@
             "null"
           ]
         },
+        "private_mac": {
+          "description": "The MAC address is locally administered: randomised by the device or\nset by software, so it names no maker. Omitted when false.",
+          "type": "boolean"
+        },
         "top_risk": {
           "description": "Highest severity among risks not resolved.",
           "anyOf": [
@@ -2023,6 +2034,13 @@
             {
               "type": "null"
             }
+          ]
+        },
+        "vendor": {
+          "description": "Maker of the network adapter, from the IEEE registry entry for the\nMAC address. Absent when the address is not registered, the bundled\ntable is empty, or the address is a private one.",
+          "type": [
+            "string",
+            "null"
           ]
         }
       },
@@ -2577,6 +2595,37 @@
       },
       "required": [
         "findings"
+      ]
+    },
+    "FingerprintEvidence": {
+      "description": "One piece of passive fingerprint evidence: something the device sent on\nits own that this Mac heard. Nothing was sent to obtain it.",
+      "type": "object",
+      "properties": {
+        "guess": {
+          "description": "Operating system or model the value points to. Starts with\n`\"probably \"` when only a broad rule matched.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "seen_ms": {
+          "description": "When it was last heard.",
+          "type": "integer",
+          "format": "int64"
+        },
+        "source": {
+          "description": "`\"tcp\"`, `\"dhcp\"`, `\"lldp\"`, `\"cdp\"` or `\"ssdp\"`.",
+          "type": "string"
+        },
+        "text": {
+          "description": "The raw value, printable ASCII, at most 256 bytes. For `tcp` it is\n`SYN` or `SYN+ACK` and a p0f-style signature.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "source",
+        "text",
+        "seen_ms"
       ]
     },
     "Flow": {

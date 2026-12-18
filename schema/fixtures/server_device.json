@@ -18,7 +18,8 @@
       "online": true,
       "first_seen_ms": 1765000000000,
       "last_seen_ms": 1765823150000,
-      "is_self": false
+      "is_self": false,
+      "vendor": "Synology Incorporated"
     },
     "names": {
       "mdns": "nas.local",
@@ -112,6 +113,20 @@
         "last_seen_ms": 1765823150000
       }
     ],
-    "answers_all_ports": false
+    "answers_all_ports": false,
+    "fingerprints": [
+      {
+        "source": "tcp",
+        "text": "SYN+ACK 4:64:0:1460:65160,7:mss,sok,ts,nop,ws:df:0",
+        "guess": "Linux 3.x or newer, or Android",
+        "seen_ms": 1765823140000
+      },
+      {
+        "source": "ssdp",
+        "text": "server \"Linux/4.4.180 UPnP/1.0 MiniUPnPd/2.1\"",
+        "guess": "Linux 4.4.180",
+        "seen_ms": 1765820000000
+      }
+    ]
   }
 }
