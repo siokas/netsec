@@ -110,28 +110,51 @@ pub trait Fetch {
     ) -> impl Future<Output = Result<Vec<u8>, FetchError>> + Send;
 }
 
-/// HTTPS only (also after a redirect), 120 s per download.
+/// Most redirects followed in one download.
+const MAX_REDIRECTS: usize = 5;
+
+/// Whether a redirect to `next` is followed. `previous` is the chain so far,
+/// its first entry the URL first asked for (which may hold the key). Only
+/// https, only to the first URL's own host, at most [`MAX_REDIRECTS`].
+fn follow_redirect(next: &reqwest::Url, previous: &[reqwest::Url]) -> bool {
+    let Some(first) = previous.first() else {
+        return false;
+    };
+    next.scheme() == "https"
+        && previous.len() < MAX_REDIRECTS
+        && next.host_str().is_some()
+        && next.host_str() == first.host_str()
+}
+
+/// The download client: https only, redirects as [`follow_redirect`]
+/// allows, and no `Referer` header, which would carry the previous URL
+/// (and so the key) to the next request.
+fn client() -> Result<reqwest::Client, FetchError> {
+    let policy = reqwest::redirect::Policy::custom(|a| {
+        if follow_redirect(a.url(), a.previous()) {
+            a.follow()
+        } else {
+            a.stop()
+        }
+    });
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(120))
+        .user_agent("netsec")
+        .https_only(true)
+        .referer(false)
+        .redirect(policy)
+        .build()
+        .map_err(|_| FetchError::Network)
+}
+
+/// HTTPS only (also after a redirect, and only to the same host), 120 s per download.
 pub struct HttpFetch {
     http: reqwest::Client,
 }
 
 impl HttpFetch {
     pub fn new() -> Result<Self, FetchError> {
-        let policy = reqwest::redirect::Policy::custom(|a| {
-            if a.url().scheme() != "https" || a.previous().len() >= 5 {
-                a.stop()
-            } else {
-                a.follow()
-            }
-        });
-        let http = reqwest::Client::builder()
-            .timeout(Duration::from_secs(120))
-            .user_agent("netsec")
-            .https_only(true)
-            .redirect(policy)
-            .build()
-            .map_err(|_| FetchError::Network)?;
-        Ok(Self { http })
+        Ok(Self { http: client()? })
     }
 }
 
@@ -160,7 +183,7 @@ impl Fetch for HttpFetch {
             let mut resp = req.send().await.map_err(|e| category(&e))?;
             let status = resp.status();
             if !status.is_success() {
-                // A redirect that was not followed (to plain http) ends here too.
+                // A redirect that was not followed (to plain http or another host) ends here too.
                 return Err(FetchError::Status(status.as_u16()));
             }
             let mut body = Vec::new();
@@ -581,6 +604,53 @@ mod tests {
             fetch_message(Feed::Feodo, FetchError::Status(502)),
             "Feodo Tracker: the server answered HTTP 502"
         );
+    }
+
+    fn url(s: &str) -> reqwest::Url {
+        s.parse().unwrap()
+    }
+
+    #[test]
+    fn redirect_to_another_host_is_refused() {
+        let first = [url("https://urlhaus-api.abuse.ch/v2/files/exports/K/recent.csv")];
+        assert!(!follow_redirect(&url("https://evil.example/x"), &first));
+        assert!(!follow_redirect(&url("https://abuse.ch/x"), &first));
+        // The first URL of the chain decides, not the latest one.
+        let chain = [
+            first[0].clone(),
+            url("https://urlhaus-api.abuse.ch/elsewhere"),
+        ];
+        assert!(!follow_redirect(&url("https://cdn.example/x"), &chain));
+    }
+
+    #[test]
+    fn redirect_to_the_same_host_over_https_is_followed() {
+        let first = [url("https://urlhaus-api.abuse.ch/v2/files/exports/K/recent.csv")];
+        assert!(follow_redirect(
+            &url("https://urlhaus-api.abuse.ch/v2/files/other.csv"),
+            &first
+        ));
+        // At most 5 redirects.
+        let five: Vec<reqwest::Url> = (0..5).map(|_| first[0].clone()).collect();
+        assert!(!follow_redirect(&first[0], &five));
+        assert!(!follow_redirect(&first[0], &[]), "no chain, no follow");
+    }
+
+    #[test]
+    fn redirect_to_plain_http_is_refused() {
+        let first = [url("https://feodotracker.abuse.ch/downloads/ipblocklist.csv")];
+        assert!(!follow_redirect(
+            &url("http://feodotracker.abuse.ch/downloads/ipblocklist.csv"),
+            &first
+        ));
+    }
+
+    #[test]
+    fn client_sends_no_referer() {
+        // reqwest's Debug output names `referer` only while it is turned on.
+        assert!(format!("{:?}", reqwest::Client::new()).contains("referer"));
+        let c = client().unwrap();
+        assert!(!format!("{c:?}").contains("referer"));
     }
 
     #[tokio::test]
