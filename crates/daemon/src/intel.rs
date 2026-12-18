@@ -951,6 +951,7 @@ mod tests {
             req: req_tx,
             events: events_tx,
             scan_enabled: false,
+            fingerprint_enabled: false,
         };
         let clock = Arc::new(Mutex::new(10 * MIN_INTERVAL_MS));
         let c = clock.clone();
@@ -1253,6 +1254,7 @@ mod tests {
             req: req_tx,
             events: events_tx,
             scan_enabled: false,
+            fingerprint_enabled: false,
         };
         let (handle, _task) = start_with(
             &cfg,
