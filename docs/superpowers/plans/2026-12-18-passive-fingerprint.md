@@ -41,10 +41,10 @@
 - `oui::Table::parse(text: &str) -> Table`, `Table::lookup(&self, mac: [u8; 6]) -> Option<&str>` (longest prefix of 36, 28, 24 bits), `oui::is_private(mac: [u8; 6]) -> bool`, `oui::vendor(mac) -> Option<&'static str>` over the embedded table.
 - `oui::import(csv: &str, out: &mut BTreeMap<(u64, u8), String>)` reading IEEE CSV rows `Registry,Assignment,Organization Name,Address` (quoted fields, doubled quotes), and `oui::render(&BTreeMap<..>) -> String`.
 
-- [ ] Tests: `lookup_prefers_longest_prefix`, `local_admin_is_private`, `import_handles_quoted_names`, `render_parse_round_trip`, `empty_table_is_valid`.
-- [ ] Implement; `cargo test -p netsec-fingerprint`.
-- [ ] `scripts/update-oui.sh`: curl `oui.csv`, `mam.csv`, `oui36.csv` from `https://standards-oui.ieee.org/{oui,oui28,oui36}/` with `--proto '=https'`, run `oui-import`, stage next to the destination and rename.
-- [ ] Commit.
+- [x] Tests: `lookup_prefers_longest_prefix`, `local_admin_is_private`, `import_handles_quoted_names`, `render_parse_round_trip`, `empty_table_is_valid`.
+- [x] Implement; `cargo test -p netsec-fingerprint`.
+- [x] `scripts/update-oui.sh`: curl `oui.csv`, `mam.csv`, `oui36.csv` from `https://standards-oui.ieee.org/{oui,oui28,oui36}/` with `--proto '=https'`, run `oui-import`, stage next to the destination and rename.
+- [x] Commit.
 
 ### Task 2: Observations, store, TCP signatures
 
@@ -56,8 +56,8 @@
 - `struct Store`; `Store::new(max_macs)`, `record(&mut self, obs: Observation, now_ms: i64)`, `get(&self, mac) -> Vec<(&Observation, i64)>`, `len()`.
 - `tcp::signature(ip_packet: &[u8]) -> Option<(bool /* syn+ack */, TcpSig)>`, `TcpSig: Display` in p0f notation, `tcp::classify(synack: bool, &TcpSig) -> Option<(&'static str, bool /* broad */)>`, `tcp::observe(mac, ip_packet) -> Option<Observation>`.
 
-- [ ] Tests: signatures built from etherparse packets for Linux, macOS and Windows option layouts give the expected strings and labels; unknown layout gives a raw signature and no guess; `store_is_bounded`; `store_keeps_newest_per_slot`; proptest `tcp_never_panics`; every entry of `tcp.fp` parses.
-- [ ] Implement; test; commit.
+- [x] Tests: signatures built from etherparse packets for Linux, macOS and Windows option layouts give the expected strings and labels; unknown layout gives a raw signature and no guess; `store_is_bounded`; `store_keeps_newest_per_slot`; proptest `tcp_never_panics`; every entry of `tcp.fp` parses.
+- [x] Implement; test; commit.
 
 ### Task 3: DHCP, LLDP, CDP, SSDP readers
 
@@ -65,8 +65,8 @@
 
 **Produces:** `dhcp::observe(udp_payload: &[u8]) -> Option<Observation>` (MAC from `chaddr`), `lldp::observe(mac, payload)`, `cdp::observe(mac, payload)` (payload starts at the CDP version byte), `ssdp::observe(mac, udp_payload)`.
 
-- [ ] Tests: one hand-built message per protocol with exact expected `text`, `guess` and `name`; relayed DHCP and server replies give `None`; proptests `*_never_panics`.
-- [ ] Implement; test; commit.
+- [x] Tests: one hand-built message per protocol with exact expected `text`, `guess` and `name`; relayed DHCP and server replies give `None`; proptests `*_never_panics`.
+- [x] Implement; test; commit.
 
 ### Task 4: Core parsing and analyzer
 
@@ -74,8 +74,8 @@
 
 **Produces:** `Net::Discovery(DiscoveryProto)` with `enum DiscoveryProto { Lldp, Cdp }`; `ParsedPacket::net_bytes: &'a [u8]`; `Interests::L2_DISCOVERY`; `Ctx::observations: &mut Vec<Observation>`; `Delta::observations: Vec<Observation>`; `FingerprintAnalyzer::new()` with id `fingerprint.passive`.
 
-- [ ] Tests: `lldp_frame_parses_as_discovery`, `cdp_frame_parses_as_discovery`, `net_bytes_starts_at_ip_header` (plain and VLAN-tagged); pipeline tests `arp_bound_synack_is_observed`, `forwarded_tcp_is_not_attributed`, `own_packets_are_skipped`, `repeat_is_suppressed_for_ten_minutes`, `tables_are_bounded`, `dhcp_needs_matching_source_mac`.
-- [ ] Implement; `cargo test -p netsec-core`; commit.
+- [x] Tests: `lldp_frame_parses_as_discovery`, `cdp_frame_parses_as_discovery`, `net_bytes_starts_at_ip_header` (plain and VLAN-tagged); pipeline tests `arp_bound_synack_is_observed`, `forwarded_tcp_is_not_attributed`, `own_packets_are_skipped`, `repeat_is_suppressed_for_ten_minutes`, `tables_are_bounded`, `dhcp_needs_matching_source_mac`.
+- [x] Implement; `cargo test -p netsec-core`; commit.
 
 ### Task 5: Protocol
 
@@ -83,7 +83,7 @@
 
 **Produces:** `DeviceSummary { vendor: Option<String>, private_mac: bool }`, `struct FingerprintEvidence { source: String, text: String, guess: Option<String>, seen_ms: i64 }`, `DeviceDetail { fingerprints: Vec<FingerprintEvidence> }`.
 
-- [ ] Add fields with serde defaults; update fixtures; `cargo test -p netsec-proto`; commit.
+- [x] Add fields with serde defaults; update fixtures; `cargo test -p netsec-proto`; commit.
 
 ### Task 6: Daemon
 
@@ -91,13 +91,13 @@
 
 **Produces:** `Config.fingerprint.enabled` (default `true`); `Inventory::apply_fingerprints(&mut self, mac: &str, evidence: &[p::FingerprintEvidence]) -> bool`; hub-to-actor channel `mpsc::Sender<Vec<Observation>>` (capacity 64, `try_send`).
 
-- [ ] Tests (run on a Mac): `old_inventory_without_fingerprints_loads`, `fingerprint_only_enriches_known_devices`, `scan_copies_stored_evidence`, `os_guess_prefers_scan_then_dhcp_then_tcp`, `dhcp_name_is_last_resort`.
-- [ ] Implement; commit.
+- [x] Tests (run on a Mac): `old_inventory_without_fingerprints_loads`, `fingerprint_only_enriches_known_devices`, `scan_copies_stored_evidence`, `os_guess_prefers_scan_then_dhcp_then_tcp`, `dhcp_name_is_last_resort`.
+- [x] Implement; commit.
 
 ### Task 7: App and docs
 
 **Files:** Modify `app/Sources/NetsecKit/Protocol.swift`, `app/Sources/NetsecApp/Views/{DevicesView,DeviceDetail}.swift`, `app/Tests/NetsecAppTests/ProtocolTests.swift`, `README.md`.
 
-- [ ] Decode the new fields (all optional); Maker column; Fingerprint section; one decoding test.
-- [ ] README: status line, repository layout row, a "Passive fingerprinting" part under Devices, known limitations.
-- [ ] Commit.
+- [x] Decode the new fields (all optional); Maker column; Fingerprint section; one decoding test.
+- [x] README: status line, repository layout row, a "Passive fingerprinting" part under Devices, known limitations.
+- [x] Commit.

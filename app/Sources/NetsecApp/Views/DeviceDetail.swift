@@ -71,6 +71,7 @@ struct DeviceInspector: View {
         Section("Device") {
             Fact("IP address", d.summary.ip, mono: true)
             Fact("Hardware address", d.summary.macLabel, mono: d.summary.hardwareAddress != nil)
+            if !d.summary.makerLabel.isEmpty { Fact("Maker", d.summary.makerLabel) }
             if let n = d.names.mdns { Fact("Bonjour name", n) }
             if let n = d.names.netbios {
                 Fact("NetBIOS name", d.names.workgroup.map { "\(n) (\($0))" } ?? n)
@@ -96,6 +97,18 @@ struct DeviceInspector: View {
             }
         }
 
+        if !d.fingerprints.isEmpty {
+            Section {
+                ForEach(Array(d.fingerprints.enumerated()), id: \.offset) { _, f in
+                    FingerprintRow(evidence: f)
+                }
+            } header: {
+                Text("Fingerprint")
+            } footer: {
+                Text("Heard from traffic this device sent on its own. Nothing was sent to it.")
+            }
+        }
+
         let (current, resolved) = RiskList.split(d.risks)
         Section("Risks") {
             if current.isEmpty {
@@ -115,6 +128,33 @@ struct DeviceInspector: View {
             }
             ForEach(d.ports) { PortRow(port: $0) }
         }
+    }
+}
+
+/// One piece of passive evidence: where it came from, what it points to, the
+/// raw value and when it was last heard. Device data is shown as text only.
+struct FingerprintRow: View {
+    let evidence: FingerprintEvidence
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(evidence.sourceLabel)
+                Spacer()
+                Text(Date(ms: evidence.seenMs), format: .relative(presentation: .named))
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+            }
+            if let guess = evidence.guess {
+                Text(guess).font(.callout).textSelection(.enabled)
+            }
+            Text(evidence.text)
+                .font(.callout.monospaced())
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+        }
+        .padding(.vertical, 2)
+        .accessibilityElement(children: .combine)
     }
 }
 
