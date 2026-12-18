@@ -119,11 +119,12 @@ max_tunnels = 1024        # tunnelled connections at once (1..=65536); more are 
 # Hosts never decrypted until you edit the list in the app (hostnames or *.suffix).
 bypass_default = ["*.apple.com", "*.icloud.com", "*.mzstatic.com", "*.apple-cloudkit.com"]
 # Where the temporary proxy entry is written:
-#   "own"     State:/Network/Service/netsec/Proxies (our own service id; default)
 #   "primary" State:/Network/Service/<primary service>/Proxies, only when that
-#             service has no proxy value of its own
-# Use whichever one `scutil --proxy` shows taking effect on your Mac.
-proxy_target = "own"
+#             service has no proxy value of its own (default)
+#   "own"     State:/Network/Service/netsec/Proxies (our own service id).
+#             macOS may publish this entry without applying it.
+# Check with `scutil --proxy` that the entry takes effect on your Mac.
+proxy_target = "primary"
 # CA key (tlsi-ca.key, root-only 0600) and certificate (tlsi-ca.pem).
 ca_dir = "/usr/local/etc/netsec"
 # Selected apps and bypass list, written by the daemon (root, mode 0600).

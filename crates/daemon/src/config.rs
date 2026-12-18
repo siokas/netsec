@@ -76,7 +76,9 @@ impl Default for TlsiConfig {
             ]
             .map(String::from)
             .to_vec(),
-            proxy_target: ProxyTargetConfig::Own,
+            // macOS applies only the primary service's proxy settings, so an
+            // entry on our own service id is published but not used.
+            proxy_target: ProxyTargetConfig::Primary,
             ca_dir: CONF_DIR.into(),
             state_path: PathBuf::from(CONF_DIR).join("tlsi.json"),
         }
@@ -753,7 +755,7 @@ mod tests {
                 "*.apple-cloudkit.com"
             ]
         );
-        assert_eq!(t.proxy_target, ProxyTargetConfig::Own);
+        assert_eq!(t.proxy_target, ProxyTargetConfig::Primary);
         assert_eq!(t.ca_dir, PathBuf::from("/usr/local/etc/netsec"));
         assert_eq!(
             t.state_path,
