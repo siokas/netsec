@@ -13,6 +13,7 @@ use crate::audit::AuditEntry;
 use crate::cvedb::epss::score_date;
 use crate::cvedb::r#match::Confidence;
 use crate::engagement::Engagement;
+use crate::remediation;
 use crate::run::{Assessment, StoredFinding};
 
 /// Escape text for HTML element content and quoted attribute values.
@@ -98,6 +99,115 @@ fn sort_findings(v: &mut [&StoredFinding]) {
     });
 }
 
+/// Remediation as a numbered list when it has several steps, as plain text otherwise.
+fn steps_html(text: &str) -> String {
+    let steps = remediation::steps(text);
+    if steps.len() < 2 {
+        return esc(text);
+    }
+    let mut o = String::from("<ol class=\"steps\">");
+    for s in steps {
+        let _ = write!(o, "<li>{}</li>", esc(s));
+    }
+    o.push_str("</ol>");
+    o
+}
+
+/// One row of "Recommended actions": what to do on one port, and how much it settles.
+struct Action {
+    device: String,
+    port: Option<u16>,
+    /// `(product, version)` of an upgrade step; several findings merge into the newest version.
+    upgrade: Option<(String, String)>,
+    text: String,
+    findings: usize,
+    severity: Severity,
+    fix_first: bool,
+}
+
+/// Groups the findings' first steps per device and port, in the order given (most urgent first).
+/// Upgrades of one product on one port become a single row naming the newest fixed version.
+fn actions(sorted: &[&StoredFinding]) -> Vec<Action> {
+    let mut out: Vec<Action> = Vec::new();
+    for sf in sorted {
+        let f = &sf.finding;
+        let Some(head) = remediation::headline(&f.remediation) else {
+            continue;
+        };
+        let upgrade = remediation::parse_upgrade(head).map(|(p, v)| (p.to_string(), v.to_string()));
+        let first = remediation::fix_first(f.kev, f.epss);
+        let same = out.iter_mut().find(|a| {
+            a.device == f.device_ip
+                && a.port == f.port
+                && match (&a.upgrade, &upgrade) {
+                    (Some((p, _)), Some((q, _))) => p == q,
+                    (None, None) => a.text == head,
+                    _ => false,
+                }
+        });
+        match same {
+            Some(a) => {
+                a.findings += 1;
+                a.severity = a.severity.max(f.severity);
+                a.fix_first |= first;
+                if let (Some((_, have)), Some((_, new))) = (&mut a.upgrade, &upgrade)
+                    && crate::cvedb::r#match::newer(new, have)
+                {
+                    have.clone_from(new);
+                }
+            }
+            None => out.push(Action {
+                device: f.device_ip.clone(),
+                port: f.port,
+                upgrade,
+                text: head.to_string(),
+                findings: 1,
+                severity: f.severity,
+                fix_first: first,
+            }),
+        }
+    }
+    out
+}
+
+fn actions_section(o: &mut String, sorted: &[&StoredFinding]) {
+    let rows = actions(sorted);
+    if rows.is_empty() {
+        return;
+    }
+    o.push_str(
+        "<section><h2>Recommended actions</h2><p class=\"muted\">The first step for each affected service, \
+most urgent first. The full steps are listed with each finding. These are general hardening steps: \
+netsec does not sign in to devices, so check each one against the device before you apply it.</p>\
+<table><thead><tr><th>#</th><th>Device</th><th>Action</th><th>Findings</th></tr></thead><tbody>",
+    );
+    for (i, a) in rows.iter().enumerate() {
+        let place = match a.port {
+            Some(p) => format!("{}:{p}", esc(&a.device)),
+            None => esc(&a.device),
+        };
+        let text = match &a.upgrade {
+            Some((p, v)) => format!("Upgrade {p} to {v} or later."),
+            None => a.text.clone(),
+        };
+        let sev = sev_name(a.severity);
+        let first = if a.fix_first {
+            "<span class=\"badge kev\">Fix first</span>"
+        } else {
+            ""
+        };
+        let _ = write!(
+            o,
+            "<tr><td>{}</td><td>{place}</td><td>{first}{}</td><td>{} <span class=\"badge b-{}\">{sev}</span></td></tr>",
+            i + 1,
+            esc(&text),
+            a.findings,
+            sev.to_lowercase()
+        );
+    }
+    o.push_str("</tbody></table></section>");
+}
+
 fn card(o: &mut String, sf: &StoredFinding) {
     let f = &sf.finding;
     let sev = sev_name(f.severity);
@@ -148,7 +258,7 @@ fn card(o: &mut String, sf: &StoredFinding) {
         o,
         "<dt>Evidence</dt><dd><pre>{}</pre></dd><dt>Remediation</dt><dd>{}</dd>",
         esc(&f.evidence),
-        esc(&f.remediation)
+        steps_html(&f.remediation)
     );
     let mut src: Vec<String> = f.sources.iter().map(|s| esc(s)).collect();
     if src.is_empty() {
@@ -178,7 +288,7 @@ fn section(o: &mut String, title: &str, intro: &str, items: &[&StoredFinding], c
 }
 
 const CSS: &str = "\
-:root{--navy:#0b1730;--card:#132243;--line:#233559;--text:#e8edf7;--muted:#a9b6d1;--accent:#4da3ff}\
+:root{--navy:#0b1730;--card:#132243;--line:#233559;--text:#e8edf7;--muted:#a9b6d1;--accent:#4da3ff;--badge:#2a3b63;--pre:#0b1730}\
 *{box-sizing:border-box}\
 body{margin:0;background:var(--navy);color:var(--text);font-family:Inter,-apple-system,'Segoe UI',Roboto,sans-serif;line-height:1.55}\
 main{max-width:980px;margin:0 auto;padding:32px 24px 64px}\
@@ -187,20 +297,23 @@ a{color:var(--accent)}\
 h1{margin:.4em 0 .2em;font-size:1.9rem}h2{margin-top:2.2em;font-size:1.35rem}h3{margin:.5em 0;font-size:1.05rem}\
 .muted{color:var(--muted)}.empty{color:var(--muted);font-style:italic}\
 .card{background:var(--card);border:1px solid var(--line);border-top:4px solid var(--accent);border-radius:8px;padding:16px 20px;margin:16px 0;break-inside:avoid}\
+.card>:first-child{margin-top:0}\
+.steps{margin:0;padding-left:1.3em}.steps li{margin:.25em 0}\
 .sev-critical{border-top-color:#ff4d6a}.sev-high{border-top-color:#ff8a3d}.sev-medium{border-top-color:#f2c94c}.sev-low{border-top-color:#4da3ff}.sev-info{border-top-color:#8896b3}\
 .potential .card{border-style:dashed}\
-.badge{display:inline-block;padding:2px 10px;border-radius:999px;font-size:.78rem;font-weight:700;margin-right:6px;background:#2a3b63;color:var(--text)}\
+.badge{display:inline-block;padding:2px 10px;border-radius:999px;font-size:.78rem;font-weight:700;margin-right:6px;background:var(--badge);color:var(--text)}\
 .b-critical{background:#ff4d6a;color:#1a0710}.b-high{background:#ff8a3d;color:#1f0f02}.b-medium{background:#f2c94c;color:#221b02}.b-low{background:#4da3ff;color:#02172e}\
 .kev{background:#fff;color:#a0001f}\
 .epss{background:#fff;color:#0b1f3a}\
 dl{display:grid;grid-template-columns:110px 1fr;gap:6px 14px;margin:0}dt{color:var(--muted)}dd{margin:0}\
-pre{margin:0;white-space:pre-wrap;word-break:break-word;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.85rem;background:#0b1730;padding:8px;border-radius:6px}\
+pre{margin:0;white-space:pre-wrap;word-break:break-word;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.85rem;background:var(--pre);padding:8px;border-radius:6px}\
 table{width:100%;border-collapse:collapse;font-size:.85rem;margin-top:12px}th,td{text-align:left;padding:6px 8px;border-bottom:1px solid var(--line);vertical-align:top;word-break:break-word}\
 .summary{display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:12px;margin:16px 0}\
 .summary .card{margin:0;text-align:center}.summary .n{font-size:1.8rem;font-weight:800}\
 footer{margin-top:48px;border-top:1px solid var(--line);padding-top:12px;color:var(--muted);font-size:.85rem}\
 @page{size:A4;margin:18mm 14mm 22mm;@bottom-right{content:'Page ' counter(page) ' of ' counter(pages)}}\
-@media print{body{background:var(--navy);-webkit-print-color-adjust:exact;print-color-adjust:exact}}";
+@media print{:root{--navy:#fff;--card:#f4f6fb;--line:#c3cde0;--text:#0b1730;--muted:#46546f;--accent:#1f6fd1;--badge:#dde4f1;--pre:#e9edf5}\
+body{-webkit-print-color-adjust:exact;print-color-adjust:exact}.kev,.epss{border:1px solid var(--line)}}";
 
 /// Render the full report. `inventory_scanned_ms` is when the device inventory was last
 /// scanned; `now_ms` is the generation time.
@@ -337,6 +450,10 @@ against that inventory by netsec {} between {} and {}. Only checks permitted by 
             .map_or_else(|| "(not finished)".to_string(), datetime)
     );
 
+    let mut by_urgency = findings.clone();
+    sort_findings(&mut by_urgency);
+    actions_section(&mut o, &by_urgency);
+
     // Affected devices overview.
     let mut devs: BTreeMap<(&str, &str), usize> = BTreeMap::new();
     for f in &findings {
@@ -406,6 +523,15 @@ Page numbers are added when printed.</footer></main></body></html>",
 mod tests {
     use super::*;
     use crate::checks::AssessFinding;
+
+    /// The PDF is printed without the dark page background, so print must use dark text on white.
+    #[test]
+    fn print_uses_dark_text_on_a_white_page() {
+        let print = CSS.split("@media print{").nth(1).expect("print block");
+        assert!(print.contains("--navy:#fff"));
+        assert!(print.contains("--text:#0b1730"));
+        assert!(!print.contains("background:var(--navy);-webkit"));
+    }
 
     #[test]
     fn epss_pct_formats() {

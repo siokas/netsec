@@ -75,6 +75,23 @@ struct AssessModelTests {
         #expect(h.model.potential.map(\.title) == ["A"])
     }
 
+    @Test func remediationSplitsIntoSteps() {
+        var f = finding("10.0.0.2", "A", .low, .likely)
+        f.remediation = "Check it.\n\n  Upgrade X to 1.2 or later.\n"
+        #expect(f.remediationSteps == ["Check it.", "Upgrade X to 1.2 or later."])
+        f.remediation = "Upgrade."
+        #expect(f.remediationSteps == ["Upgrade."])
+        f.remediation = ""
+        #expect(f.remediationSteps.isEmpty)
+    }
+
+    @Test func fixFirstFollowsKevAndEpss() {
+        #expect(finding("10.0.0.2", "A", .low, .likely, kev: true).fixFirst)
+        #expect(finding("10.0.0.2", "A", .low, .likely, epss: 0.10).fixFirst)
+        #expect(!finding("10.0.0.2", "A", .low, .likely, epss: 0.09).fixFirst)
+        #expect(!finding("10.0.0.2", "A", .low, .likely).fixFirst)
+    }
+
     @Test func epssLabelUsesOneDecimal() {
         #expect(finding("10.0.0.2", "A", .low, .likely, epss: 0.94358).epssLabel == "EPSS 94.4%")
         #expect(finding("10.0.0.2", "A", .low, .likely).epssLabel == nil)

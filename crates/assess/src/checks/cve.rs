@@ -56,7 +56,7 @@ fn finding(
     let (display, version) = (&r.display, &r.version);
     f.title = format!("{display} {version} is affected by {}", m.cve_id);
     f.remediation =
-        format!("Update {display} to a fixed release, or confirm the vendor backported the fix.");
+        crate::remediation::cve_steps(display, version, &m, &ctx.port.service, ctx.port.port);
     match (&r.fingerprint, r.db) {
         (Some(fingerprint), Some(db)) => {
             let from = match r.evidence {
@@ -260,9 +260,12 @@ mod tests {
             f[0].evidence,
             "Detected version Apache httpd 2.4.49 on port 80 falls in the affected range of CVE-2021-41773 in the local CVE store (version match only, not confirmed)."
         );
+        let steps = crate::remediation::steps(&f[0].remediation);
+        assert_eq!(steps.len(), 4);
+        // The seeded range ends inclusively at 2.4.49, so no fixed version is named.
         assert_eq!(
-            f[0].remediation,
-            "Update Apache httpd to a fixed release, or confirm the vendor backported the fix."
+            steps[1],
+            "Upgrade Apache httpd to a release later than 2.4.49; the CVE record lists 2.4.49 as the last affected version."
         );
         assert!(f[0].sources.is_empty());
     }

@@ -9,6 +9,7 @@ pub mod engagement;
 pub mod error;
 pub mod gate;
 pub mod recog;
+pub mod remediation;
 pub mod report;
 pub mod run;
 

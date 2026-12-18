@@ -259,3 +259,86 @@ fn no_epss_means_no_epss_text() {
     let h = render(&eng("X"), &a);
     assert!(!h.contains("EPSS"));
 }
+
+fn with_steps(title: &str, sev: Severity, steps: &str) -> StoredFinding {
+    let mut x = f(title, sev, Confidence::Potential, false, None);
+    x.finding.remediation = steps.into();
+    x
+}
+
+#[test]
+fn several_steps_are_a_numbered_list_and_one_step_is_plain() {
+    let a = asm(vec![with_steps(
+        "S",
+        Severity::High,
+        "Check it.\nUpgrade X to 1.2 or later.",
+    )]);
+    let h = render(&eng("X"), &a);
+    assert!(h.contains(
+        "<dt>Remediation</dt><dd><ol class=\"steps\"><li>Check it.</li><li>Upgrade X to 1.2 or later.</li></ol></dd>"
+    ));
+    let a = asm(vec![f(
+        "P",
+        Severity::High,
+        Confidence::Likely,
+        false,
+        None,
+    )]);
+    let h = render(&eng("X"), &a);
+    assert!(h.contains("<dt>Remediation</dt><dd>Upgrade.</dd>"));
+}
+
+#[test]
+fn recommended_actions_merge_upgrades_of_one_product_to_the_newest_version() {
+    let mut kev = with_steps(
+        "B",
+        Severity::Medium,
+        "Check.\nUpgrade OpenSSH to 9.6 or later.",
+    );
+    kev.finding.kev = true;
+    let a = asm(vec![
+        with_steps(
+            "A",
+            Severity::High,
+            "Check.\nUpgrade OpenSSH to 9.3 or later.",
+        ),
+        kev,
+        with_steps(
+            "C",
+            Severity::Low,
+            "Check.\nUpgrade OpenSSH to 8.9 or later.",
+        ),
+    ]);
+    let h = render(&eng("X"), &a);
+    let table = h
+        .split("<h2>Recommended actions</h2>")
+        .nth(1)
+        .and_then(|s| s.split("</table>").next())
+        .expect("actions section");
+    assert_eq!(table.matches("<tr><td>").count(), 1, "{table}");
+    assert!(table.contains("<td>192.168.1.10:22</td>"));
+    assert!(table.contains("Upgrade OpenSSH to 9.6 or later."));
+    assert!(table.contains("<span class=\"badge kev\">Fix first</span>"));
+    assert!(table.contains("<td>3 <span class=\"badge b-high\">High</span></td>"));
+}
+
+#[test]
+fn recommended_actions_keep_different_actions_apart_and_escape_them() {
+    let a = asm(vec![
+        with_steps("A", Severity::High, "Upgrade <b>X</b> to 2.0 or later."),
+        with_steps("B", Severity::High, "Change the default password."),
+    ]);
+    let h = render(&eng("X"), &a);
+    let table = h.split("<h2>Recommended actions</h2>").nth(1).unwrap();
+    let table = table.split("</table>").next().unwrap();
+    assert_eq!(table.matches("<tr><td>").count(), 2);
+    assert!(table.contains("Upgrade &lt;b&gt;X&lt;/b&gt; to 2.0 or later."));
+    assert!(!table.contains("<b>X</b>"));
+    assert!(!table.contains("Fix first"));
+}
+
+#[test]
+fn no_findings_means_no_recommended_actions() {
+    let h = render_report(&eng("X"), &asm(vec![]), &[], "0.1.0", 0, 0);
+    assert!(!h.contains("Recommended actions"));
+}

@@ -456,6 +456,7 @@ struct FindingInspector: View {
                     if let s = f.cvss { LabeledContent("CVSS", value: String(format: "%.1f", s)) }
                     LabeledContent("Confidence", value: f.confidence.label)
                     if f.kev { LabeledContent("Known exploited", value: "Yes") }
+                    if f.fixFirst { LabeledContent("Priority", value: "Fix first") }
                     if let detail = f.epssDetail { LabeledContent("EPSS", value: detail) }
                     if !f.sources.isEmpty { LabeledContent("Sources", value: f.sources.joined(separator: ", ")) }
                     LabeledContent("First seen", value: Date(ms: f.firstSeenMs), format: .dateTime)
@@ -464,8 +465,27 @@ struct FindingInspector: View {
                 if !f.evidence.isEmpty {
                     Section("Evidence") { Text(f.evidence).textSelection(.enabled) }
                 }
-                if !f.remediation.isEmpty {
-                    Section("What to do") { Text(f.remediation).textSelection(.enabled) }
+                if !f.remediationSteps.isEmpty {
+                    Section {
+                        let steps = f.remediationSteps
+                        if steps.count == 1 {
+                            Text(steps[0]).textSelection(.enabled)
+                        } else {
+                            ForEach(Array(steps.enumerated()), id: \.offset) { i, step in
+                                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                                    Text("\(i + 1).").monospacedDigit().foregroundStyle(.secondary)
+                                    Text(step).textSelection(.enabled)
+                                }
+                                .accessibilityElement(children: .combine)
+                            }
+                        }
+                    } header: {
+                        Text("What to do")
+                    } footer: {
+                        if f.remediationSteps.count > 1 {
+                            Text("General hardening steps. netsec does not sign in to devices, so check each step against the device.")
+                        }
+                    }
                 }
             }
             .formStyle(.grouped)

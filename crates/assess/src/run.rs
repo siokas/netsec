@@ -125,11 +125,16 @@ pub fn finding_key(f: &AssessFinding) -> String {
 }
 
 /// Folds `inc` into `base` (same key): highest confidence/severity/cvss/kev, evidence appended,
-/// sources unioned; title and remediation come from the higher-confidence finding.
+/// sources unioned; title and remediation come from the higher-confidence finding when it
+/// has them (a verify check confirms a finding without restating either).
 fn fold(base: &mut AssessFinding, inc: AssessFinding) {
     if inc.confidence > base.confidence {
-        base.title = inc.title.clone();
-        base.remediation = inc.remediation.clone();
+        if !inc.title.is_empty() {
+            base.title = inc.title.clone();
+        }
+        if !inc.remediation.is_empty() {
+            base.remediation = inc.remediation.clone();
+        }
     }
     base.confidence = base.confidence.max(inc.confidence);
     if inc.severity > base.severity {
@@ -1271,6 +1276,21 @@ mod tests {
         assert_eq!(a.findings.len(), 1);
         assert_eq!(a.findings[0].finding.epss, Some(0.2));
         assert_eq!(a.findings[0].finding.epss_percentile, Some(0.5));
+    }
+
+    #[test]
+    fn confirming_finding_without_text_keeps_title_and_steps() {
+        let mut base = f("cve.match", 80, Some("CVE-1"), Confidence::Potential);
+        base.title = "X 1.0 is affected by CVE-1".into();
+        base.remediation = "Check.\nUpgrade X to 1.1 or later.".into();
+        let mut inc = base.clone();
+        inc.title = String::new();
+        inc.remediation = String::new();
+        inc.confidence = Confidence::Confirmed;
+        fold(&mut base, inc);
+        assert_eq!(base.confidence, Confidence::Confirmed);
+        assert_eq!(base.title, "X 1.0 is affected by CVE-1");
+        assert_eq!(base.remediation, "Check.\nUpgrade X to 1.1 or later.");
     }
 
     #[test]

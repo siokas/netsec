@@ -25,6 +25,12 @@ pub struct CveMatch {
     pub epss: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub epss_percentile: Option<f32>,
+    /// First version outside the matched affected range (its exclusive upper bound).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fixed_in: Option<String>,
+    /// Last affected version, when the matched range ends inclusively.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_affected: Option<String>,
 }
 
 /// (banner prefix, vendor, product). Longer/more specific prefixes first.
@@ -72,6 +78,11 @@ fn cmp(a: &[u64], b: &[u64]) -> std::cmp::Ordering {
         }
     }
     std::cmp::Ordering::Equal
+}
+
+/// Whether version `a` is newer than `b`; false when either cannot be parsed.
+pub fn newer(a: &str, b: &str) -> bool {
+    matches!((parse(a), parse(b)), (Some(a), Some(b)) if cmp(&a, &b).is_gt())
 }
 
 /// Whether `v` lies within the range. Unparseable versions or bounds never
@@ -131,6 +142,8 @@ pub fn match_cves(
             confidence: Confidence::Potential,
             epss: cve.epss,
             epss_percentile: cve.epss_percentile,
+            fixed_in: r.version_end.clone().filter(|_| !r.end_incl),
+            last_affected: r.version_end.clone().filter(|_| r.end_incl),
         });
     }
     Ok(out)

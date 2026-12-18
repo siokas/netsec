@@ -1070,6 +1070,16 @@ public struct AssessFinding: Codable, Sendable, Hashable, Identifiable {
 
     private static let posix = Locale(identifier: "en_US_POSIX")
 
+    /// The remediation text as steps, one per non-empty line (older findings have one).
+    public var remediationSteps: [String] {
+        remediation.split(whereSeparator: \.isNewline)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+    }
+
+    /// Handle before the others: known exploited, or EPSS at or above 10% (the report's rule).
+    public var fixFirst: Bool { kev || (epss ?? 0) >= 0.10 }
+
     /// "EPSS 94.4%", the same text as the report; nil without a score.
     public var epssLabel: String? {
         guard let epss else { return nil }
