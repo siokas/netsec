@@ -75,6 +75,10 @@ pub enum ClientMessage {
     GetIntelStatus(Simple),
     UpdateIntel(UpdateIntel),
     CancelIntelUpdate(Simple),
+    // External posture (see `docs/PROTOCOL.md`, "Assessment"). Capability `external`.
+    StartExternal(StartExternal),
+    CancelExternal(Simple),
+    GetExternal(EngagementRef),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -131,6 +135,9 @@ pub enum Topic {
     Tlsi,
     /// Threat intel: `intel_status` on subscribe, then during and after an update.
     Intel,
+    /// External posture: `external_posture` on subscribe while a run is in
+    /// progress, then during and at the end of each run.
+    External,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -317,6 +324,8 @@ pub enum ServerMessage {
     HeaderValue(HeaderValue),
     // Threat intel.
     IntelStatus(IntelStatus),
+    /// Reply to `start_external` and `get_external`; pushed on the `external` topic.
+    ExternalPosture(ExternalPosture),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -600,6 +609,9 @@ impl ClientMessage {
             Self::RevealHeader(m) => m.id,
             Self::GetIntelStatus(m) | Self::CancelIntelUpdate(m) => m.id,
             Self::UpdateIntel(m) => m.id,
+            Self::StartExternal(m) => m.id,
+            Self::CancelExternal(m) => m.id,
+            Self::GetExternal(m) => m.id,
         }
     }
 }

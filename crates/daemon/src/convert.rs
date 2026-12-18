@@ -253,6 +253,79 @@ pub fn assess_finding(s: &netsec_assess::StoredFinding) -> p::ProtoFinding {
     }
 }
 
+/// An engagement's external posture: its stored record (if any) plus the
+/// run in progress (`progress` is `Some` while one runs).
+pub fn external_posture(
+    id: Option<u64>,
+    engagement_id: &str,
+    rec: Option<&netsec_assess::ExternalRecord>,
+    progress: Option<&str>,
+    crtsh: bool,
+    internetdb: bool,
+) -> p::ExternalPosture {
+    use netsec_assess::StepState as S;
+    use netsec_assess::external::external_key;
+    p::ExternalPosture {
+        id,
+        engagement_id: engagement_id.into(),
+        running: progress.is_some(),
+        progress: progress.map(str::to_owned),
+        started_ms: rec.map(|r| r.started_ms),
+        finished_ms: rec.and_then(|r| r.finished_ms),
+        state: rec.map(|r| r.state.clone()),
+        steps: rec
+            .map(|r| {
+                r.steps
+                    .iter()
+                    .map(|s| p::ExternalStep {
+                        step: s.step.clone(),
+                        state: match s.state {
+                            S::Ok => p::ExternalStepState::Ok,
+                            S::Failed => p::ExternalStepState::Failed,
+                            S::Skipped => p::ExternalStepState::Skipped,
+                        },
+                        message: s.message.clone(),
+                        at_ms: s.at_ms,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        hostnames: rec
+            .map(|r| {
+                r.hostnames
+                    .iter()
+                    .map(|h| p::ExternalHostnames {
+                        domain: h.domain.clone(),
+                        names: h.names.clone(),
+                        truncated: h.truncated,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        findings: rec
+            .map(|r| {
+                r.findings
+                    .iter()
+                    .map(|f| p::ProtoExternalFinding {
+                        key: external_key(f),
+                        check_id: f.check_id.clone(),
+                        target: f.target.clone(),
+                        severity: f.severity,
+                        title: f.title.clone(),
+                        evidence: f.evidence.clone(),
+                        remediation: f.remediation.clone(),
+                        state: f.state.clone(),
+                        first_seen_ms: f.first_seen_ms,
+                        last_seen_ms: f.last_seen_ms,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default(),
+        crtsh,
+        internetdb,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

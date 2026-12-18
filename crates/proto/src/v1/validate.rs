@@ -191,13 +191,17 @@ impl ClientMessage {
                     window(a, b)?;
                 }
             }
-            Self::CloseEngagement(r) | Self::GetAssessFindings(r) | Self::GetReport(r) => {
+            Self::CloseEngagement(r)
+            | Self::GetAssessFindings(r)
+            | Self::GetReport(r)
+            | Self::GetExternal(r) => {
                 engagement_id(&r.engagement_id)?;
             }
             Self::SetIntrusive(s) => {
                 engagement_id(&s.engagement_id)?;
                 checks(&s.checks)?;
             }
+            Self::StartExternal(s) => engagement_id(&s.engagement_id)?,
             Self::StartAssessment(s) => {
                 engagement_id(&s.engagement_id)?;
                 if s.devices.len() > MAX_DEVICES
@@ -275,6 +279,7 @@ impl ClientMessage {
             | Self::ClearExchanges(_)
             | Self::ListEngagements(_)
             | Self::CancelAssessment(_)
+            | Self::CancelExternal(_)
             | Self::CancelCveUpdate(_)
             | Self::GetCveDbStatus(_)
             | Self::DeleteRule(_)

@@ -27,7 +27,7 @@
 //! than one frame is shrunk by trimming the audit appendix; if it still does
 //! not fit, the reply is an `internal` error.
 
-use crate::config::AssessConfig;
+use crate::config::{AssessConfig, ExternalConfig};
 use crate::convert;
 use crate::frames::{FRAME_BUDGET, encoded_len};
 use crate::hub::{Event, HubHandle};
@@ -36,17 +36,20 @@ use futures::future::{BoxFuture, LocalBoxFuture};
 use netsec_assess::checks::ScanConnector;
 use netsec_assess::cvedb::nvd::{self, UpdateProgress, UpdateSummary};
 use netsec_assess::cvedb::{Counts, CveStore, epss};
+use netsec_assess::external::dns::{DnsClient, NetTransport, Resolver};
+use netsec_assess::external::http::{Capped, Fetch, FetchError, HttpFetch};
+use netsec_assess::external::{ExternalEnv, run_external};
 use netsec_assess::{
     AssessError, Assessment, Assessments, AuditEntry, AuditLog, Check, Connector, Engagement,
-    EngagementState, Engagements, NetworkContext, RunProgress, builtin_checks_with, render_report,
-    run_assessment_detailed,
+    EngagementState, Engagements, ExternalRecord, ExternalSettings, ExternalStore, NetworkContext,
+    RunProgress, builtin_checks_with, render_report, run_assessment_detailed,
 };
 use netsec_proto::v1::{self as p, ClientMessage, DeviceDetail, ErrorCode, ServerMessage, Topic};
 use netsec_scan::job::Env;
 use netsec_scan::target::{Attached, Ipv4Net};
 use std::collections::HashMap;
 use std::future::Future;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -67,6 +70,10 @@ const GATEWAY_ARP_TIMEOUT: Duration = Duration::from_secs(3);
 const NET_POLL: Duration = Duration::from_secs(1);
 /// Evidence is cut to this when a findings reply would not fit in a frame.
 const EVIDENCE_SHORT: usize = 512;
+/// Hostnames kept per domain when an external posture would not fit in a frame.
+const HOSTNAMES_SHORT: usize = 50;
+const BUSY_ANY: &str = "an assessment, an external run or a CVE update is already running";
+const BUSY_DEVICE: &str = "an assessment or a CVE update is already running";
 
 /// Fetches Devices-tool data (`get_networks`, `get_devices`, `get_device`).
 pub type DeviceSource =
@@ -96,6 +103,11 @@ pub fn real_updater() -> Updater {
     })
 }
 
+/// Reads this Mac's DNS resolvers (the network's own servers).
+pub type SystemResolvers = Arc<dyn Fn() -> std::io::Result<Vec<SocketAddr>> + Send + Sync>;
+/// Builds the DNS client an external run uses for the given servers.
+pub type MakeResolver = Arc<dyn Fn(Vec<SocketAddr>) -> Arc<dyn Resolver> + Send + Sync>;
+
 /// Everything the actor touches outside itself, injectable for tests.
 pub struct Seams {
     /// Live interfaces, default gateway and ARP.
@@ -106,6 +118,10 @@ pub struct Seams {
     pub updater: Updater,
     /// Live attachment re-check period during a run.
     pub net_poll: Duration,
+    /// HTTPS for crt.sh and InternetDB.
+    pub fetch: Arc<dyn Fetch>,
+    pub system_resolvers: SystemResolvers,
+    pub make_resolver: MakeResolver,
 }
 
 pub enum Req {
@@ -118,6 +134,11 @@ pub enum Req {
         id: Option<u64>,
         reply: oneshot::Sender<Vec<ServerMessage>>,
     },
+    /// What a new `external` subscriber is sent first.
+    ExternalSnapshot {
+        id: Option<u64>,
+        reply: oneshot::Sender<Vec<ServerMessage>>,
+    },
     /// Cancels any job and waits briefly for it to save. Replies when done.
     Shutdown { reply: oneshot::Sender<()> },
 }
@@ -127,6 +148,8 @@ pub struct AssessHandle {
     tx: mpsc::Sender<Req>,
     /// Runs and CVE updates are allowed (reported by `get_tools`).
     pub enabled: bool,
+    /// External runs are allowed (reported by `get_tools` as `assess.external`).
+    pub external_enabled: bool,
 }
 
 fn error(id: Option<u64>, code: ErrorCode, message: impl Into<String>) -> ServerMessage {
@@ -157,6 +180,20 @@ impl AssessHandle {
         rx.await.unwrap_or_default()
     }
 
+    /// The messages a new subscriber to the `external` topic gets first.
+    pub async fn external_snapshot(&self, id: Option<u64>) -> Vec<ServerMessage> {
+        let (reply, rx) = oneshot::channel();
+        if self
+            .tx
+            .send(Req::ExternalSnapshot { id, reply })
+            .await
+            .is_err()
+        {
+            return Vec::new();
+        }
+        rx.await.unwrap_or_default()
+    }
+
     pub async fn shutdown(&self) {
         let (reply, rx) = oneshot::channel();
         if self.tx.send(Req::Shutdown { reply }).await.is_ok() {
@@ -171,8 +208,18 @@ fn now_ms() -> i64 {
 
 /// Starts the actor on the real system. `allowed` is `Err(why)` when runs and
 /// CVE updates are refused (replay, `--no-assess`, `assess.enabled = false`).
+/// Answers every request with a network error: used when the HTTPS client cannot be built.
+struct NoFetch;
+
+impl Fetch for NoFetch {
+    fn get<'a>(&'a self, _url: &'a str, _max: usize) -> BoxFuture<'a, Result<Capped, FetchError>> {
+        Box::pin(async { Err(FetchError::Network) })
+    }
+}
+
 pub fn start(
     cfg: &AssessConfig,
+    ext: &ExternalConfig,
     allowed: Result<(), String>,
     devices: crate::devices::DevicesHandle,
     hub: HubHandle,
@@ -187,8 +234,16 @@ pub fn start(
         cfg.rate_per_sec,
         Duration::from_millis(cfg.connect_timeout_ms),
     ));
-    start_with(
+    let (fetch, fetch_ok): (Arc<dyn Fetch>, bool) = match HttpFetch::new() {
+        Ok(f) => (Arc::new(f), true),
+        Err(e) => {
+            tracing::error!(error = %e, "cannot build the HTTPS client; external runs are off");
+            (Arc::new(NoFetch), false)
+        }
+    };
+    let (mut handle, task) = start_with(
         cfg,
+        ext,
         allowed,
         hub,
         Seams {
@@ -198,12 +253,21 @@ pub fn start(
             now: Arc::new(now_ms),
             updater: real_updater(),
             net_poll: NET_POLL,
+            fetch,
+            system_resolvers: Arc::new(netsec_dns::sysdns::read_upstreams),
+            make_resolver: Arc::new(|servers| {
+                let r: Arc<dyn Resolver> = Arc::new(DnsClient::new(servers, NetTransport));
+                r
+            }),
         },
-    )
+    );
+    handle.external_enabled &= fetch_ok;
+    (handle, task)
 }
 
 pub fn start_with(
     cfg: &AssessConfig,
+    ext: &ExternalConfig,
     allowed: Result<(), String>,
     hub: HubHandle,
     seams: Seams,
@@ -229,11 +293,25 @@ pub fn start_with(
             Assessments::default()
         }
     };
+    // Same rule as the other files: a damaged one is reported and never overwritten.
+    let (external, ext_damaged) = match ExternalStore::load(&ext.path) {
+        Ok(s) => (s, None),
+        Err(e) => {
+            tracing::error!(error = %e, path = %ext.path.display(), "cannot read external.json; external runs are off");
+            (
+                ExternalStore::default(),
+                Some(format!(
+                    "external.json is damaged ({e}); external runs are off until it is moved aside"
+                )),
+            )
+        }
+    };
     let (tx, rx) = mpsc::channel(32);
     let (jobs_tx, jobs_rx) = mpsc::unbounded_channel();
     let handle = AssessHandle {
         tx,
         enabled: allowed.is_ok(),
+        external_enabled: allowed.is_ok() && ext.enabled && ext_damaged.is_none(),
     };
     let nvd_key = (!cfg.nvd_api_key.is_empty()).then(|| cfg.nvd_api_key.clone());
     let actor = Actor {
@@ -256,6 +334,12 @@ pub fn start_with(
         last_epss_error: None,
         counts: CveInfo::default(),
         inventory_ms: HashMap::new(),
+        ext_cfg: ext.clone(),
+        ext_settings: ext.settings(),
+        external_path: ext.path.clone(),
+        external,
+        ext_damaged,
+        ext: None,
     };
     (handle, tokio::spawn(actor.run(rx, jobs_rx)))
 }
@@ -322,16 +406,25 @@ impl Connector for PacedConnector {
 
 // ---- jobs ------------------------------------------------------------------
 
+/// Which job a thread runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JobKind {
+    Run,
+    Update,
+    External,
+}
+
 /// Messages from a job thread to the actor.
 enum JobMsg {
     Run(RunProgress),
     RunDone(RunOutcome),
     Update(UpdateProgress),
     UpdateDone(Result<UpdateSummary, AssessError>),
+    /// What the external run is doing.
+    External(String),
+    ExternalDone(Result<ExternalRecord, String>),
     /// The job thread ended without reporting (panic or no runtime).
-    Crashed {
-        run: bool,
-    },
+    Crashed(JobKind),
 }
 
 struct RunOutcome {
@@ -343,14 +436,14 @@ struct RunOutcome {
 /// Reports a crash if a job thread unwinds before it could report.
 struct CrashGuard {
     tx: mpsc::UnboundedSender<JobMsg>,
-    run: bool,
+    kind: JobKind,
     armed: bool,
 }
 
 impl Drop for CrashGuard {
     fn drop(&mut self) {
         if self.armed {
-            let _ = self.tx.send(JobMsg::Crashed { run: self.run });
+            let _ = self.tx.send(JobMsg::Crashed(self.kind));
         }
     }
 }
@@ -386,6 +479,77 @@ struct RunJob {
     done: u32,
     total: u32,
     findings: u32,
+}
+
+struct ExtJob {
+    engagement_id: String,
+    cancel: CancellationToken,
+    progress: String,
+}
+
+/// Configured resolvers (port 53) when any, else the system's; loopback and
+/// unspecified addresses dropped either way.
+fn external_resolvers(
+    configured: &[IpAddr],
+    system: &dyn Fn() -> std::io::Result<Vec<SocketAddr>>,
+) -> Vec<SocketAddr> {
+    let usable = |a: &SocketAddr| {
+        let ip = a.ip().to_canonical();
+        !ip.is_loopback() && !ip.is_unspecified()
+    };
+    let list = if configured.is_empty() {
+        match system() {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(error = %e, "cannot read this Mac's DNS resolvers");
+                Vec::new()
+            }
+        }
+    } else {
+        configured
+            .iter()
+            .map(|ip| SocketAddr::new(*ip, 53))
+            .collect()
+    };
+    list.into_iter().filter(usable).collect()
+}
+
+struct ExtInput {
+    eng: Engagement,
+    settings: ExternalSettings,
+    configured: Vec<IpAddr>,
+    existing: Option<ExternalRecord>,
+    cve_path: PathBuf,
+    audit: AuditLog,
+    fetch: Arc<dyn Fetch>,
+    system_resolvers: SystemResolvers,
+    make_resolver: MakeResolver,
+    now: Clock,
+    cancel: CancellationToken,
+    tx: mpsc::UnboundedSender<JobMsg>,
+}
+
+/// The external run, on its job thread. The resolvers are read here (configd
+/// is a blocking call).
+async fn external_job(i: ExtInput) -> ExternalRecord {
+    let servers = external_resolvers(&i.configured, &*i.system_resolvers);
+    let resolver = (i.make_resolver)(servers);
+    let tx = i.tx.clone();
+    let progress = move |p: String| {
+        let _ = tx.send(JobMsg::External(p));
+    };
+    let env = ExternalEnv {
+        resolver: &*resolver,
+        fetch: &*i.fetch,
+        cve_path: &i.cve_path,
+        audit: &i.audit,
+        now: &*i.now,
+        progress: &progress,
+        cancel: &i.cancel,
+    };
+    let rec = run_external(&i.eng, &i.settings, &env, i.existing.as_ref()).await;
+    tracing::info!(engagement = %i.eng.id, state = %rec.state, "external run ended");
+    rec
 }
 
 struct UpdateJob {
@@ -610,6 +774,14 @@ struct Actor {
     counts: CveInfo,
     /// When the inventory a run used was last scanned, per engagement.
     inventory_ms: HashMap<String, i64>,
+    ext_cfg: ExternalConfig,
+    ext_settings: ExternalSettings,
+    external_path: PathBuf,
+    /// `external.json`: one record per engagement.
+    external: ExternalStore,
+    /// Set when `external.json` could not be read: runs are refused and it is never saved.
+    ext_damaged: Option<String>,
+    ext: Option<ExtJob>,
 }
 
 const UNSCOPED: &str = "the engagement needs at least one private range, domain or public address";
@@ -677,6 +849,48 @@ fn db_counts(path: &Path) -> CveInfo {
     }
 }
 
+/// Fits an external posture in one frame: evidence is shortened first, then
+/// each hostname list is cut to 50 (marked `truncated`), then resolved and
+/// finally the lowest-severity findings are dropped.
+fn fit_external(mut p: p::ExternalPosture) -> p::ExternalPosture {
+    let fits = |p: &p::ExternalPosture| {
+        encoded_len(&ServerMessage::ExternalPosture(p.clone())) <= FRAME_BUDGET
+    };
+    if fits(&p) {
+        return p;
+    }
+    for f in &mut p.findings {
+        if f.evidence.len() > EVIDENCE_SHORT {
+            let mut cut = EVIDENCE_SHORT;
+            while !f.evidence.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            f.evidence.truncate(cut);
+        }
+    }
+    if fits(&p) {
+        return p;
+    }
+    for h in &mut p.hostnames {
+        if h.names.len() > HOSTNAMES_SHORT {
+            h.names.truncate(HOSTNAMES_SHORT);
+            h.truncated = true;
+        }
+    }
+    let total = p.findings.len();
+    if !fits(&p) {
+        p.findings.retain(|f| f.state != "resolved");
+    }
+    while !fits(&p) && !p.findings.is_empty() {
+        let keep = p.findings.len() * 7 / 8;
+        p.findings.truncate(keep);
+    }
+    if p.findings.len() < total {
+        tracing::warn!(engagement = %p.engagement_id, total, sent = p.findings.len(), "external posture too large for one frame; truncated");
+    }
+    p
+}
+
 /// Fits a findings list in one frame: evidence is shortened first, then the
 /// lowest-severity findings (the list is sorted most severe first) are dropped.
 fn fit_findings(mut r: p::AssessFindings) -> p::AssessFindings {
@@ -723,6 +937,9 @@ impl Actor {
                     Some(Req::Snapshot { id, reply }) => {
                         let _ = reply.send(self.snapshot(id));
                     }
+                    Some(Req::ExternalSnapshot { id, reply }) => {
+                        let _ = reply.send(self.external_snapshot(id));
+                    }
                     Some(Req::Shutdown { reply }) => {
                         self.shutdown(&mut jobs).await;
                         let _ = reply.send(());
@@ -747,7 +964,10 @@ impl Actor {
         if let Some(u) = &self.upd {
             u.cancel.cancel();
         }
-        while self.run.is_some() || self.upd.is_some() {
+        if let Some(x) = &self.ext {
+            x.cancel.cancel();
+        }
+        while self.busy() {
             match tokio::time::timeout(Duration::from_secs(2), jobs.recv()).await {
                 Ok(Some(m)) => self.on_job(m),
                 _ => break,
@@ -756,13 +976,47 @@ impl Actor {
     }
 
     fn publish(&self, msg: &ServerMessage) {
+        self.publish_on(Topic::Assess, msg);
+    }
+
+    fn publish_on(&self, topic: Topic, msg: &ServerMessage) {
         if self.hub.events.receiver_count() > 0 {
             let payload = serde_json::to_vec(msg).expect("server messages always serialize");
             let _ = self.hub.events.send(Event {
-                topic: Topic::Assess,
+                topic,
                 payload: payload.into(),
             });
         }
+    }
+
+    /// A device run, a CVE update or an external run holds the single job slot.
+    fn busy(&self) -> bool {
+        self.run.is_some() || self.upd.is_some() || self.ext.is_some()
+    }
+
+    /// The engagement's posture: its stored record plus the run in progress, if it is this one's.
+    fn posture(&self, id: Option<u64>, eid: &str) -> ServerMessage {
+        let progress = self
+            .ext
+            .as_ref()
+            .filter(|x| x.engagement_id == eid)
+            .map(|x| x.progress.as_str());
+        ServerMessage::ExternalPosture(fit_external(convert::external_posture(
+            id,
+            eid,
+            self.external.get(eid),
+            progress,
+            self.ext_cfg.crtsh,
+            self.ext_cfg.internetdb,
+        )))
+    }
+
+    fn external_snapshot(&self, id: Option<u64>) -> Vec<ServerMessage> {
+        self.ext
+            .as_ref()
+            .map(|x| self.posture(id, &x.engagement_id))
+            .into_iter()
+            .collect()
     }
 
     fn run_status(&self, id: Option<u64>, state: &str) -> Option<ServerMessage> {
@@ -898,6 +1152,20 @@ impl Actor {
             }
             ClientMessage::GetCveDbStatus(_) => ServerMessage::CveDbStatus(self.cve_status(id)),
             ClientMessage::GetReport(r) => self.get_report(id, &r.engagement_id).await,
+            ClientMessage::StartExternal(s) => {
+                if let Some(e) = self.refused(id) {
+                    return e;
+                }
+                self.start_external(id, &s.engagement_id)
+            }
+            ClientMessage::CancelExternal(_) => {
+                if let Some(x) = &self.ext {
+                    tracing::info!(engagement = %x.engagement_id, "external run cancelled by client");
+                    x.cancel.cancel();
+                }
+                ServerMessage::Ok(p::Simple { id })
+            }
+            ClientMessage::GetExternal(r) => self.get_external(id, &r.engagement_id),
             // The rest belong to other actors; the router never sends them here.
             ClientMessage::Hello(_)
             | ClientMessage::Subscribe(_)
@@ -1016,6 +1284,13 @@ impl Actor {
         {
             return error(id, ErrorCode::Busy, "cancel the running assessment first");
         }
+        if self
+            .ext
+            .as_ref()
+            .is_some_and(|x| x.engagement_id == u.engagement_id)
+        {
+            return error(id, ErrorCode::Busy, "cancel the running external run first");
+        }
         let scope = match u.scope.as_deref().map(parse_scope).transpose() {
             Ok(s) => s,
             Err(m) => return invalid(m),
@@ -1112,6 +1387,9 @@ impl Actor {
         if let Some(r) = self.run.as_ref().filter(|r| r.engagement_id == eid) {
             r.cancel.cancel();
         }
+        if let Some(x) = self.ext.as_ref().filter(|x| x.engagement_id == eid) {
+            x.cancel.cancel();
+        }
         tracing::info!(engagement = %eid, "engagement closed");
         if let Some(e) = self.save_engs(id) {
             return e;
@@ -1183,12 +1461,8 @@ impl Actor {
     // ---- CVE update ----
 
     fn update_cve(&mut self, id: Option<u64>, key: Option<String>) -> ServerMessage {
-        if self.run.is_some() || self.upd.is_some() {
-            return error(
-                id,
-                ErrorCode::Busy,
-                "an assessment or a CVE update is already running",
-            );
+        if self.busy() {
+            return error(id, ErrorCode::Busy, BUSY_DEVICE);
         }
         // The request's key wins over the configured one. It goes straight to the job.
         let nvd_key = key.or_else(|| self.nvd_key.clone());
@@ -1209,7 +1483,7 @@ impl Actor {
         let spawned = spawn_local_job("assess-cve-update", move || async move {
             let mut guard = CrashGuard {
                 tx: tx.clone(),
-                run: false,
+                kind: JobKind::Update,
                 armed: true,
             };
             let r = updater(args).await;
@@ -1363,12 +1637,8 @@ impl Actor {
     }
 
     async fn start_assessment(&mut self, id: Option<u64>, s: p::StartAssessment) -> ServerMessage {
-        if self.run.is_some() || self.upd.is_some() {
-            return error(
-                id,
-                ErrorCode::Busy,
-                "an assessment or a CVE update is already running",
-            );
+        if self.busy() {
+            return error(id, ErrorCode::Busy, BUSY_DEVICE);
         }
         // An empty CVE database would give a false-clean report: refuse before anything runs.
         if db_counts(&self.cve_path).cves == 0 {
@@ -1512,7 +1782,7 @@ impl Actor {
         let spawned = spawn_local_job("assess-run", move || async move {
             let mut guard = CrashGuard {
                 tx: tx.clone(),
-                run: true,
+                kind: JobKind::Run,
                 armed: true,
             };
             let out = run_job(input).await;
@@ -1539,6 +1809,115 @@ impl Actor {
             .unwrap_or_else(|| error(id, ErrorCode::Internal, "no run"))
     }
 
+    // ---- external run ----
+
+    fn get_external(&self, id: Option<u64>, eid: &str) -> ServerMessage {
+        if self.engs.get(eid).is_none() {
+            return error(id, ErrorCode::NotFound, "unknown engagement");
+        }
+        if let Some(m) = &self.ext_damaged {
+            return error(id, ErrorCode::Unavailable, m.clone());
+        }
+        self.posture(id, eid)
+    }
+
+    /// The gate at the start of a run; each target is gated again inside the run.
+    fn start_external(&mut self, id: Option<u64>, eid: &str) -> ServerMessage {
+        if !self.ext_cfg.enabled {
+            return error(
+                id,
+                ErrorCode::Unavailable,
+                "external checks are off (external.enabled = false)",
+            );
+        }
+        if let Some(m) = &self.ext_damaged {
+            return error(id, ErrorCode::Unavailable, m.clone());
+        }
+        if self.busy() {
+            return error(id, ErrorCode::Busy, BUSY_ANY);
+        }
+        let Some(eng) = self.engs.get(eid).cloned() else {
+            return error(id, ErrorCode::NotFound, "unknown engagement");
+        };
+        if eng.state != EngagementState::Active {
+            return error(id, ErrorCode::NotAuthorised, "the engagement is closed");
+        }
+        let now = (self.seams.now)();
+        if now < eng.starts_ms || now > eng.ends_ms {
+            return error(
+                id,
+                ErrorCode::NotAuthorised,
+                "the engagement window is not open now",
+            );
+        }
+        if eng.domains.is_empty() && eng.public_addresses.is_empty() {
+            return error(
+                id,
+                ErrorCode::NotAuthorised,
+                "this engagement lists no domains or public addresses",
+            );
+        }
+        let cancel = CancellationToken::new();
+        let input = ExtInput {
+            eng: eng.clone(),
+            settings: self.ext_settings.clone(),
+            configured: self.ext_cfg.resolver_ips(),
+            existing: self.external.get(eid).cloned(),
+            cve_path: self.cve_path.clone(),
+            audit: self.audit.clone(),
+            fetch: Arc::clone(&self.seams.fetch),
+            system_resolvers: Arc::clone(&self.seams.system_resolvers),
+            make_resolver: Arc::clone(&self.seams.make_resolver),
+            now: Arc::clone(&self.seams.now),
+            cancel: cancel.clone(),
+            tx: self.jobs_tx.clone(),
+        };
+        let tx = self.jobs_tx.clone();
+        let spawned = spawn_local_job("assess-external", move || async move {
+            let mut guard = CrashGuard {
+                tx: tx.clone(),
+                kind: JobKind::External,
+                armed: true,
+            };
+            let rec = external_job(input).await;
+            guard.armed = false;
+            let _ = tx.send(JobMsg::ExternalDone(Ok(rec)));
+        });
+        if let Err(e) = spawned {
+            tracing::error!(error = %e, "cannot start the external run thread");
+            return error(id, ErrorCode::Internal, "cannot start the external run");
+        }
+        self.ext = Some(ExtJob {
+            engagement_id: eng.id.clone(),
+            cancel,
+            progress: "starting".into(),
+        });
+        tracing::info!(engagement = %eng.id, "external run started");
+        self.publish_on(Topic::External, &self.posture(None, &eng.id));
+        self.posture(id, &eng.id)
+    }
+
+    fn on_external_done(&mut self, r: Result<ExternalRecord, String>) {
+        let Some(job) = self.ext.take() else { return };
+        match r {
+            Ok(rec) => {
+                self.external.upsert(rec);
+                // A damaged file is never overwritten (no run starts then anyway).
+                if self.ext_damaged.is_none()
+                    && let Err(e) = self.external.save(&self.external_path)
+                {
+                    tracing::error!(error = %e, "cannot save external.json");
+                }
+                self.publish_on(Topic::External, &self.posture(None, &job.engagement_id));
+            }
+            Err(m) => {
+                tracing::error!(engagement = %job.engagement_id, error = %m, "external run failed");
+                self.publish_on(Topic::External, &self.posture(None, &job.engagement_id));
+                self.publish_on(Topic::External, &error(None, ErrorCode::Internal, m));
+            }
+        }
+    }
+
     // ---- job messages ----
 
     fn on_job(&mut self, m: JobMsg) {
@@ -1561,18 +1940,29 @@ impl Actor {
                 }
             }
             JobMsg::RunDone(out) => self.on_run_done(out),
-            JobMsg::Crashed { run: true } => {
+            JobMsg::Crashed(JobKind::Run) => {
                 tracing::error!("assessment thread ended unexpectedly");
                 self.on_run_done(RunOutcome {
                     result: Err("the assessment stopped unexpectedly".into()),
                     network_changed: false,
                 });
             }
-            JobMsg::Crashed { run: false } => {
+            JobMsg::Crashed(JobKind::Update) => {
                 self.on_update_done(Err(AssessError::Parse(
                     "update stopped unexpectedly".into(),
                 )));
             }
+            JobMsg::Crashed(JobKind::External) => {
+                tracing::error!("external run thread ended unexpectedly");
+                self.on_external_done(Err("the external run stopped unexpectedly".into()));
+            }
+            JobMsg::External(progress) => {
+                let Some(x) = &mut self.ext else { return };
+                x.progress = progress;
+                let eid = x.engagement_id.clone();
+                self.publish_on(Topic::External, &self.posture(None, &eid));
+            }
+            JobMsg::ExternalDone(r) => self.on_external_done(r),
             JobMsg::Update(p) => {
                 if let Some(u) = &mut self.upd {
                     match p {
@@ -1677,6 +2067,7 @@ fn parse_mac(s: &str) -> Option<[u8; 6]> {
 mod tests {
     use super::*;
     use netsec_assess::cvedb::{CpeRange, CveRow};
+    use netsec_assess::external::dns::{DnsUsage, Lookup, LookupError};
     use netsec_proto::v1::{PortDetail, PortHttp, Severity};
     use netsec_scan::arp::Found;
     use netsec_scan::error::ScanError;
@@ -1937,6 +2328,69 @@ mod tests {
         }
     }
 
+    /// Answers every TXT and MX lookup with NXDOMAIN; records names; optionally
+    /// waits for a permit first.
+    struct FakeResolver {
+        asked: Mutex<Vec<String>>,
+        hold: Option<Arc<Semaphore>>,
+    }
+
+    impl FakeResolver {
+        fn asked(&self) -> Vec<String> {
+            self.asked.lock().unwrap().clone()
+        }
+
+        fn answer<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<Lookup, LookupError>> {
+            self.asked.lock().unwrap().push(name.to_string());
+            Box::pin(async move {
+                if let Some(h) = &self.hold {
+                    let _ = h.acquire().await.map(|p| p.forget());
+                }
+                Ok(Lookup::NxDomain)
+            })
+        }
+    }
+
+    impl Resolver for FakeResolver {
+        fn txt<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<Lookup, LookupError>> {
+            self.answer(name)
+        }
+
+        fn mx<'a>(&'a self, name: &'a str) -> BoxFuture<'a, Result<Lookup, LookupError>> {
+            self.answer(name)
+        }
+
+        fn take_usage(&self) -> DnsUsage {
+            DnsUsage::default()
+        }
+
+        fn has_servers(&self) -> bool {
+            true
+        }
+    }
+
+    /// Records every URL; answers an empty JSON list.
+    #[derive(Default)]
+    struct FakeFetch {
+        asked: Mutex<Vec<String>>,
+    }
+
+    impl Fetch for FakeFetch {
+        fn get<'a>(
+            &'a self,
+            url: &'a str,
+            _max: usize,
+        ) -> BoxFuture<'a, Result<Capped, FetchError>> {
+            self.asked.lock().unwrap().push(url.to_string());
+            Box::pin(async {
+                Ok(Capped {
+                    body: b"[]".to_vec(),
+                    cut: false,
+                })
+            })
+        }
+    }
+
     struct Rig {
         handle: AssessHandle,
         task: JoinHandle<()>,
@@ -1946,6 +2400,10 @@ mod tests {
         env: Arc<FakeEnv>,
         key_seen: Arc<Mutex<Option<String>>>,
         updates: Arc<AtomicUsize>,
+        resolver: Arc<FakeResolver>,
+        fetch: Arc<FakeFetch>,
+        /// The servers each external run's resolver was built with.
+        servers: Arc<Mutex<Vec<Vec<SocketAddr>>>>,
     }
 
     impl Rig {
@@ -1988,6 +2446,18 @@ mod tests {
         env: Arc<FakeEnv>,
         hold: Option<Arc<Semaphore>>,
         nvd_key: &str,
+    ) -> Rig {
+        rig_ext(allowed, inv, env, hold, nvd_key, |_| {}, None)
+    }
+
+    fn rig_ext(
+        allowed: Result<(), String>,
+        inv: Inventory,
+        env: Arc<FakeEnv>,
+        hold: Option<Arc<Semaphore>>,
+        nvd_key: &str,
+        tweak: impl FnOnce(&mut ExternalConfig),
+        dns_hold: Option<Arc<Semaphore>>,
     ) -> Rig {
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path();
@@ -2037,6 +2507,25 @@ mod tests {
                 })
             })
         };
+        let mut ext = ExternalConfig {
+            path: d.join("external.json"),
+            ..ExternalConfig::default()
+        };
+        tweak(&mut ext);
+        let resolver = Arc::new(FakeResolver {
+            asked: Mutex::new(Vec::new()),
+            hold: dns_hold,
+        });
+        let fetch = Arc::new(FakeFetch::default());
+        let servers = Arc::new(Mutex::new(Vec::new()));
+        let make_resolver: MakeResolver = {
+            let (resolver, servers) = (Arc::clone(&resolver), Arc::clone(&servers));
+            Arc::new(move |s| {
+                servers.lock().unwrap().push(s);
+                let r: Arc<dyn Resolver> = resolver.clone();
+                r
+            })
+        };
         let seams = Seams {
             env: env.clone(),
             devices: device_source(inv),
@@ -2044,8 +2533,16 @@ mod tests {
             now: Arc::new(|| NOW),
             updater,
             net_poll: Duration::from_millis(20),
+            fetch: fetch.clone(),
+            system_resolvers: Arc::new(|| {
+                Ok(vec![
+                    "192.0.2.53:53".parse().unwrap(),
+                    "127.0.0.1:53".parse().unwrap(),
+                ])
+            }),
+            make_resolver,
         };
-        let (handle, task) = start_with(&cfg, allowed, hub, seams);
+        let (handle, task) = start_with(&cfg, &ext, allowed, hub, seams);
         Rig {
             handle,
             task,
@@ -2055,6 +2552,9 @@ mod tests {
             env,
             key_seen,
             updates,
+            resolver,
+            fetch,
+            servers,
         }
     }
 
@@ -2708,8 +3208,21 @@ mod tests {
             now: Arc::new(|| NOW),
             updater: real_updater(),
             net_poll: NET_POLL,
+            fetch: Arc::new(NoFetch),
+            system_resolvers: Arc::new(|| Ok(Vec::new())),
+            make_resolver: Arc::new(|_| {
+                let r: Arc<dyn Resolver> = Arc::new(FakeResolver {
+                    asked: Mutex::new(Vec::new()),
+                    hold: None,
+                });
+                r
+            }),
         };
-        let (h, _t) = start_with(&cfg, Ok(()), hub, seams);
+        let ext = ExternalConfig {
+            path: dir.path().join("external.json"),
+            ..ExternalConfig::default()
+        };
+        let (h, _t) = start_with(&cfg, &ext, Ok(()), hub, seams);
         assert!(!h.enabled);
         let m = h.call(start_msg("x", &[])).await;
         assert_eq!(code(&m), ErrorCode::Unavailable);
@@ -3014,5 +3527,438 @@ mod tests {
             code(&r.handle.call(start_msg(&eid, &[])).await),
             ErrorCode::OutOfScope
         );
+    }
+
+    // ---- external posture ----
+
+    fn start_ext(eid: &str) -> ClientMessage {
+        ClientMessage::StartExternal(p::StartExternal {
+            id: Some(72),
+            engagement_id: eid.into(),
+        })
+    }
+
+    fn get_ext(eid: &str) -> ClientMessage {
+        ClientMessage::GetExternal(p::EngagementRef {
+            id: Some(74),
+            engagement_id: eid.into(),
+        })
+    }
+
+    /// Sends a `create_engagement` and returns the id it added (engagements
+    /// created at the same `NOW` share `created_ms`, so `items[0]` is ambiguous).
+    async fn create_new(r: &Rig, msg: ClientMessage) -> String {
+        let ids = |m: ServerMessage| match m {
+            ServerMessage::Engagements(e) => e.items.into_iter().map(|e| e.id).collect::<Vec<_>>(),
+            other => panic!("unexpected {other:?}"),
+        };
+        let before = ids(r
+            .handle
+            .call(ClientMessage::ListEngagements(p::Simple { id: None }))
+            .await);
+        let after = ids(r.handle.call(msg).await);
+        after
+            .into_iter()
+            .find(|i| !before.contains(i))
+            .expect("a new engagement")
+    }
+
+    async fn create_ext(r: &Rig, domains: &[&str], addrs: &[&str]) -> String {
+        create_new(r, create_ext_msg(&[], domains, addrs)).await
+    }
+
+    fn posture(m: &ServerMessage) -> p::ExternalPosture {
+        match m {
+            ServerMessage::ExternalPosture(p) => p.clone(),
+            other => panic!("expected a posture, got {other:?}"),
+        }
+    }
+
+    /// Waits for the final `external_posture` push (`running: false`); every
+    /// posture seen must be on the `external` topic.
+    async fn ext_done(events: &mut broadcast::Receiver<Event>) -> p::ExternalPosture {
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let ev = events.recv().await.unwrap();
+                let m: ServerMessage = serde_json::from_slice(&ev.payload).unwrap();
+                if let ServerMessage::ExternalPosture(p) = m {
+                    assert_eq!(ev.topic, Topic::External);
+                    if !p.running {
+                        return p;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("final posture in time")
+    }
+
+    fn no_ext_lookups(r: &Rig) {
+        assert!(r.resolver.asked().is_empty(), "{:?}", r.resolver.asked());
+        assert!(r.fetch.asked.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn external_resolvers_choice() {
+        let called = AtomicBool::new(false);
+        let system = || -> std::io::Result<Vec<SocketAddr>> {
+            called.store(true, Ordering::SeqCst);
+            Ok(vec![
+                "127.0.0.1:53".parse().unwrap(),
+                "192.0.2.53:53".parse().unwrap(),
+                "[::1]:53".parse().unwrap(),
+                "0.0.0.0:53".parse().unwrap(),
+            ])
+        };
+        let one: SocketAddr = "1.1.1.1:53".parse().unwrap();
+        assert_eq!(
+            external_resolvers(&["1.1.1.1".parse().unwrap()], &system),
+            [one]
+        );
+        assert!(!called.load(Ordering::SeqCst));
+        let sys: SocketAddr = "192.0.2.53:53".parse().unwrap();
+        assert_eq!(external_resolvers(&[], &system), [sys]);
+        assert!(called.load(Ordering::SeqCst));
+        let failing =
+            || -> std::io::Result<Vec<SocketAddr>> { Err(std::io::Error::other("no configd")) };
+        assert!(external_resolvers(&[], &failing).is_empty());
+    }
+
+    #[tokio::test]
+    async fn external_run_needs_no_network_inventory_or_cve_db() {
+        let env = Arc::new(FakeEnv {
+            attached: false,
+            moved: AtomicBool::new(false),
+            mac_moved: AtomicBool::new(false),
+        });
+        let empty = Inventory {
+            devices: vec![],
+            scanned_ms: None,
+            key: KEY.into(),
+        };
+        let mut r = rig_ext(Ok(()), empty, env, None, "", |_| {}, None);
+        std::fs::remove_file(r.path("cve.db")).unwrap();
+        assert!(r.handle.external_enabled);
+        let eid = create_ext(&r, &["example.com"], &[]).await;
+        let first = posture(&r.handle.call(start_ext(&eid)).await);
+        assert!(first.running);
+        assert_eq!(first.id, Some(72));
+        let done = ext_done(&mut r.events).await;
+        assert_eq!(done.engagement_id, eid);
+        assert_eq!(done.state.as_deref(), Some("done"));
+        assert_eq!(done.steps[0].step, "email");
+        assert_eq!(done.steps[0].state, p::ExternalStepState::Ok);
+        assert!(!done.findings.is_empty());
+        // The system's resolvers, loopback dropped.
+        let sys: SocketAddr = "192.0.2.53:53".parse().unwrap();
+        assert_eq!(*r.servers.lock().unwrap(), [vec![sys]]);
+        let stored = ExternalStore::load(&r.path("external.json")).unwrap();
+        assert!(stored.get(&eid).is_some());
+        // get_external answers the stored record.
+        let again = posture(&r.handle.call(get_ext(&eid)).await);
+        assert!(!again.running);
+        assert_eq!(again.findings, done.findings);
+        assert!(r.conn.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn external_refused_when_not_allowed() {
+        let r = rig_with(
+            Err("replay mode".into()),
+            two_devices(),
+            FakeEnv::new(),
+            None,
+            "",
+        );
+        assert!(!r.handle.external_enabled);
+        assert_eq!(
+            code(&r.handle.call(start_ext("eng-1")).await),
+            ErrorCode::Unavailable
+        );
+        no_ext_lookups(&r);
+
+        let r = rig_ext(
+            Ok(()),
+            two_devices(),
+            FakeEnv::new(),
+            None,
+            "",
+            |e| e.enabled = false,
+            None,
+        );
+        assert!(!r.handle.external_enabled);
+        let eid = create_ext(&r, &["example.com"], &[]).await;
+        let m = r.handle.call(start_ext(&eid)).await;
+        assert_eq!(code(&m), ErrorCode::Unavailable);
+        assert!(format!("{m:?}").contains("external.enabled = false"));
+        no_ext_lookups(&r);
+
+        let r = rig();
+        // Closed.
+        let eid = create_ext(&r, &["example.com"], &["1.1.1.1"]).await;
+        r.handle
+            .call(ClientMessage::CloseEngagement(p::EngagementRef {
+                id: None,
+                engagement_id: eid.clone(),
+            }))
+            .await;
+        assert_eq!(
+            code(&r.handle.call(start_ext(&eid)).await),
+            ErrorCode::NotAuthorised
+        );
+        // The window has not opened yet.
+        let mut c = create_ext_msg(&[], &["example.com"], &[]);
+        if let ClientMessage::CreateEngagement(c) = &mut c {
+            c.starts_ms = NOW + 1000;
+            c.ends_ms = NOW + 2000;
+        }
+        let future = create_new(&r, c).await;
+        assert_eq!(
+            code(&r.handle.call(start_ext(&future)).await),
+            ErrorCode::NotAuthorised
+        );
+        // Private ranges only.
+        let ranges = create_new(&r, create_ext_msg(&[NET], &[], &[])).await;
+        let m = r.handle.call(start_ext(&ranges)).await;
+        assert_eq!(code(&m), ErrorCode::NotAuthorised);
+        assert!(format!("{m:?}").contains("no domains or public addresses"));
+        // Unknown.
+        assert_eq!(
+            code(&r.handle.call(start_ext("eng-nope")).await),
+            ErrorCode::NotFound
+        );
+        no_ext_lookups(&r);
+    }
+
+    #[tokio::test]
+    async fn one_job_at_a_time_with_external() {
+        let hold = Arc::new(Semaphore::new(0));
+        let mut r = rig_ext(
+            Ok(()),
+            two_devices(),
+            FakeEnv::new(),
+            None,
+            "",
+            |_| {},
+            Some(hold.clone()),
+        );
+        let eid = create_ext(&r, &["example.com"], &[]).await;
+        let dev = create_new(&r, create_ext_msg(&[NET], &[], &[])).await;
+        assert!(posture(&r.handle.call(start_ext(&eid)).await).running);
+        let m = r.handle.call(start_msg(&dev, &[])).await;
+        assert_eq!(code(&m), ErrorCode::Busy);
+        let upd = ClientMessage::UpdateCveDb(p::UpdateCveDb {
+            id: None,
+            nvd_api_key: None,
+        });
+        assert_eq!(code(&r.handle.call(upd).await), ErrorCode::Busy);
+        let m = r.handle.call(start_ext(&eid)).await;
+        assert_eq!(code(&m), ErrorCode::Busy);
+        assert!(format!("{m:?}").contains("an external run"));
+        // Its engagement cannot be edited underneath it.
+        let mut u = ext_update(&eid);
+        u.client = Some("Other".into());
+        assert_eq!(
+            code(&r.handle.call(ClientMessage::UpdateEngagement(u)).await),
+            ErrorCode::Busy
+        );
+        // A subscriber to `external` gets the run in progress.
+        let snap = r.handle.external_snapshot(Some(5)).await;
+        assert_eq!(snap.len(), 1);
+        let s = posture(&snap[0]);
+        assert!(s.running && s.id == Some(5) && s.engagement_id == eid);
+        hold.add_permits(1000);
+        ext_done(&mut r.events).await;
+        assert!(r.handle.external_snapshot(None).await.is_empty());
+
+        // A held device run blocks an external run.
+        let hold = Arc::new(Semaphore::new(0));
+        let mut r = rig_with(
+            Ok(()),
+            two_devices(),
+            FakeEnv::new(),
+            Some(hold.clone()),
+            "",
+        );
+        let dev = create(&r, NET, &["verify"]).await;
+        let eid = create_ext(&r, &["example.com"], &[]).await;
+        assert_ne!(dev, eid);
+        assert!(matches!(
+            r.handle.call(start_msg(&dev, &[])).await,
+            ServerMessage::AssessmentStatus(_)
+        ));
+        assert_eq!(code(&r.handle.call(start_ext(&eid)).await), ErrorCode::Busy);
+        no_ext_lookups(&r);
+        hold.add_permits(100);
+        wait_done(&mut r.events).await;
+    }
+
+    #[tokio::test]
+    async fn external_pushes_only_on_external_topic() {
+        let mut r = rig();
+        let eid = create_ext(&r, &["example.com"], &[]).await;
+        r.handle.call(start_ext(&eid)).await;
+        let mut seen = 0;
+        timeout(Duration::from_secs(10), async {
+            loop {
+                let ev = r.events.recv().await.unwrap();
+                let m: ServerMessage = serde_json::from_slice(&ev.payload).unwrap();
+                if let ServerMessage::ExternalPosture(p) = m {
+                    assert_eq!(ev.topic, Topic::External);
+                    seen += 1;
+                    if !p.running {
+                        break;
+                    }
+                } else {
+                    assert_ne!(ev.topic, Topic::External, "{m:?}");
+                }
+            }
+        })
+        .await
+        .unwrap();
+        // The start, at least one progress step and the end.
+        assert!(seen >= 3, "{seen}");
+        while let Ok(ev) = r.events.try_recv() {
+            let m: ServerMessage = serde_json::from_slice(&ev.payload).unwrap();
+            if matches!(m, ServerMessage::ExternalPosture(_)) {
+                assert_eq!(ev.topic, Topic::External);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn damaged_external_json_is_reported_and_kept() {
+        let bad = tempfile::tempdir().unwrap();
+        let path = bad.path().join("external.json");
+        std::fs::write(&path, "{").unwrap();
+        let p2 = path.clone();
+        let r = rig_ext(
+            Ok(()),
+            two_devices(),
+            FakeEnv::new(),
+            None,
+            "",
+            move |e| e.path = p2,
+            None,
+        );
+        assert!(!r.handle.external_enabled);
+        let eid = create_ext(&r, &["example.com"], &[]).await;
+        for m in [
+            r.handle.call(get_ext(&eid)).await,
+            r.handle.call(start_ext(&eid)).await,
+        ] {
+            let ServerMessage::Error(e) = &m else {
+                panic!("{m:?}")
+            };
+            assert_eq!(e.code, ErrorCode::Unavailable);
+            assert!(e.message.contains("damaged"), "{}", e.message);
+        }
+        no_ext_lookups(&r);
+        r.handle.shutdown().await;
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{");
+    }
+
+    #[tokio::test]
+    async fn cancel_and_close_stop_the_run() {
+        for close in [false, true] {
+            let hold = Arc::new(Semaphore::new(0));
+            let mut r = rig_ext(
+                Ok(()),
+                two_devices(),
+                FakeEnv::new(),
+                None,
+                "",
+                |_| {},
+                Some(hold.clone()),
+            );
+            let eid = create_ext(&r, &["example.com"], &[]).await;
+            assert!(posture(&r.handle.call(start_ext(&eid)).await).running);
+            let m = if close {
+                r.handle
+                    .call(ClientMessage::CloseEngagement(p::EngagementRef {
+                        id: None,
+                        engagement_id: eid.clone(),
+                    }))
+                    .await
+            } else {
+                r.handle
+                    .call(ClientMessage::CancelExternal(p::Simple { id: Some(73) }))
+                    .await
+            };
+            assert!(
+                matches!(m, ServerMessage::Ok(_) | ServerMessage::Engagements(_)),
+                "{m:?}"
+            );
+            hold.add_permits(1000);
+            let done = ext_done(&mut r.events).await;
+            assert_eq!(done.state.as_deref(), Some("cancelled"), "close: {close}");
+        }
+    }
+
+    #[tokio::test]
+    async fn get_external_without_a_run() {
+        let r = rig();
+        let eid = create_ext(&r, &["example.com"], &[]).await;
+        let p = posture(&r.handle.call(get_ext(&eid)).await);
+        assert_eq!(p.id, Some(74));
+        assert!(!p.running);
+        assert!(p.steps.is_empty() && p.findings.is_empty() && p.hostnames.is_empty());
+        assert!(p.crtsh);
+        assert!(!p.internetdb);
+        assert_eq!((p.started_ms, p.state), (None, None));
+        assert_eq!(
+            code(&r.handle.call(get_ext("eng-nope")).await),
+            ErrorCode::NotFound
+        );
+    }
+
+    #[test]
+    fn big_posture_is_fitted_to_one_frame() {
+        let finding = |i: usize, sev: Severity, state: &str| p::ProtoExternalFinding {
+            key: format!("h{i}.example.com|ext.ct|expiry"),
+            check_id: "ext.ct".into(),
+            target: format!("h{i}.example.com"),
+            severity: sev,
+            title: "t".into(),
+            evidence: "e".repeat(4000),
+            remediation: "r".into(),
+            state: state.into(),
+            first_seen_ms: 1,
+            last_seen_ms: 1,
+        };
+        let mut findings: Vec<_> = (0..300)
+            .map(|i| finding(i, Severity::Medium, "resolved"))
+            .collect();
+        findings.extend((0..3000).map(|i| finding(i, Severity::Low, "open")));
+        findings.insert(0, finding(9999, Severity::High, "open"));
+        let big = p::ExternalPosture {
+            id: None,
+            engagement_id: "e".into(),
+            running: false,
+            progress: None,
+            started_ms: None,
+            finished_ms: None,
+            state: None,
+            steps: vec![],
+            hostnames: vec![p::ExternalHostnames {
+                domain: "example.com".into(),
+                names: (0..500).map(|i| format!("h{i}.example.com")).collect(),
+                truncated: false,
+            }],
+            findings,
+            crtsh: true,
+            internetdb: false,
+        };
+        let fit = fit_external(big);
+        assert!(encoded_len(&ServerMessage::ExternalPosture(fit.clone())) <= FRAME_BUDGET);
+        assert!(
+            fit.findings
+                .iter()
+                .all(|f| f.evidence.len() <= EVIDENCE_SHORT)
+        );
+        assert_eq!(fit.hostnames[0].names.len(), HOSTNAMES_SHORT);
+        assert!(fit.hostnames[0].truncated);
+        assert_eq!(fit.findings[0].severity, Severity::High);
+        assert!(fit.findings.iter().all(|f| f.state == "open"));
     }
 }

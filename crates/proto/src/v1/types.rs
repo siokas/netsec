@@ -980,6 +980,99 @@ pub struct Report {
     pub html: String,
 }
 
+// ---------------------------------------------------------------- external posture
+
+/// Runs the external checks of an engagement's domains and public addresses.
+/// Replies `external_posture` (running); progress is pushed on the `external` topic.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StartExternal {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub engagement_id: String,
+}
+
+/// How one step of an external run ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalStepState {
+    Ok,
+    Failed,
+    Skipped,
+}
+
+/// One step of an external run: `"email"`, `"ct"` or `"exposure"`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ExternalStep {
+    pub step: String,
+    pub state: ExternalStepState,
+    /// Why the step failed or was skipped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    /// When the step ended.
+    pub at_ms: i64,
+}
+
+/// Hostnames of one domain found in public certificate logs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ExternalHostnames {
+    pub domain: String,
+    pub names: Vec<String>,
+    /// The list was cut (at 500 hostnames, or to fit one message).
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// One external finding.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ProtoExternalFinding {
+    /// `"<target>|<check_id>|<condition>"`.
+    pub key: String,
+    /// `ext.spf`, `ext.dmarc`, `ext.dkim`, `ext.ct` or `ext.exposure`.
+    pub check_id: String,
+    /// The domain, hostname or address.
+    pub target: String,
+    pub severity: Severity,
+    pub title: String,
+    pub evidence: String,
+    /// Steps, one per line.
+    pub remediation: String,
+    /// `"open"` or `"resolved"`.
+    pub state: String,
+    pub first_seen_ms: i64,
+    pub last_seen_ms: i64,
+}
+
+/// An engagement's external posture: the stored result of its latest run,
+/// plus whether a run is in progress.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ExternalPosture {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub engagement_id: String,
+    pub running: bool,
+    /// While running: what the run is doing, for example `"email: example.com"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_ms: Option<i64>,
+    /// How the last run ended: `"done"`, `"cancelled"` or `"failed"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<String>,
+    #[serde(default)]
+    pub steps: Vec<ExternalStep>,
+    #[serde(default)]
+    pub hostnames: Vec<ExternalHostnames>,
+    #[serde(default)]
+    pub findings: Vec<ProtoExternalFinding>,
+    /// crt.sh lookups are switched on in the daemon's config.
+    pub crtsh: bool,
+    /// Shodan InternetDB lookups are switched on in the daemon's config.
+    pub internetdb: bool,
+}
+
 // ---------------------------------------------------------------- Phase 5: TLS inspection
 
 /// Whether the local inspection CA exists. Never carries key material.

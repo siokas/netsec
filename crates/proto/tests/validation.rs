@@ -927,3 +927,89 @@ mod external_scope {
         assert!(e.public_addresses.is_empty());
     }
 }
+
+mod external_messages {
+    use super::parse;
+    use netsec_proto::v1::*;
+
+    #[test]
+    fn requests_round_trip_and_validate() {
+        for (s, id) in [
+            (
+                r#"{"type":"start_external","id":72,"engagement_id":"abc"}"#,
+                72,
+            ),
+            (r#"{"type":"cancel_external","id":73}"#, 73),
+            (
+                r#"{"type":"get_external","id":74,"engagement_id":"abc"}"#,
+                74,
+            ),
+        ] {
+            let m = parse(s).unwrap();
+            m.validate().unwrap_or_else(|e| panic!("{s}: {e}"));
+            assert_eq!(m.id(), Some(id));
+            assert_eq!(
+                parse(&serde_json::to_string(&m).unwrap()).unwrap(),
+                m,
+                "{s}"
+            );
+        }
+    }
+
+    #[test]
+    fn bad_input_is_rejected() {
+        for b in [
+            r#"{"type":"start_external","engagement_id":"../x"}"#,
+            r#"{"type":"start_external","engagement_id":"abc","extra":1}"#,
+            r#"{"type":"get_external","engagement_id":"../x"}"#,
+            r#"{"type":"cancel_external","engagement_id":"abc"}"#,
+        ] {
+            match parse(b) {
+                Err(_) => {}
+                Ok(m) => assert!(m.validate().is_err(), "{b} should fail"),
+            }
+        }
+    }
+
+    #[test]
+    fn topic_external_parses() {
+        let m = parse(r#"{"type":"subscribe","topics":["external"]}"#).unwrap();
+        let ClientMessage::Subscribe(s) = m else {
+            panic!("not subscribe")
+        };
+        assert_eq!(s.topics, [Topic::External]);
+    }
+
+    #[test]
+    fn posture_without_optional_fields_decodes() {
+        let m: ServerMessage = serde_json::from_str(
+            r#"{"type":"external_posture","engagement_id":"e","running":false,"crtsh":true,"internetdb":false}"#,
+        )
+        .unwrap();
+        let ServerMessage::ExternalPosture(p) = m else {
+            panic!("not external_posture")
+        };
+        assert!(!p.running && p.crtsh && !p.internetdb);
+        assert!(p.steps.is_empty() && p.hostnames.is_empty() && p.findings.is_empty());
+        assert_eq!((p.id, p.progress, p.state), (None, None, None));
+    }
+
+    #[test]
+    fn posture_fixture_round_trips() {
+        let text = std::fs::read_to_string(
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../schema/fixtures/server_external_posture.json"),
+        )
+        .unwrap();
+        let m: ServerMessage = serde_json::from_str(&text).unwrap();
+        let ServerMessage::ExternalPosture(p) = &m else {
+            panic!("not external_posture")
+        };
+        assert_eq!(p.steps.len(), 3);
+        assert_eq!(p.steps[1].state, ExternalStepState::Failed);
+        assert_eq!(p.findings[0].key, "example.com|ext.dmarc|p_none");
+        let again: ServerMessage =
+            serde_json::from_str(&serde_json::to_string(&m).unwrap()).unwrap();
+        assert_eq!(again, m);
+    }
+}

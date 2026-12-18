@@ -23,6 +23,7 @@ pub struct Config {
     pub assess: AssessConfig,
     pub tlsi: TlsiConfig,
     pub intel: IntelConfig,
+    pub external: ExternalConfig,
 }
 
 /// Which dynamic-store key carries the temporary system proxy entry.
@@ -285,6 +286,107 @@ impl IntelConfig {
             urlhaus: self.urlhaus_url.clone(),
             threatfox: self.threatfox_url.clone(),
         }
+    }
+}
+
+/// External posture checks (run by the `assess` actor): the engagement's
+/// domains and public addresses, looked up at third parties only.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ExternalConfig {
+    /// `false`: external runs are refused.
+    pub enabled: bool,
+    /// Stored results, written by the daemon (root, mode 0600).
+    pub path: PathBuf,
+    pub crtsh: bool,
+    /// `{domain}` is replaced by the domain.
+    pub crtsh_url: String,
+    /// Shodan InternetDB is free for non-commercial use only; client work
+    /// needs a Shodan enterprise licence. Off by default.
+    pub internetdb: bool,
+    /// `{address}` is replaced by the address.
+    pub internetdb_url: String,
+    /// Tried after the built-in list of common selectors.
+    pub dkim_selectors: Vec<String>,
+    /// DNS resolvers for the email checks. Empty: this Mac's system resolvers.
+    pub resolvers: Vec<String>,
+}
+
+impl Default for ExternalConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            path: PathBuf::from(CONF_DIR).join("external.json"),
+            crtsh: true,
+            crtsh_url: netsec_assess::external::DEFAULT_CRTSH_URL.into(),
+            internetdb: false,
+            internetdb_url: netsec_assess::external::DEFAULT_INTERNETDB_URL.into(),
+            dkim_selectors: Vec::new(),
+            resolvers: Vec::new(),
+        }
+    }
+}
+
+impl ExternalConfig {
+    pub fn settings(&self) -> netsec_assess::ExternalSettings {
+        netsec_assess::ExternalSettings {
+            crtsh: self.crtsh,
+            crtsh_url: self.crtsh_url.clone(),
+            internetdb: self.internetdb,
+            internetdb_url: self.internetdb_url.clone(),
+            dkim_selectors: self.dkim_selectors.clone(),
+            ..netsec_assess::ExternalSettings::default()
+        }
+    }
+
+    /// The configured resolvers that parse (all of them, after `validate`).
+    pub fn resolver_ips(&self) -> Vec<std::net::IpAddr> {
+        self.resolvers
+            .iter()
+            .filter_map(|r| r.parse().ok())
+            .collect()
+    }
+
+    fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(self.path.is_absolute(), "external.path must be absolute");
+        for (n, u, ph) in [
+            ("crtsh_url", &self.crtsh_url, "{domain}"),
+            ("internetdb_url", &self.internetdb_url, "{address}"),
+        ] {
+            anyhow::ensure!(
+                u.starts_with("https://")
+                    && u.len() <= 512
+                    && !u.chars().any(char::is_whitespace)
+                    && u.matches(ph).count() == 1,
+                "external.{n} must be an https:// address containing {ph}"
+            );
+        }
+        anyhow::ensure!(
+            self.dkim_selectors.len() <= 32
+                && self.dkim_selectors.iter().all(|s| {
+                    (1..=63).contains(&s.len())
+                        && s.bytes().all(|b| {
+                            b.is_ascii_lowercase()
+                                || b.is_ascii_digit()
+                                || matches!(b, b'.' | b'_' | b'-')
+                        })
+                }),
+            "external.dkim_selectors holds at most 32 selectors of [a-z0-9._-]"
+        );
+        anyhow::ensure!(
+            self.resolvers.len() <= 8,
+            "external.resolvers holds at most 8 IP addresses"
+        );
+        for r in &self.resolvers {
+            let Ok(ip) = r.parse::<std::net::IpAddr>() else {
+                anyhow::bail!("external.resolvers: {r:?} is not an IP address");
+            };
+            anyhow::ensure!(
+                !ip.is_loopback(),
+                "external.resolvers: {r} is a loopback address"
+            );
+        }
+        Ok(())
     }
 }
 
@@ -679,6 +781,7 @@ impl Config {
                 "scan.allow: {a:?} is not an IP address"
             );
         }
+        self.external.validate()?;
         Ok(())
     }
 }
@@ -968,5 +1071,87 @@ mod tests {
         assert!(cfg.validate().is_err());
         let cfg: Config = toml::from_str("[enforce]\nbackend = \"none\"").unwrap();
         assert_eq!(cfg.enforce.backend, Backend::None);
+    }
+
+    #[test]
+    fn external_defaults() {
+        let e = ExternalConfig::default();
+        assert!(e.enabled);
+        assert_eq!(e.path, PathBuf::from("/usr/local/etc/netsec/external.json"));
+        assert!(e.crtsh);
+        assert_eq!(e.crtsh_url, netsec_assess::external::DEFAULT_CRTSH_URL);
+        assert!(!e.internetdb);
+        assert_eq!(
+            e.internetdb_url,
+            netsec_assess::external::DEFAULT_INTERNETDB_URL
+        );
+        assert!(e.dkim_selectors.is_empty());
+        assert!(e.resolvers.is_empty());
+        assert!(e.resolver_ips().is_empty());
+        Config::default().validate().unwrap();
+        let cfg: Config = toml::from_str(
+            "[external]
+enabled = false",
+        )
+        .unwrap();
+        cfg.validate().unwrap();
+        assert!(!cfg.external.enabled);
+    }
+
+    #[test]
+    fn external_rejects_bad_values() {
+        let long = format!(
+            "crtsh_url = \"https://crt.sh/{}{{domain}}\"",
+            "a".repeat(600)
+        );
+        for bad in [
+            "path = \"external.json\"",
+            "crtsh_url = \"http://crt.sh/?q={domain}\"",
+            "crtsh_url = \"https://crt.sh/\"",
+            "crtsh_url = \"https://crt.sh/?q={domain}&x={domain}\"",
+            "crtsh_url = \"https://crt.sh/?q= {domain}\"",
+            long.as_str(),
+            "internetdb_url = \"https://x/{domain}\"",
+            "internetdb_url = \"http://x/{address}\"",
+            "dkim_selectors = [\"Bad Sel\"]",
+            "dkim_selectors = [\"\"]",
+            "resolvers = [\"x\"]",
+            "resolvers = [\"127.0.0.1\"]",
+            "resolvers = [\"::1\"]",
+            "resolvers = [\"1.1.1.1\", \"1.1.1.2\", \"1.1.1.3\", \"1.1.1.4\", \"1.1.1.5\", \"1.1.1.6\", \"1.1.1.7\", \"1.1.1.8\", \"1.1.1.9\"]",
+            "shodan = true",
+        ] {
+            let ok = toml::from_str::<Config>(&format!("[external]\n{bad}"))
+                .map(|c| c.validate().is_ok())
+                .unwrap_or(false);
+            assert!(!ok, "{bad} accepted");
+        }
+        let many: Vec<String> = (0..33).map(|i| format!("\"s{i}\"")).collect();
+        let cfg: Config = toml::from_str(&format!(
+            "[external]\ndkim_selectors = [{}]",
+            many.join(",")
+        ))
+        .unwrap();
+        assert!(cfg.validate().is_err());
+        let cfg: Config = toml::from_str(
+            "[external]\ndkim_selectors = [\"s-1.a_b\"]\nresolvers = [\"9.9.9.9\", \"2620:fe::fe\"]",
+        )
+        .unwrap();
+        cfg.validate().unwrap();
+        assert_eq!(cfg.external.resolver_ips().len(), 2);
+    }
+
+    #[test]
+    fn external_settings_from_config() {
+        let cfg: Config =
+            toml::from_str("[external]\ninternetdb = true\ndkim_selectors = [\"custom\"]").unwrap();
+        cfg.validate().unwrap();
+        let s = cfg.external.settings();
+        assert!(s.internetdb);
+        assert!(s.crtsh);
+        assert_eq!(s.dkim_selectors, ["custom"]);
+        assert_eq!(s.pace, std::time::Duration::from_secs(1));
+        assert_eq!(s.crtsh_url, cfg.external.crtsh_url);
+        assert_eq!(s.internetdb_url, cfg.external.internetdb_url);
     }
 }

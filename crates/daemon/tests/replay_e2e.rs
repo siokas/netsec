@@ -450,6 +450,7 @@ fn devices_refused_in_replay() {
         _ => None,
     });
     assert!(w.capabilities.iter().any(|c| c == "devices"), "{w:?}");
+    assert!(w.capabilities.iter().any(|c| c == "external"), "{w:?}");
 
     // Subscribing to devices sends the networks snapshot, with no scan.
     send_raw(
@@ -529,5 +530,22 @@ fn devices_refused_in_replay() {
         .find(|t| t.id == "devices.scan")
         .expect("devices.scan listed");
     assert!(!dev.enabled, "scans are off in replay mode");
+    let ext = tools
+        .iter()
+        .find(|t| t.id == "assess.external")
+        .expect("assess.external listed");
+    assert!(!ext.enabled, "external runs are off in replay mode");
     assert!(!inventory.exists(), "nothing written without a change");
+
+    // External runs send lookups to third parties: never from a replay.
+    send_raw(
+        &mut s,
+        br#"{"type":"start_external","id":91,"engagement_id":"e1"}"#,
+    );
+    let e = wait_for(&mut s, 5, |m| match m {
+        ServerMessage::Error(e) => Some(e),
+        _ => None,
+    });
+    assert_eq!(e.id, Some(91));
+    assert_eq!(e.code, ErrorCode::Unavailable);
 }

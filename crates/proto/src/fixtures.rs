@@ -597,6 +597,24 @@ pub fn client_messages() -> Vec<(&'static str, ClientMessage)> {
             "client_cancel_intel_update",
             ClientMessage::CancelIntelUpdate(Simple { id: Some(62) }),
         ),
+        (
+            "client_start_external",
+            ClientMessage::StartExternal(StartExternal {
+                id: Some(72),
+                engagement_id: ENGAGEMENT_ID.into(),
+            }),
+        ),
+        (
+            "client_cancel_external",
+            ClientMessage::CancelExternal(Simple { id: Some(73) }),
+        ),
+        (
+            "client_get_external",
+            ClientMessage::GetExternal(EngagementRef {
+                id: Some(74),
+                engagement_id: ENGAGEMENT_ID.into(),
+            }),
+        ),
     ]
 }
 
@@ -1204,6 +1222,63 @@ pub fn server_messages() -> Vec<(&'static str, ServerMessage)> {
                 exchange_id: 101,
                 name: "Authorization".into(),
                 value: "Bearer example-test-token".into(),
+            }),
+        ),
+        (
+            "server_external_posture",
+            ServerMessage::ExternalPosture(ExternalPosture {
+                id: Some(72),
+                engagement_id: ENGAGEMENT_ID.into(),
+                running: false,
+                progress: None,
+                started_ms: Some(1_765_900_000_000),
+                finished_ms: Some(1_765_900_030_000),
+                state: Some("done".into()),
+                steps: vec![
+                    ExternalStep {
+                        step: "email".into(),
+                        state: ExternalStepState::Ok,
+                        message: None,
+                        at_ms: 1_765_900_010_000,
+                    },
+                    ExternalStep {
+                        step: "ct".into(),
+                        state: ExternalStepState::Failed,
+                        message: Some(
+                            "1 of 1 lookups failed; example.com: the request timed out".into(),
+                        ),
+                        at_ms: 1_765_900_030_000,
+                    },
+                    ExternalStep {
+                        step: "exposure".into(),
+                        state: ExternalStepState::Skipped,
+                        message: Some(
+                            "switched off in the daemon's config (external.internetdb = false)"
+                                .into(),
+                        ),
+                        at_ms: 1_765_900_030_000,
+                    },
+                ],
+                hostnames: vec![ExternalHostnames {
+                    domain: "example.com".into(),
+                    names: vec!["example.com".into(), "www.example.com".into()],
+                    truncated: false,
+                }],
+                findings: vec![ProtoExternalFinding {
+                    key: "example.com|ext.dmarc|p_none".into(),
+                    check_id: "ext.dmarc".into(),
+                    target: "example.com".into(),
+                    severity: Severity::Medium,
+                    title: "DMARC policy for example.com is p=none".into(),
+                    evidence: "_dmarc.example.com: v=DMARC1; p=none; rua=mailto:d@example.com"
+                        .into(),
+                    remediation: "Review the DMARC reports sent to the rua address.\nMove the policy to p=quarantine, then p=reject.".into(),
+                    state: "open".into(),
+                    first_seen_ms: 1_765_900_010_000,
+                    last_seen_ms: 1_765_900_010_000,
+                }],
+                crtsh: true,
+                internetdb: false,
             }),
         ),
     ]

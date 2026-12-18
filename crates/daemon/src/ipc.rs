@@ -214,6 +214,7 @@ async fn handshake(conn: &mut Conn) -> anyhow::Result<()> {
             "assess".into(),
             "tlsi".into(),
             "intel".into(),
+            "external".into(),
         ],
     });
     send_msg(conn, &welcome).await
@@ -348,6 +349,13 @@ async fn snapshot(
         // The lists' status; update progress is pushed by the intel actor.
         Topic::Intel => {
             for m in a.intel.snapshot(id).await {
+                send_msg(conn, &m).await?;
+            }
+            Ok(())
+        }
+        // The external run in progress, if any; later progress is pushed by the assess actor.
+        Topic::External => {
+            for m in assess.external_snapshot(id).await {
                 send_msg(conn, &m).await?;
             }
             Ok(())
@@ -512,6 +520,11 @@ async fn handle(
                     enabled: assess.enabled,
                 },
                 p::ToolInfo {
+                    id: "assess.external".into(),
+                    name: "External posture (DNS, crt.sh, InternetDB)".into(),
+                    enabled: assess.external_enabled,
+                },
+                p::ToolInfo {
                     id: crate::intel::TOOL_ID.into(),
                     name: "Threat intel (abuse.ch lists)".into(),
                     enabled: actors.intel.enabled,
@@ -552,7 +565,10 @@ async fn handle(
         | ClientMessage::UpdateCveDb(_)
         | ClientMessage::CancelCveUpdate(_)
         | ClientMessage::GetCveDbStatus(_)
-        | ClientMessage::GetReport(_)) => send_msg(conn, &assess.call(m).await).await,
+        | ClientMessage::GetReport(_)
+        | ClientMessage::StartExternal(_)
+        | ClientMessage::CancelExternal(_)
+        | ClientMessage::GetExternal(_)) => send_msg(conn, &assess.call(m).await).await,
         // Phase 5: TLS inspection. Every request is named so a new one cannot be silently swallowed.
         m @ (ClientMessage::GetTlsiStatus(_)
         | ClientMessage::CreateCa(_)

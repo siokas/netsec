@@ -727,6 +727,8 @@ public enum ServerMessage: Sendable {
     case exchanges(ExchangesReply)
     case headerValue(HeaderValue)
     case intelStatus(IntelStatus)
+    /// Reply to `start_external` / `get_external`; pushed on the `external` topic.
+    case externalPosture(ExternalPosture)
     case ok(Pong)
     case pong(Pong)
     case error(ErrorMsg)
@@ -753,6 +755,7 @@ public enum ServerMessage: Sendable {
         case .exchanges(let m): m.id
         case .headerValue(let m): m.id
         case .intelStatus(let m): m.id
+        case .externalPosture(let m): m.id
         case .ok(let m), .pong(let m): m.id
         case .error(let m): m.id
         default: nil
@@ -796,6 +799,7 @@ extension ServerMessage: Decodable {
         case "exchanges": self = .exchanges(try ExchangesReply(from: decoder))
         case "header_value": self = .headerValue(try HeaderValue(from: decoder))
         case "intel_status": self = .intelStatus(try IntelStatus(from: decoder))
+        case "external_posture": self = .externalPosture(try ExternalPosture(from: decoder))
         case "ok": self = .ok(try Pong(from: decoder))
         case "pong": self = .pong(try Pong(from: decoder))
         case "error": self = .error(try ErrorMsg(from: decoder))
@@ -1433,5 +1437,112 @@ public struct IntelStatus: Codable, Sendable, Hashable {
         updating = try c.decodeIfPresent(Bool.self, forKey: .updating) ?? false
         total = try c.decodeIfPresent(UInt64.self, forKey: .total) ?? 0
         progress = try c.decodeIfPresent(String.self, forKey: .progress)
+    }
+}
+
+// MARK: External posture
+
+public enum ExternalStepState: String, Codable, Sendable, Hashable {
+    case ok, failed, skipped
+    /// A state this app does not know (a newer daemon).
+    case unknown
+
+    public init(from decoder: Decoder) throws {
+        let raw = try decoder.singleValueContainer().decode(String.self)
+        self = ExternalStepState(rawValue: raw) ?? .unknown
+    }
+}
+
+/// One step of an external run: `email`, `ct` or `exposure`.
+public struct ExternalStep: Codable, Sendable, Hashable {
+    public var step: String
+    public var state: ExternalStepState
+    public var message: String?
+    public var atMs: Int64
+
+    public init(step: String, state: ExternalStepState, message: String? = nil, atMs: Int64 = 0) {
+        self.step = step; self.state = state; self.message = message; self.atMs = atMs
+    }
+}
+
+/// Hostnames of one domain found in public certificate logs.
+public struct ExternalHostnames: Codable, Sendable, Hashable {
+    public var domain: String
+    public var names: [String]
+    public var truncated: Bool
+
+    public init(domain: String, names: [String], truncated: Bool = false) {
+        self.domain = domain; self.names = names; self.truncated = truncated
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        domain = try c.decode(String.self, forKey: .domain)
+        names = try c.decodeIfPresent([String].self, forKey: .names) ?? []
+        truncated = try c.decodeIfPresent(Bool.self, forKey: .truncated) ?? false
+    }
+}
+
+/// One external finding; `key` is `<target>|<check_id>|<condition>`.
+public struct ExternalFinding: Codable, Sendable, Hashable, Identifiable {
+    public var key: String
+    public var checkId: String
+    public var target: String
+    public var severity: Severity
+    public var title: String
+    public var evidence: String
+    public var remediation: String
+    public var state: String
+    public var firstSeenMs: Int64
+    public var lastSeenMs: Int64
+    public var id: String { key }
+
+    public init(key: String, checkId: String, target: String, severity: Severity, title: String,
+                evidence: String = "", remediation: String = "", state: String = "open",
+                firstSeenMs: Int64 = 0, lastSeenMs: Int64 = 0) {
+        self.key = key; self.checkId = checkId; self.target = target; self.severity = severity
+        self.title = title; self.evidence = evidence; self.remediation = remediation; self.state = state
+        self.firstSeenMs = firstSeenMs; self.lastSeenMs = lastSeenMs
+    }
+}
+
+/// An engagement's external posture: the stored result of its latest run, plus whether one runs now.
+public struct ExternalPosture: Codable, Sendable, Hashable {
+    public var id: UInt64?
+    public var engagementId: String
+    public var running: Bool
+    public var progress: String?
+    public var startedMs: Int64?
+    public var finishedMs: Int64?
+    public var state: String?
+    public var steps: [ExternalStep]
+    public var hostnames: [ExternalHostnames]
+    public var findings: [ExternalFinding]
+    public var crtsh: Bool
+    public var internetdb: Bool
+
+    public init(id: UInt64? = nil, engagementId: String, running: Bool = false, progress: String? = nil,
+                startedMs: Int64? = nil, finishedMs: Int64? = nil, state: String? = nil,
+                steps: [ExternalStep] = [], hostnames: [ExternalHostnames] = [],
+                findings: [ExternalFinding] = [], crtsh: Bool = true, internetdb: Bool = false) {
+        self.id = id; self.engagementId = engagementId; self.running = running; self.progress = progress
+        self.startedMs = startedMs; self.finishedMs = finishedMs; self.state = state; self.steps = steps
+        self.hostnames = hostnames; self.findings = findings; self.crtsh = crtsh; self.internetdb = internetdb
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UInt64.self, forKey: .id)
+        engagementId = try c.decode(String.self, forKey: .engagementId)
+        running = try c.decodeIfPresent(Bool.self, forKey: .running) ?? false
+        progress = try c.decodeIfPresent(String.self, forKey: .progress)
+        startedMs = try c.decodeIfPresent(Int64.self, forKey: .startedMs)
+        finishedMs = try c.decodeIfPresent(Int64.self, forKey: .finishedMs)
+        state = try c.decodeIfPresent(String.self, forKey: .state)
+        steps = try c.decodeIfPresent([ExternalStep].self, forKey: .steps) ?? []
+        hostnames = try c.decodeIfPresent([ExternalHostnames].self, forKey: .hostnames) ?? []
+        findings = try c.decodeIfPresent([ExternalFinding].self, forKey: .findings) ?? []
+        crtsh = try c.decodeIfPresent(Bool.self, forKey: .crtsh) ?? true
+        internetdb = try c.decodeIfPresent(Bool.self, forKey: .internetdb) ?? false
     }
 }

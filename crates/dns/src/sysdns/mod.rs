@@ -247,6 +247,14 @@ pub fn read_server_addresses(key: &str) -> std::io::Result<Option<Vec<String>>> 
     }))
 }
 
+/// The network's own servers, read once through a fresh read-only store
+/// session (same selection as the forwarder: netsec's service and loopback
+/// dropped, so with the forwarder on these are the real upstreams).
+pub fn read_upstreams() -> std::io::Result<Vec<SocketAddr>> {
+    let store = ffi::Store::new("netsec.dns.read").map_err(std::io::Error::other)?;
+    Ok(select_upstreams(&read_view(&store), ffi::if_index))
+}
+
 enum Cmd {
     SetOverride(bool, mpsc::Sender<Result<(), String>>),
     Stop(mpsc::Sender<()>),

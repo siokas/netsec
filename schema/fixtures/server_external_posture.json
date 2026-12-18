@@ -1,0 +1,54 @@
+{
+  "type": "external_posture",
+  "id": 72,
+  "engagement_id": "0b9f3a52-6c1e-4f0e-9a39-2f4f5d6a7c11",
+  "running": false,
+  "started_ms": 1765900000000,
+  "finished_ms": 1765900030000,
+  "state": "done",
+  "steps": [
+    {
+      "step": "email",
+      "state": "ok",
+      "at_ms": 1765900010000
+    },
+    {
+      "step": "ct",
+      "state": "failed",
+      "message": "1 of 1 lookups failed; example.com: the request timed out",
+      "at_ms": 1765900030000
+    },
+    {
+      "step": "exposure",
+      "state": "skipped",
+      "message": "switched off in the daemon's config (external.internetdb = false)",
+      "at_ms": 1765900030000
+    }
+  ],
+  "hostnames": [
+    {
+      "domain": "example.com",
+      "names": [
+        "example.com",
+        "www.example.com"
+      ],
+      "truncated": false
+    }
+  ],
+  "findings": [
+    {
+      "key": "example.com|ext.dmarc|p_none",
+      "check_id": "ext.dmarc",
+      "target": "example.com",
+      "severity": "medium",
+      "title": "DMARC policy for example.com is p=none",
+      "evidence": "_dmarc.example.com: v=DMARC1; p=none; rua=mailto:d@example.com",
+      "remediation": "Review the DMARC reports sent to the rua address.\nMove the policy to p=quarantine, then p=reject.",
+      "state": "open",
+      "first_seen_ms": 1765900010000,
+      "last_seen_ms": 1765900010000
+    }
+  ],
+  "crtsh": true,
+  "internetdb": false
+}

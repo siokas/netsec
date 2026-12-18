@@ -1744,6 +1744,80 @@
           "required": [
             "type"
           ]
+        },
+        {
+          "description": "Runs the external checks of an engagement's domains and public addresses.\nReplies `external_posture` (running); progress is pushed on the `external` topic.",
+          "type": "object",
+          "properties": {
+            "engagement_id": {
+              "type": "string"
+            },
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "start_external"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "engagement_id"
+          ]
+        },
+        {
+          "description": "A request with no parameters besides the optional correlation id.",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "cancel_external"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Names one engagement (`close_engagement`, `get_assess_findings`, `get_report`).",
+          "type": "object",
+          "properties": {
+            "engagement_id": {
+              "type": "string"
+            },
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "get_external"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "engagement_id"
+          ]
         }
       ]
     },
@@ -2571,6 +2645,151 @@
       },
       "required": [
         "items"
+      ]
+    },
+    "ExternalHostnames": {
+      "description": "Hostnames of one domain found in public certificate logs.",
+      "type": "object",
+      "properties": {
+        "domain": {
+          "type": "string"
+        },
+        "names": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "truncated": {
+          "description": "The list was cut (at 500 hostnames, or to fit one message).",
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "required": [
+        "domain",
+        "names"
+      ]
+    },
+    "ExternalPosture": {
+      "description": "An engagement's external posture: the stored result of its latest run,\nplus whether a run is in progress.",
+      "type": "object",
+      "properties": {
+        "crtsh": {
+          "description": "crt.sh lookups are switched on in the daemon's config.",
+          "type": "boolean"
+        },
+        "engagement_id": {
+          "type": "string"
+        },
+        "findings": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/ProtoExternalFinding"
+          }
+        },
+        "finished_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "hostnames": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/ExternalHostnames"
+          }
+        },
+        "id": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "internetdb": {
+          "description": "Shodan InternetDB lookups are switched on in the daemon's config.",
+          "type": "boolean"
+        },
+        "progress": {
+          "description": "While running: what the run is doing, for example `\"email: example.com\"`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "running": {
+          "type": "boolean"
+        },
+        "started_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "state": {
+          "description": "How the last run ended: `\"done\"`, `\"cancelled\"` or `\"failed\"`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "steps": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/ExternalStep"
+          }
+        }
+      },
+      "required": [
+        "engagement_id",
+        "running",
+        "crtsh",
+        "internetdb"
+      ]
+    },
+    "ExternalStep": {
+      "description": "One step of an external run: `\"email\"`, `\"ct\"` or `\"exposure\"`.",
+      "type": "object",
+      "properties": {
+        "at_ms": {
+          "description": "When the step ended.",
+          "type": "integer",
+          "format": "int64"
+        },
+        "message": {
+          "description": "Why the step failed or was skipped.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/ExternalStepState"
+        },
+        "step": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "step",
+        "state",
+        "at_ms"
+      ]
+    },
+    "ExternalStepState": {
+      "description": "How one step of an external run ended.",
+      "type": "string",
+      "enum": [
+        "ok",
+        "failed",
+        "skipped"
       ]
     },
     "Finding": {
@@ -3616,6 +3835,61 @@
         "req_preview",
         "resp_preview",
         "state"
+      ]
+    },
+    "ProtoExternalFinding": {
+      "description": "One external finding.",
+      "type": "object",
+      "properties": {
+        "check_id": {
+          "description": "`ext.spf`, `ext.dmarc`, `ext.dkim`, `ext.ct` or `ext.exposure`.",
+          "type": "string"
+        },
+        "evidence": {
+          "type": "string"
+        },
+        "first_seen_ms": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "key": {
+          "description": "`\"<target>|<check_id>|<condition>\"`.",
+          "type": "string"
+        },
+        "last_seen_ms": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "remediation": {
+          "description": "Steps, one per line.",
+          "type": "string"
+        },
+        "severity": {
+          "$ref": "#/$defs/Severity"
+        },
+        "state": {
+          "description": "`\"open\"` or `\"resolved\"`.",
+          "type": "string"
+        },
+        "target": {
+          "description": "The domain, hostname or address.",
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "key",
+        "check_id",
+        "target",
+        "severity",
+        "title",
+        "evidence",
+        "remediation",
+        "state",
+        "first_seen_ms",
+        "last_seen_ms"
       ]
     },
     "ProtoFinding": {
@@ -4773,6 +5047,20 @@
           "required": [
             "type"
           ]
+        },
+        {
+          "description": "Reply to `start_external` and `get_external`; pushed on the `external` topic.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "external_posture"
+            }
+          },
+          "$ref": "#/$defs/ExternalPosture",
+          "required": [
+            "type"
+          ]
         }
       ]
     },
@@ -5118,6 +5406,11 @@
           "description": "Threat intel: `intel_status` on subscribe, then during and after an update.",
           "type": "string",
           "const": "intel"
+        },
+        {
+          "description": "External posture: `external_posture` on subscribe while a run is in\nprogress, then during and at the end of each run.",
+          "type": "string",
+          "const": "external"
         }
       ]
     },
