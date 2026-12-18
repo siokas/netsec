@@ -15,6 +15,8 @@ It needs no paid Apple Developer account: no Network Extension, no Endpoint Secu
 
 - Phase 6: Assessment. It matches the services found by a Devices scan against a local CVE database, flags devices that are likely exposed to default credentials, optionally confirms a suspected CVE with a safe active check, and produces a BACKLOG-branded report for the client. Every active step is held inside an engagement (scope, time window, authorisation). See [Assessment](#assessment).
 
+Threat intel: on request, it downloads public abuse.ch lists (Feodo Tracker, and with your own Auth-Key URLhaus and ThreatFox) and alerts when this Mac connects to or looks up a listed address or host. See [Threat intelligence](#threat-intelligence).
+
 The design and the phase history are in [docs/PROPOSAL.md](docs/PROPOSAL.md).
 
 ## How it works
@@ -55,10 +57,11 @@ The design and the phase history are in [docs/PROPOSAL.md](docs/PROPOSAL.md).
 | `crates/procmap` | socket → pid → executable / bundle / code signature |
 | `crates/scan` | `netsec-scan`: the Devices scanner (target checks, ARP discovery, TCP connect scan, read-only service probes, risk checks, OS guess) |
 | `crates/assess` | `netsec-assess`: the Assessment engine (SQLite CVE store with NVD, CISA KEV and EPSS updates, product recognition with bundled Rapid7 Recog fingerprints, version matching, the check plugins `cve.match`, `cred.exposure` and `verify.*`, the engagement gate, the audit log, the HTML report) |
+| `crates/intel` | `netsec-intel`: the abuse.ch list parsers (Feodo Tracker, URLhaus, ThreatFox), a single-file ZIP reader, the local list store, the exact-match matcher and the update job. No FFI |
 | `crates/tlsi` | `netsec-tlsi`: the local CA and leaf certificates, the CONNECT proxy (tunnel or intercept), the HTTP/1.1 exchange parser, body previews and the bounded in-memory exchange store. No FFI |
 | `crates/dns` | `netsec-dns`: the forwarder (UDP and TCP on loopback, limits, decision trait) and `sysdns`, the configd session that adds and removes the DNS override |
 | `crates/enforce-pf` | `VerdictSink` over the pf anchor `com.apple/netsec`, with the reference-counted pf enable |
-| `crates/daemon` | `netsecd`: config, logging, threads, hub, rules, alerts, enforcement thread, Devices actor and inventory, DNS actor, TLS inspection actor, Assessment actor, IPC server |
+| `crates/daemon` | `netsecd`: config, logging, threads, hub, rules, alerts, enforcement thread, Devices actor and inventory, DNS actor, TLS inspection actor, Assessment actor, threat-intel actor, IPC server |
 | `app/` | SwiftUI app (SwiftPM). `NetsecKit` holds the protocol and client code; `NetsecApp` holds the UI |
 | `packaging/` | LaunchDaemon plist template, example config |
 | `scripts/` | app bundling, fixture capture |
@@ -233,6 +236,36 @@ The proxy setting is temporary. It lives only in the memory of the daemon's conf
 - netsec finds the app behind each new proxy connection from the socket table. Under a burst of new connections this lookup can queue, which only delays the decision for new connections; open ones are not affected.
 - When an app closes a connection and opens another from the same local port within about 30 seconds, Live Flows may briefly show the earlier connection's app for it.
 
+## Threat intelligence
+
+The Threat Intel page compares this Mac's own connections with three public abuse.ch lists of malicious addresses and hosts. A match is shown on the Alerts page. It is watch-only: nothing is blocked. The lists are downloaded only when you press Update on the page, never in the background.
+
+**What it checks.** For each connection, the remote address and port, the TLS server name and the DNS name netsec has for the remote. It also checks the names in DNS queries and answers that netsec sees. Matching is exact: a listed `evil.example` does not match `www.evil.example`, and a URL on a list counts only by its host. One alert is raised per listed entry and app, and repeats raise its count. The alert names the entry, the list, the threat and when the list was last updated.
+
+**The lists.**
+
+| List | What it holds | Key | Licence |
+|---|---|---|---|
+| Feodo Tracker | addresses of botnet command-and-control servers | none | CC0, commercial use allowed |
+| ThreatFox | addresses (with port), domains and URLs reported as indicators of compromise | abuse.ch Auth-Key | see below |
+| URLhaus | URLs that served malware; netsec uses their host | abuse.ch Auth-Key | see below |
+
+Feodo Tracker currently holds a handful of entries (5 when this was written). abuse.ch says commercial use of URLhaus and ThreatFox "may require a paid subscription, which will be managed by Spamhaus". Check the abuse.ch terms before using these two lists commercially. abuse.ch asks that a list is not fetched more often than every 5 minutes, so the daemon refuses an update sooner than that after a successful one.
+
+**Severity.** A match on Feodo Tracker or on a ThreatFox `botnet_cc` entry is High; every other match is Medium. Many hosts on URLhaus are compromised legitimate sites, and the alert says so.
+
+**A match is not proof of infection.** It means this Mac talked to, or looked up, something on a public list. The list can be out of date, a shared address can serve other sites, and a URLhaus host may have been cleaned since.
+
+**Nothing is uploaded.** Each list is downloaded whole over HTTPS and matched on this Mac. No address, name or other part of your traffic is sent to abuse.ch or anyone else. netsec only sees this Mac's traffic, not that of other devices on the network.
+
+**The Auth-Key.** URLhaus and ThreatFox need your own abuse.ch Auth-Key; without one they are shown as "Needs an abuse.ch Auth-Key" and Feodo Tracker is still updated. Enter the key on the page, which is the recommended way: it is kept in memory, sent once with the update and never stored. Or set `abuse_ch_key` in `[intel]` of `netsecd.toml`; the file is the only thing that protects a key kept there, so keep it root-only (mode 0600, as `install` makes it). The key travels inside the download address, so the daemon never logs an address, never puts one in an error, and never shows the key in a status or an alert. A test checks this for each kind of download failure.
+
+**Stored lists.** The lists are kept in `/usr/local/etc/netsec/intel.json` (root, 0600), written atomically. A list that fails to update keeps its previous entries and shows the reason. If the file is damaged, matching stops until the next update that brings data, and the file is not overwritten before then.
+
+**Configuration.** In `[intel]` of `netsecd.toml`: `enabled` (default `true`; `false` turns matching and updates off), `path`, `feodo_url`, `urlhaus_url`, `threatfox_url` (each `https://`; `{key}` in the URLhaus and ThreatFox addresses is replaced by the Auth-Key) and `abuse_ch_key`. In replay mode updates are refused, but lists stored earlier are still matched.
+
+**Not verified.** The URLhaus and ThreatFox parsers were written from the column layouts abuse.ch publishes and have been tested only with sample files made from those layouts. They have not been verified against a live keyed download. If abuse.ch changes a layout, that list fails to update with "the file did not have the expected columns" and keeps its previous entries.
+
 ## Requirements
 
 - macOS 26 or later, Xcode 26 or later (for Swift 6.2 and the macOS 26 SDK).
@@ -302,6 +335,7 @@ make status
 | Created by the daemon when you select apps for TLS inspection: selected apps and bypass list (root, 0600) | `/usr/local/etc/netsec/tlsi.json` |
 | Created by the daemon when you use Assessment: engagements (root, 0600) | `/usr/local/etc/netsec/engagements.json` |
 | Created by the daemon when you run an assessment: findings per engagement (root, 0600) | `/usr/local/etc/netsec/assessments.json` |
+| Created by the daemon when you update the threat-intel lists: the lists (root, 0600) | `/usr/local/etc/netsec/intel.json` |
 | Created by the daemon when you update the CVE database: the CVE store (root, 0600), with SQLite's `cve.db-wal` and `cve.db-shm` beside it while it is open | `/usr/local/etc/netsec/cve.db` |
 | Created by `install`: directory for the resolver marker and the assessment audit log (root:wheel, 0755). The daemon writes `resolver.marker` there while the resolver is on, and `assess-audit.log` (root, 0600) when an active check runs | `/usr/local/var/netsec/` |
 | Created by the daemon while block rules are installed: pf rules | anchor `com.apple/netsec` |
@@ -345,9 +379,9 @@ make verify-removed
 1. Stops the daemon (`launchctl bootout system/com.netsec.daemon`). A daemon that stops normally removes its pf rules and releases its pf token itself.
 2. Flushes the pf anchor `com.apple/netsec`.
 3. Releases a leftover pf token from `/var/run/netsecd.pftoken`, if one exists (`pfctl -X <token>`, only when the file holds a plain number).
-4. Deletes every path in the install table above, including the configuration, your rules, the device inventory, the resolver choice, the engagements, findings and CVE database, `/usr/local/var/netsec` (with the audit log) and the logs. The DNS override itself needs no cleanup: it exists only in the memory of the running daemon's configd session.
+4. Deletes every path in the install table above, including the configuration, your rules, the device inventory, the resolver choice, the engagements, findings, CVE database and threat-intel lists, `/usr/local/var/netsec` (with the audit log) and the logs. The DNS override itself needs no cleanup: it exists only in the memory of the running daemon's configd session.
 
-`verify-removed` checks each one (including `cve.db` and `assess-audit.log` by name), checks that netsec's own DNS entry `State:/Network/Service/netsec/DNS` is gone (a failed `scutil` read counts as a failure, not as clean), and prints `netsec is fully removed.` when nothing is left.
+`verify-removed` checks each one (including `cve.db`, `intel.json` and `assess-audit.log` by name), checks that netsec's own DNS entry `State:/Network/Service/netsec/DNS` is gone (a failed `scutil` read counts as a failure, not as clean), and prints `netsec is fully removed.` when nothing is left.
 
 To check by hand:
 
@@ -358,7 +392,8 @@ ls /usr/local/libexec/netsecd /usr/local/etc/netsec /var/log/netsec \
    /Library/LaunchDaemons/com.netsec.daemon.plist /var/run/netsecd.sock \
    /var/run/netsecd.pftoken /Applications/Netsec.app   # "No such file or directory" for each
 ls /usr/local/var/netsec                         # "No such file or directory"
-ls /usr/local/etc/netsec/cve.db /usr/local/var/netsec/assess-audit.log   # "No such file or directory" for each
+ls /usr/local/etc/netsec/cve.db /usr/local/etc/netsec/intel.json \
+   /usr/local/var/netsec/assess-audit.log         # "No such file or directory" for each
 echo "show State:/Network/Service/netsec/DNS" | scutil   # "No such key"
 sudo pfctl -a com.apple/netsec -s rules          # no output
 sudo pfctl -s References                         # no token owned by netsecd
@@ -421,5 +456,6 @@ One trace stays outside this list. macOS keeps a record of past background items
 - **Assessment: no credential login and no exploits.** Default-credential findings are exposure only. Whether a default login works is not tested.
 - **Assessment: the CVE database is manual.** It is only as fresh as your last update, and an empty one blocks runs.
 - **Assessment: reports are one frame.** A very large report may need findings acknowledged or resolved, or the scope narrowed. A device inventory older than 24 hours still runs, with a warning.
+- **Threat intel: exact hosts, public lists, this Mac only.** A subdomain of a listed host does not match, a match is not proof of infection, and the URLhaus and ThreatFox parsers have not been verified against a live keyed download. See [Threat intelligence](#threat-intelligence).
 - **TLS inspection: your Mac only, selected apps only.** It does not see apps that ignore the system proxy, QUIC or HTTP/3, or HTTP/2-only hosts. See [TLS inspection](#tls-inspection).
 - **Packets pf drops never reach capture**, so blocked connection attempts do not show up as flows.
