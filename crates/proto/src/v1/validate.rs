@@ -25,6 +25,8 @@ pub mod limits {
     pub const MAX_CLIENT: usize = 128;
     pub const MAX_NOTE: usize = 512;
     pub const MAX_SCOPE: usize = 64;
+    pub const MAX_DOMAINS: usize = 16;
+    pub const MAX_PUBLIC_ADDRESSES: usize = 32;
     pub const MAX_CHECKS: usize = 64;
     pub const MAX_CHECK_ID: usize = 64;
     pub const MAX_DEVICES: usize = 1024;
@@ -156,6 +158,14 @@ impl ClientMessage {
                 text("authorised_by", &c.authorised_by, MAX_CLIENT)?;
                 opt_note(&c.note)?;
                 scope(&c.scope)?;
+                domains(&c.domains)?;
+                public_addresses(&c.public_addresses)?;
+                if c.scope.is_empty() && c.domains.is_empty() && c.public_addresses.is_empty() {
+                    return Err(err(
+                        "scope",
+                        "give at least one range, domain or public address",
+                    ));
+                }
                 checks(&c.intrusive)?;
                 window(c.starts_ms, c.ends_ms)?;
             }
@@ -170,6 +180,12 @@ impl ClientMessage {
                 opt_note(&u.note)?;
                 if let Some(v) = &u.scope {
                     scope(v)?;
+                }
+                if let Some(v) = &u.domains {
+                    domains(v)?;
+                }
+                if let Some(v) = &u.public_addresses {
+                    public_addresses(v)?;
                 }
                 if let (Some(a), Some(b)) = (u.starts_ms, u.ends_ms) {
                     window(a, b)?;
@@ -340,14 +356,41 @@ fn engagement_id(v: &str) -> Result<(), ValidationError> {
 }
 
 /// IPv4 CIDRs; whether they are private is the daemon's call (it knows the rules).
+/// May be empty: an engagement can list only domains or public addresses.
 fn scope(v: &[String]) -> Result<(), ValidationError> {
-    if v.is_empty() || v.len() > limits::MAX_SCOPE {
-        return Err(err("scope", "must list 1..=64 networks"));
+    if v.len() > limits::MAX_SCOPE {
+        return Err(err("scope", "at most 64 networks"));
     }
     for c in v {
         if !c.contains('/') || !matches!(parse_net(c), Some((std::net::IpAddr::V4(_), _))) {
             return Err(err("scope", "not an IPv4 network (a.b.c.d/n)"));
         }
+    }
+    Ok(())
+}
+
+/// DNS name syntax only; local names and normalisation are the daemon's call.
+fn domains(v: &[String]) -> Result<(), ValidationError> {
+    if v.len() > limits::MAX_DOMAINS
+        || v.iter().any(|d| {
+            d.is_empty()
+                || d.len() > limits::MAX_HOST
+                || !d
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        })
+    {
+        return Err(err("domains", "at most 16 DNS names"));
+    }
+    Ok(())
+}
+
+/// Single IPv4 addresses; whether they are public is the daemon's call.
+fn public_addresses(v: &[String]) -> Result<(), ValidationError> {
+    if v.len() > limits::MAX_PUBLIC_ADDRESSES
+        || v.iter().any(|a| a.parse::<std::net::Ipv4Addr>().is_err())
+    {
+        return Err(err("public_addresses", "at most 32 IPv4 addresses"));
     }
     Ok(())
 }

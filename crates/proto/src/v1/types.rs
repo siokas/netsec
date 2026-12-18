@@ -650,6 +650,12 @@ pub struct ProtoEngagement {
     pub intrusive: Vec<String>,
     pub created_ms: i64,
     pub state: EngagementState,
+    /// Public DNS names authorised for external checks.
+    #[serde(default)]
+    pub domains: Vec<String>,
+    /// Public IPv4 addresses authorised for external lookups, dotted quads.
+    #[serde(default)]
+    pub public_addresses: Vec<String>,
 }
 
 /// One assessment finding. Never carries any secret.
@@ -716,6 +722,14 @@ pub struct CreateEngagement {
     /// Intrusive check ids opted in.
     #[serde(default)]
     pub intrusive: Vec<String>,
+    /// Public DNS names for external checks. Send only to a daemon with the
+    /// `external` capability.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub domains: Vec<String>,
+    /// Public IPv4 addresses for external lookups. Send only to a daemon with
+    /// the `external` capability.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub public_addresses: Vec<String>,
 }
 
 /// Changes an active engagement. Omitted fields stay as they are.
@@ -737,6 +751,14 @@ pub struct UpdateEngagement {
     pub starts_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ends_ms: Option<i64>,
+    /// Replaces the domains (an empty list clears them). Send only to a daemon
+    /// with the `external` capability.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domains: Option<Vec<String>>,
+    /// Replaces the public addresses (an empty list clears them). Send only to
+    /// a daemon with the `external` capability.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_addresses: Option<Vec<String>>,
 }
 
 /// Names one engagement (`close_engagement`, `get_assess_findings`, `get_report`).

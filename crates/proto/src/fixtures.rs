@@ -42,6 +42,8 @@ fn engagement() -> ProtoEngagement {
         intrusive: vec!["verify.http.unauth".into()],
         created_ms: 1_765_790_000_000,
         state: EngagementState::Active,
+        domains: vec!["example.com".into()],
+        public_addresses: vec!["203.0.113.10".into()],
     }
 }
 
@@ -477,6 +479,38 @@ pub fn client_messages() -> Vec<(&'static str, ClientMessage)> {
                 starts_ms: 1_765_800_000_000,
                 ends_ms: 1_766_400_000_000,
                 intrusive: vec!["verify.http.unauth".into()],
+                domains: vec![],
+                public_addresses: vec![],
+            }),
+        ),
+        (
+            "client_create_engagement_external",
+            ClientMessage::CreateEngagement(CreateEngagement {
+                id: Some(70),
+                client: "Acme Ltd".into(),
+                scope: vec![],
+                authorised_by: "J. Papadopoulos, IT Manager".into(),
+                note: Some("SOW-2026-014".into()),
+                starts_ms: 1_765_800_000_000,
+                ends_ms: 1_766_400_000_000,
+                intrusive: vec![],
+                domains: vec!["example.com".into()],
+                public_addresses: vec!["203.0.113.10".into()],
+            }),
+        ),
+        (
+            "client_update_engagement_external",
+            ClientMessage::UpdateEngagement(UpdateEngagement {
+                id: Some(71),
+                engagement_id: ENGAGEMENT_ID.into(),
+                client: None,
+                scope: None,
+                authorised_by: None,
+                note: None,
+                starts_ms: None,
+                ends_ms: None,
+                domains: Some(vec!["example.com".into()]),
+                public_addresses: Some(vec!["203.0.113.10".into()]),
             }),
         ),
         (

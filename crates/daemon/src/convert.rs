@@ -218,6 +218,8 @@ pub fn engagement(e: &netsec_assess::Engagement) -> p::ProtoEngagement {
             netsec_assess::EngagementState::Active => p::EngagementState::Active,
             netsec_assess::EngagementState::Closed => p::EngagementState::Closed,
         },
+        domains: e.domains.clone(),
+        public_addresses: e.public_addresses.iter().map(ToString::to_string).collect(),
     }
 }
 

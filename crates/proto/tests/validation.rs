@@ -842,3 +842,88 @@ mod intel {
         assert!(!json.contains("progress") && !json.contains("error"));
     }
 }
+
+mod external_scope {
+    use super::parse;
+    use netsec_proto::v1::*;
+
+    #[test]
+    fn create_with_only_domains_validates() {
+        let m = parse(r#"{"type":"create_engagement","client":"c","scope":[],"domains":["example.com"],"authorised_by":"a","starts_ms":1,"ends_ms":2}"#).unwrap();
+        m.validate().unwrap();
+        let m = parse(r#"{"type":"create_engagement","client":"c","scope":[],"public_addresses":["1.1.1.1"],"authorised_by":"a","starts_ms":1,"ends_ms":2}"#).unwrap();
+        m.validate().unwrap();
+    }
+
+    #[test]
+    fn create_with_nothing_is_refused() {
+        let m = parse(r#"{"type":"create_engagement","client":"c","scope":[],"authorised_by":"a","starts_ms":1,"ends_ms":2}"#).unwrap();
+        assert_eq!(
+            m.validate().unwrap_err(),
+            ValidationError {
+                field: "scope",
+                reason: "give at least one range, domain or public address"
+            }
+        );
+    }
+
+    #[test]
+    fn limits_and_syntax() {
+        let doms: Vec<String> = (0..17).map(|i| format!("\"d{i}.example.com\"")).collect();
+        let addrs: Vec<String> = (1..=33).map(|i| format!("\"1.1.1.{i}\"")).collect();
+        let bad = [
+            format!(
+                r#"{{"type":"create_engagement","client":"c","scope":[],"domains":[{}],"authorised_by":"a","starts_ms":1,"ends_ms":2}}"#,
+                doms.join(",")
+            ),
+            r#"{"type":"create_engagement","client":"c","scope":[],"domains":["exa mple.com"],"authorised_by":"a","starts_ms":1,"ends_ms":2}"#.to_string(),
+            format!(
+                r#"{{"type":"create_engagement","client":"c","scope":[],"public_addresses":[{}],"authorised_by":"a","starts_ms":1,"ends_ms":2}}"#,
+                addrs.join(",")
+            ),
+            r#"{"type":"create_engagement","client":"c","scope":[],"public_addresses":["1.1.1.0/24"],"authorised_by":"a","starts_ms":1,"ends_ms":2}"#.to_string(),
+            r#"{"type":"update_engagement","engagement_id":"abc","domains":["exa mple.com"]}"#.to_string(),
+            r#"{"type":"update_engagement","engagement_id":"abc","public_addresses":["x"]}"#.to_string(),
+        ];
+        for b in bad {
+            match parse(&b) {
+                Err(_) => {}
+                Ok(m) => assert!(m.validate().is_err(), "{b} should fail"),
+            }
+        }
+    }
+
+    #[test]
+    fn update_may_clear_lists() {
+        let s = r#"{"type":"update_engagement","engagement_id":"abc","domains":[],"public_addresses":[]}"#;
+        let m = parse(s).unwrap();
+        m.validate().unwrap();
+        assert_eq!(parse(&serde_json::to_string(&m).unwrap()).unwrap(), m);
+    }
+
+    #[test]
+    fn create_without_new_fields_serialises_unchanged() {
+        let c = CreateEngagement {
+            id: None,
+            client: "c".into(),
+            scope: vec!["10.0.0.0/8".into()],
+            authorised_by: "a".into(),
+            note: None,
+            starts_ms: 1,
+            ends_ms: 2,
+            intrusive: vec![],
+            domains: vec![],
+            public_addresses: vec![],
+        };
+        let s = serde_json::to_string(&c).unwrap();
+        assert!(!s.contains("domains"), "{s}");
+        assert!(!s.contains("public_addresses"), "{s}");
+    }
+
+    #[test]
+    fn engagement_without_lists_decodes() {
+        let e: ProtoEngagement = serde_json::from_str(r#"{"id":"e","client":"c","scope":["10.0.0.0/8"],"authorised_by":"a","starts_ms":1,"ends_ms":2,"intrusive":[],"created_ms":0,"state":"active"}"#).unwrap();
+        assert!(e.domains.is_empty());
+        assert!(e.public_addresses.is_empty());
+    }
+}

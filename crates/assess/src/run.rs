@@ -742,6 +742,8 @@ mod tests {
             intrusive: intrusive.into_iter().map(Into::into).collect(),
             created_ms: 0,
             state: EngagementState::Active,
+            domains: vec![],
+            public_addresses: vec![],
         }
     }
 

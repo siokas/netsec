@@ -95,7 +95,8 @@ pub fn system_factory() -> SysFactory {
 
 pub enum DnsReq {
     Call {
-        msg: ClientMessage,
+        /// Boxed: a client message is far larger than the other variants.
+        msg: Box<ClientMessage>,
         reply: oneshot::Sender<ServerMessage>,
     },
     /// Removes the override, stops the resolver. Replies when done.
@@ -123,7 +124,15 @@ impl DnsHandle {
     pub async fn call(&self, msg: ClientMessage) -> ServerMessage {
         let id = msg.id();
         let (reply, rx) = oneshot::channel();
-        if self.tx.send(DnsReq::Call { msg, reply }).await.is_err() {
+        if self
+            .tx
+            .send(DnsReq::Call {
+                msg: Box::new(msg),
+                reply,
+            })
+            .await
+            .is_err()
+        {
             return error(id, ErrorCode::Unavailable, "resolver stopped");
         }
         rx.await
@@ -434,7 +443,7 @@ impl Actor {
                 },
                 r = reqs.recv() => match r {
                     Some(DnsReq::Call { msg, reply }) => {
-                        let m = self.call(msg).await;
+                        let m = self.call(*msg).await;
                         let _ = reply.send(m);
                     }
                     Some(DnsReq::Shutdown { reply }) => {

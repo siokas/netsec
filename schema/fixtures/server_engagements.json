@@ -16,7 +16,13 @@
         "verify.http.unauth"
       ],
       "created_ms": 1765790000000,
-      "state": "active"
+      "state": "active",
+      "domains": [
+        "example.com"
+      ],
+      "public_addresses": [
+        "203.0.113.10"
+      ]
     }
   ]
 }

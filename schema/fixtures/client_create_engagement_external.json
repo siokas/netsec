@@ -1,0 +1,17 @@
+{
+  "type": "create_engagement",
+  "id": 70,
+  "client": "Acme Ltd",
+  "scope": [],
+  "authorised_by": "J. Papadopoulos, IT Manager",
+  "note": "SOW-2026-014",
+  "starts_ms": 1765800000000,
+  "ends_ms": 1766400000000,
+  "intrusive": [],
+  "domains": [
+    "example.com"
+  ],
+  "public_addresses": [
+    "203.0.113.10"
+  ]
+}

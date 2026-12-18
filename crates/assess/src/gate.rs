@@ -89,6 +89,8 @@ mod tests {
             intrusive: vec![],
             created_ms: NOW - 2000,
             state: EngagementState::Active,
+            domains: vec![],
+            public_addresses: vec![],
         }
     }
 

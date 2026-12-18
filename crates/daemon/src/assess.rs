@@ -37,8 +37,8 @@ use netsec_assess::checks::ScanConnector;
 use netsec_assess::cvedb::nvd::{self, UpdateProgress, UpdateSummary};
 use netsec_assess::cvedb::{Counts, CveStore, epss};
 use netsec_assess::{
-    AssessError, Assessment, Assessments, AuditLog, Check, Connector, Engagement, EngagementState,
-    Engagements, NetworkContext, RunProgress, builtin_checks_with, render_report,
+    AssessError, Assessment, Assessments, AuditEntry, AuditLog, Check, Connector, Engagement,
+    EngagementState, Engagements, NetworkContext, RunProgress, builtin_checks_with, render_report,
     run_assessment_detailed,
 };
 use netsec_proto::v1::{self as p, ClientMessage, DeviceDetail, ErrorCode, ServerMessage, Topic};
@@ -612,16 +612,16 @@ struct Actor {
     inventory_ms: HashMap<String, i64>,
 }
 
+const UNSCOPED: &str = "the engagement needs at least one private range, domain or public address";
+
 fn to_u32(n: usize) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
 }
 
-/// Private IPv4 networks only (10/8, 172.16/12, 192.168/16).
+/// Private IPv4 networks only (10/8, 172.16/12, 192.168/16). May be empty: an
+/// engagement can list only domains or public addresses.
 fn parse_scope(items: &[String]) -> Result<Vec<Ipv4Net>, String> {
     const PRIVATE: [&str; 3] = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"];
-    if items.is_empty() {
-        return Err("the scope needs at least one network".into());
-    }
     let mut out = Vec::new();
     for s in items {
         let n: Ipv4Net = s
@@ -953,6 +953,18 @@ impl Actor {
             Ok(s) => s,
             Err(m) => return invalid(m),
         };
+        let domains = match netsec_assess::engagement::parse_domains(&c.domains) {
+            Ok(d) => d,
+            Err(m) => return invalid(m),
+        };
+        let addresses = match netsec_assess::engagement::parse_public_addresses(&c.public_addresses)
+        {
+            Ok(a) => a,
+            Err(m) => return invalid(m),
+        };
+        if scope.is_empty() && domains.is_empty() && addresses.is_empty() {
+            return invalid(UNSCOPED.into());
+        }
         if c.ends_ms <= c.starts_ms {
             return invalid("the window must end after it starts".into());
         }
@@ -978,6 +990,9 @@ impl Actor {
         );
         if !c.intrusive.is_empty() {
             self.engs.set_intrusive(&eid, c.intrusive);
+        }
+        if !domains.is_empty() || !addresses.is_empty() {
+            self.engs.set_external_scope(&eid, domains, addresses);
         }
         tracing::info!(engagement = %eid, "engagement created");
         if let Some(e) = self.save_engs(id) {
@@ -1005,10 +1020,60 @@ impl Actor {
             Ok(s) => s,
             Err(m) => return invalid(m),
         };
+        let domains = match u
+            .domains
+            .as_deref()
+            .map(netsec_assess::engagement::parse_domains)
+            .transpose()
+        {
+            Ok(d) => d,
+            Err(m) => return invalid(m),
+        };
+        let addresses = match u
+            .public_addresses
+            .as_deref()
+            .map(netsec_assess::engagement::parse_public_addresses)
+            .transpose()
+        {
+            Ok(a) => a,
+            Err(m) => return invalid(m),
+        };
         let starts = u.starts_ms.unwrap_or(cur.starts_ms);
         let ends = u.ends_ms.unwrap_or(cur.ends_ms);
         if ends <= starts {
             return invalid("the window must end after it starts".into());
+        }
+        // The engagement as it would be: it must still name something, and a
+        // change of what it authorises is recorded before it takes effect.
+        let mut next = cur.clone();
+        if let Some(s) = &scope {
+            next.scope.clone_from(s);
+        }
+        if let Some(d) = &domains {
+            next.domains.clone_from(d);
+        }
+        if let Some(a) = &addresses {
+            next.public_addresses.clone_from(a);
+        }
+        if next.is_unscoped() {
+            return invalid(UNSCOPED.into());
+        }
+        if next.scope != cur.scope
+            || next.domains != cur.domains
+            || next.public_addresses != cur.public_addresses
+        {
+            let entry = AuditEntry {
+                ts_ms: (self.seams.now)(),
+                engagement_id: u.engagement_id.clone(),
+                target: next.scope_text(),
+                check_id: "engagement.scope".into(),
+                intrusive: false,
+                sent: "nothing".into(),
+            };
+            if let Err(e) = self.audit.append(&entry) {
+                tracing::error!(error = %e, "cannot write the audit log");
+                return error(id, ErrorCode::Internal, "cannot write the audit log");
+            }
         }
         self.engs.update(&u.engagement_id, |e| {
             if let Some(c) = u.client {
@@ -1016,6 +1081,12 @@ impl Actor {
             }
             if let Some(s) = scope {
                 e.scope = s;
+            }
+            if let Some(d) = domains {
+                e.domains = d;
+            }
+            if let Some(a) = addresses {
+                e.public_addresses = a;
             }
             if let Some(a) = u.authorised_by {
                 e.authorised_by = a;
@@ -1319,6 +1390,13 @@ impl Actor {
                 id,
                 ErrorCode::NotAuthorised,
                 "the engagement window is not open now",
+            );
+        }
+        if eng.scope.is_empty() {
+            return error(
+                id,
+                ErrorCode::OutOfScope,
+                "this engagement has no private ranges; only external checks can run for it",
             );
         }
         // Explicitly requested devices must be inside the scope.
@@ -1994,6 +2072,8 @@ mod tests {
             starts_ms: NOW - 1000,
             ends_ms: NOW + 1_000_000,
             intrusive: intrusive.iter().map(|s| (*s).to_string()).collect(),
+            domains: vec![],
+            public_addresses: vec![],
         });
         match r.handle.call(msg).await {
             ServerMessage::Engagements(e) => e.items[0].id.clone(),
@@ -2239,6 +2319,8 @@ mod tests {
             starts_ms: NOW - 2000,
             ends_ms: NOW - 1000,
             intrusive: vec![],
+            domains: vec![],
+            public_addresses: vec![],
         });
         let ServerMessage::Engagements(e) = r.handle.call(msg).await else {
             panic!()
@@ -2506,6 +2588,8 @@ mod tests {
                 starts_ms: 1,
                 ends_ms: 2,
                 intrusive: vec![],
+                domains: vec![],
+                public_addresses: vec![],
             })
         };
         // Public and oversized scopes are refused by the daemon.
@@ -2560,6 +2644,8 @@ mod tests {
                 note: Some("SOW-12".into()),
                 starts_ms: None,
                 ends_ms: ends,
+                domains: None,
+                public_addresses: None,
             })
         };
         assert_eq!(
@@ -2783,5 +2869,150 @@ mod tests {
         let (_, fin) = run_update(&mut r).await;
         assert_eq!(fin.epss_error, None);
         assert_eq!(fin.epss, 0); // the stub wrote no rows; counts come from the database
+    }
+
+    fn create_ext_msg(scope: &[&str], domains: &[&str], addrs: &[&str]) -> ClientMessage {
+        let v = |x: &[&str]| x.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        ClientMessage::CreateEngagement(p::CreateEngagement {
+            id: None,
+            client: "Acme Ltd".into(),
+            scope: v(scope),
+            authorised_by: "J. Doe".into(),
+            note: None,
+            starts_ms: NOW - 1000,
+            ends_ms: NOW + 1_000_000,
+            intrusive: vec![],
+            domains: v(domains),
+            public_addresses: v(addrs),
+        })
+    }
+
+    fn ext_update(eid: &str) -> p::UpdateEngagement {
+        p::UpdateEngagement {
+            id: None,
+            engagement_id: eid.into(),
+            client: None,
+            scope: None,
+            authorised_by: None,
+            note: None,
+            starts_ms: None,
+            ends_ms: None,
+            domains: None,
+            public_addresses: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn create_external_only_engagement() {
+        let r = rig();
+        let m = r
+            .handle
+            .call(create_ext_msg(&[], &["Example.com"], &["1.1.1.1"]))
+            .await;
+        let ServerMessage::Engagements(e) = m else {
+            panic!("{m:?}")
+        };
+        assert!(e.items[0].scope.is_empty());
+        assert_eq!(e.items[0].domains, ["example.com"]);
+        assert_eq!(e.items[0].public_addresses, ["1.1.1.1"]);
+    }
+
+    #[tokio::test]
+    async fn create_refuses_unscoped_and_non_public() {
+        let r = rig();
+        assert_eq!(
+            code(&r.handle.call(create_ext_msg(&[], &[], &[])).await),
+            ErrorCode::InvalidRequest
+        );
+        let m = r
+            .handle
+            .call(create_ext_msg(&[], &[], &["192.168.1.1"]))
+            .await;
+        let ServerMessage::Error(e) = &m else {
+            panic!("{m:?}")
+        };
+        assert_eq!(e.code, ErrorCode::InvalidRequest);
+        assert!(
+            e.message.contains("is not a public address"),
+            "{}",
+            e.message
+        );
+        assert_eq!(
+            code(&r.handle.call(create_ext_msg(&[], &["nas.lan"], &[])).await),
+            ErrorCode::InvalidRequest
+        );
+    }
+
+    #[tokio::test]
+    async fn scope_change_writes_one_audit_entry() {
+        let r = rig();
+        let eid = create(&r, "192.168.1.0/24", &[]).await;
+        let mut u = ext_update(&eid);
+        u.domains = Some(vec!["example.com".into()]);
+        let m = r.handle.call(ClientMessage::UpdateEngagement(u)).await;
+        assert!(matches!(m, ServerMessage::Engagements(_)), "{m:?}");
+        let audit = netsec_assess::audit::read_all(&r.path("audit.log")).unwrap();
+        assert_eq!(audit.len(), 1);
+        assert_eq!(audit[0].check_id, "engagement.scope");
+        assert_eq!(audit[0].engagement_id, eid);
+        assert_eq!(
+            audit[0].target,
+            "ranges: 192.168.1.0/24; domains: example.com; public addresses: none"
+        );
+        assert_eq!(audit[0].sent, "nothing");
+        assert!(!audit[0].intrusive);
+        let mut u = ext_update(&eid);
+        u.client = Some("Acme Holdings".into());
+        let m = r.handle.call(ClientMessage::UpdateEngagement(u)).await;
+        assert!(matches!(m, ServerMessage::Engagements(_)), "{m:?}");
+        // Giving the same list again changes nothing either.
+        let mut u = ext_update(&eid);
+        u.domains = Some(vec!["example.com".into()]);
+        r.handle.call(ClientMessage::UpdateEngagement(u)).await;
+        let audit = netsec_assess::audit::read_all(&r.path("audit.log")).unwrap();
+        assert_eq!(audit.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn update_cannot_leave_engagement_unscoped() {
+        let r = rig();
+        let ServerMessage::Engagements(e) = r
+            .handle
+            .call(create_ext_msg(&[], &["example.com"], &[]))
+            .await
+        else {
+            panic!()
+        };
+        let eid = e.items[0].id.clone();
+        let mut u = ext_update(&eid);
+        u.domains = Some(vec![]);
+        assert_eq!(
+            code(&r.handle.call(ClientMessage::UpdateEngagement(u)).await),
+            ErrorCode::InvalidRequest
+        );
+        let on_disk = Engagements::load(&r.path("engagements.json")).unwrap();
+        assert_eq!(on_disk.get(&eid).unwrap().domains, ["example.com"]);
+        assert!(
+            netsec_assess::audit::read_all(&r.path("audit.log"))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn device_run_without_ranges_is_refused() {
+        let r = rig();
+        let ServerMessage::Engagements(e) = r
+            .handle
+            .call(create_ext_msg(&[], &["example.com"], &[]))
+            .await
+        else {
+            panic!()
+        };
+        let eid = e.items[0].id.clone();
+        assert_eq!(
+            code(&r.handle.call(start_msg(&eid, &[])).await),
+            ErrorCode::OutOfScope
+        );
     }
 }

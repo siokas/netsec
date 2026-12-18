@@ -1003,6 +1003,13 @@
             "client": {
               "type": "string"
             },
+            "domains": {
+              "description": "Public DNS names for external checks. Send only to a daemon with the\n`external` capability.",
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
             "ends_ms": {
               "type": "integer",
               "format": "int64"
@@ -1028,6 +1035,13 @@
                 "string",
                 "null"
               ]
+            },
+            "public_addresses": {
+              "description": "Public IPv4 addresses for external lookups. Send only to a daemon with\nthe `external` capability.",
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
             },
             "scope": {
               "description": "Private IPv4 CIDRs.",
@@ -1071,6 +1085,16 @@
                 "null"
               ]
             },
+            "domains": {
+              "description": "Replaces the domains (an empty list clears them). Send only to a daemon\nwith the `external` capability.",
+              "type": [
+                "array",
+                "null"
+              ],
+              "items": {
+                "type": "string"
+              }
+            },
             "ends_ms": {
               "type": [
                 "integer",
@@ -1094,6 +1118,16 @@
                 "string",
                 "null"
               ]
+            },
+            "public_addresses": {
+              "description": "Replaces the public addresses (an empty list clears them). Send only to\na daemon with the `external` capability.",
+              "type": [
+                "array",
+                "null"
+              ],
+              "items": {
+                "type": "string"
+              }
             },
             "scope": {
               "type": [
@@ -3400,6 +3434,14 @@
           "type": "integer",
           "format": "int64"
         },
+        "domains": {
+          "description": "Public DNS names authorised for external checks.",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
         "ends_ms": {
           "type": "integer",
           "format": "int64"
@@ -3410,6 +3452,14 @@
         "intrusive": {
           "description": "Intrusive check ids opted in.",
           "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "public_addresses": {
+          "description": "Public IPv4 addresses authorised for external lookups, dotted quads.",
+          "type": "array",
+          "default": [],
           "items": {
             "type": "string"
           }

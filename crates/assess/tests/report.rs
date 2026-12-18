@@ -22,6 +22,8 @@ fn eng(client: &str) -> Engagement {
         intrusive: vec![],
         created_ms: 0,
         state: EngagementState::Active,
+        domains: vec![],
+        public_addresses: vec![],
     }
 }
 
