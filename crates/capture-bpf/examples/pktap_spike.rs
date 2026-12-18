@@ -81,6 +81,10 @@ fn main() {
                     (Net::Arp(a), _) => {
                         format!("ARP op {} {} -> {}", a.op, a.sender_ip, a.target_ip)
                     }
+                    // Seeing one of these here means pktap delivers LLDP/CDP frames.
+                    (Net::Discovery(proto), _) => {
+                        format!("{proto:?} announcement, {} bytes", pkt.net_bytes.len())
+                    }
                 };
                 println!(
                     "{ifname:<8} {:<4} {:<32} {flow}",

@@ -233,7 +233,7 @@ async fn run(cfg: Config, args: Args) -> anyhow::Result<()> {
         tokio::sync::watch::channel::<std::sync::Arc<dyn netsec_dns::Policy>>(std::sync::Arc::new(
             rules::RulePolicy::new(Vec::new(), false),
         ));
-    let (hub, mut handle, hub_reqs) = hub::Hub::new(
+    let (mut hub, mut handle, hub_reqs) = hub::Hub::new(
         engine.names.clone(),
         engine.registry.clone(),
         engine.mode,
@@ -246,6 +246,13 @@ async fn run(cfg: Config, args: Args) -> anyhow::Result<()> {
         cfg.dns.log_len,
     );
     handle.scan_enabled = cfg.scan.enabled;
+    // Replayed traffic is not this network: it must not describe its devices.
+    let fingerprinting = cfg.fingerprint.enabled && !replaying;
+    handle.fingerprint_enabled = fingerprinting;
+    let (observed_tx, mut observed_rx) = tokio::sync::mpsc::channel(64);
+    if fingerprinting {
+        hub.forward_observations(observed_tx);
+    }
     let hub_task = tokio::spawn(hub.run(delta_rx, attrib_res_rx, hub_reqs, enforce_rx));
 
     // Device scans send packets: never from a replay, and only when allowed.
@@ -316,6 +323,17 @@ async fn run(cfg: Config, args: Args) -> anyhow::Result<()> {
         ack_rx,
         dns.servers(),
     );
+    // Ends when the hub stops (its sender is dropped) or the actor is gone.
+    {
+        let devices = devices.clone();
+        tokio::spawn(async move {
+            while let Some(batch) = observed_rx.recv().await {
+                if !devices.observed(batch).await {
+                    break;
+                }
+            }
+        });
+    }
 
     let (assess, assess_task) = assess::start(
         &assess_cfg,

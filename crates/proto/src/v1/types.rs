@@ -459,6 +459,32 @@ pub struct DeviceSummary {
     /// snapshot still fits in one frame.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub answers_all_ports: bool,
+    /// Maker of the network adapter, from the IEEE registry entry for the
+    /// MAC address. Absent when the address is not registered, the bundled
+    /// table is empty, or the address is a private one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vendor: Option<String>,
+    /// The MAC address is locally administered: randomised by the device or
+    /// set by software, so it names no maker. Omitted when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub private_mac: bool,
+}
+
+/// One piece of passive fingerprint evidence: something the device sent on
+/// its own that this Mac heard. Nothing was sent to obtain it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct FingerprintEvidence {
+    /// `"tcp"`, `"dhcp"`, `"lldp"`, `"cdp"` or `"ssdp"`.
+    pub source: String,
+    /// The raw value, printable ASCII, at most 256 bytes. For `tcp` it is
+    /// `SYN` or `SYN+ACK` and a p0f-style signature.
+    pub text: String,
+    /// Operating system or model the value points to. Starts with
+    /// `"probably "` when only a broad rule matched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guess: Option<String>,
+    /// When it was last heard.
+    pub seen_ms: i64,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -492,6 +518,10 @@ pub struct DeviceDetail {
     /// or more of the top 100 on a quick scan. See `DeviceSummary`.
     #[serde(default)]
     pub answers_all_ports: bool,
+    /// Passive fingerprint evidence, at most one entry per kind (TCP SYN,
+    /// TCP SYN+ACK, DHCP, LLDP, CDP, SSDP server, SSDP user agent).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fingerprints: Vec<FingerprintEvidence>,
 }
 
 /// An open port and what read-only inspection found on it.

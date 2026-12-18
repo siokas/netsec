@@ -3,10 +3,13 @@
 //! detection, JA4, beaconing, ...) are added the same way.
 
 mod dns;
+mod fingerprint;
 mod scan;
 mod tls;
 
 pub use dns::DnsAnalyzer;
+pub use fingerprint::FingerprintAnalyzer;
+pub use netsec_fingerprint::{Observation, Slot};
 pub use scan::{ScanConfig, ScanDetector};
 pub use tls::TlsAnalyzer;
 
@@ -33,6 +36,8 @@ bitflags::bitflags! {
         const ARP = 1 << 4;
         /// Every IP packet.
         const ALL_IP = 1 << 5;
+        /// LLDP and CDP frames.
+        const L2_DISCOVERY = 1 << 6;
     }
 }
 
@@ -76,6 +81,8 @@ pub struct Ctx<'a> {
     pub names: &'a mut NameCache,
     pub dns: &'a mut Vec<DnsRecord>,
     pub findings: &'a mut Vec<Finding>,
+    /// Passive fingerprint evidence about other devices on the link.
+    pub observations: &'a mut Vec<Observation>,
     /// Addresses of this host.
     pub local_addrs: &'a HashSet<IpAddr>,
 }
@@ -85,7 +92,8 @@ pub trait Analyzer: Send {
     fn id(&self) -> &'static str;
     fn interests(&self) -> Interests;
     /// Called for each packet matching `interests`. `flow` is the flow the
-    /// packet belongs to (absent for ARP or when the flow table is full);
+    /// packet belongs to (absent for ARP and discovery frames, or when the
+    /// flow table is full);
     /// `outbound` says whether it travelled local → remote.
     fn on_packet(
         &mut self,

@@ -502,6 +502,10 @@ public struct DeviceSummary: Codable, Sendable, Hashable, Identifiable {
     /// The host answers (nearly) every port: more than 256 open ports, or 90 or
     /// more of the top 100 on a quick scan. At most 256 ports are inspected.
     public var answersAllPorts: Bool = false
+    /// Maker of the network adapter, from the IEEE registry entry for the MAC address.
+    public var vendor: String? = nil
+    /// The MAC address is randomised or set by software, so it names no maker.
+    public var privateMac: Bool = false
 
     public var id: String { mac }
 }
@@ -520,6 +524,35 @@ extension DeviceSummary {
         lastSeenMs = try c.decode(Int64.self, forKey: .lastSeenMs)
         isSelf = try c.decodeIfPresent(Bool.self, forKey: .isSelf) ?? false
         answersAllPorts = try c.decodeIfPresent(Bool.self, forKey: .answersAllPorts) ?? false
+        vendor = try c.decodeIfPresent(String.self, forKey: .vendor)
+        privateMac = try c.decodeIfPresent(Bool.self, forKey: .privateMac) ?? false
+    }
+
+    /// What the Maker column shows.
+    public var makerLabel: String {
+        if let vendor { return vendor }
+        return privateMac ? "Private address" : ""
+    }
+}
+
+/// One piece of passive fingerprint evidence: something the device sent on its
+/// own that this Mac heard. `source` is `tcp`, `dhcp`, `lldp`, `cdp` or `ssdp`.
+public struct FingerprintEvidence: Codable, Sendable, Hashable {
+    public var source: String
+    public var text: String
+    public var guess: String?
+    public var seenMs: Int64
+
+    /// The protocol as shown.
+    public var sourceLabel: String {
+        switch source {
+        case "tcp": "TCP handshake"
+        case "dhcp": "DHCP request"
+        case "lldp": "LLDP announcement"
+        case "cdp": "CDP announcement"
+        case "ssdp": "SSDP (UPnP)"
+        default: source
+        }
     }
 }
 
@@ -641,9 +674,12 @@ public struct DeviceDetail: Codable, Sendable, Hashable {
     /// The host answers (nearly) every port: more than 256 open ports, or 90 or
     /// more of the top 100 on a quick scan. At most 256 ports are inspected.
     public var answersAllPorts: Bool
+    /// Passive fingerprint evidence, at most one entry per kind.
+    public var fingerprints: [FingerprintEvidence]
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
+        fingerprints = try c.decodeIfPresent([FingerprintEvidence].self, forKey: .fingerprints) ?? []
         summary = try c.decode(DeviceSummary.self, forKey: .summary)
         names = try c.decode(DeviceNames.self, forKey: .names)
         osEvidence = try c.decodeIfPresent([String].self, forKey: .osEvidence) ?? []

@@ -183,6 +183,8 @@ fn nas_summary() -> DeviceSummary {
         last_seen_ms: 1_765_823_150_000,
         is_self: false,
         answers_all_ports: false,
+        vendor: Some("Synology Incorporated".into()),
+        private_mac: false,
     }
 }
 
@@ -294,6 +296,20 @@ fn nas_detail() -> DeviceDetail {
             },
         ],
         answers_all_ports: false,
+        fingerprints: vec![
+            FingerprintEvidence {
+                source: "tcp".into(),
+                text: "SYN+ACK 4:64:0:1460:65160,7:mss,sok,ts,nop,ws:df:0".into(),
+                guess: Some("Linux 3.x or newer, or Android".into()),
+                seen_ms: 1_765_823_140_000,
+            },
+            FingerprintEvidence {
+                source: "ssdp".into(),
+                text: "server \"Linux/4.4.180 UPnP/1.0 MiniUPnPd/2.1\"".into(),
+                guess: Some("Linux 4.4.180".into()),
+                seen_ms: 1_765_820_000_000,
+            },
+        ],
     }
 }
 
@@ -844,6 +860,8 @@ pub fn server_messages() -> Vec<(&'static str, ServerMessage)> {
                         last_seen_ms: 1_765_823_150_000,
                         is_self: true,
                         answers_all_ports: false,
+                        vendor: None,
+                        private_mac: false,
                     },
                 ],
             }),

@@ -1503,6 +1503,7 @@ dependencies = [
  "etherparse",
  "hickory-proto",
  "lru",
+ "netsec-fingerprint",
  "nom 8.0.0",
  "pcap-file",
  "proptest",
@@ -1537,6 +1538,13 @@ dependencies = [
  "pfctl",
  "tempfile",
  "tracing",
+]
+
+[[package]]
+name = "netsec-fingerprint"
+version = "0.1.0"
+dependencies = [
+ "proptest",
 ]
 
 [[package]]
@@ -1634,6 +1642,7 @@ dependencies = [
  "netsec-core",
  "netsec-dns",
  "netsec-enforce-pf",
+ "netsec-fingerprint",
  "netsec-intel",
  "netsec-procmap",
  "netsec-proto",
