@@ -70,6 +70,39 @@ pub fn gate(
     GateDecision::Allow
 }
 
+/// What an external check looks up: an engagement domain or public address.
+#[derive(Debug, Clone, Copy)]
+pub enum ExternalTarget<'a> {
+    Domain(&'a str),
+    Address(Ipv4Addr),
+}
+
+/// Decides whether an external lookup may run. Needs an active engagement,
+/// `started_ms` inside its window (bounds inclusive) and the target on its
+/// `domains` or `public_addresses` list, exactly (a subdomain is not on it).
+/// No attachment, inventory or private range is needed.
+pub fn external_gate(
+    eng: &Engagement,
+    target: ExternalTarget<'_>,
+    started_ms: i64,
+) -> GateDecision {
+    use DenyReason::*;
+    if eng.state != EngagementState::Active {
+        return GateDecision::Deny(NotActive);
+    }
+    if started_ms < eng.starts_ms || started_ms > eng.ends_ms {
+        return GateDecision::Deny(OutOfWindow);
+    }
+    let listed = match target {
+        ExternalTarget::Domain(d) => eng.domains.iter().any(|x| x == d),
+        ExternalTarget::Address(a) => eng.public_addresses.contains(&a),
+    };
+    if !listed {
+        return GateDecision::Deny(OutOfScope);
+    }
+    GateDecision::Allow
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -266,6 +299,71 @@ mod tests {
         assert_eq!(
             gate(&e, IP, NOW, false, false, false, None, KEY),
             GateDecision::Deny(DenyReason::OutOfScope)
+        );
+    }
+
+    fn ext_eng() -> Engagement {
+        let mut e = eng();
+        e.domains = vec!["example.com".into()];
+        e.public_addresses = vec![Ipv4Addr::new(1, 1, 1, 1)];
+        e
+    }
+
+    #[test]
+    fn external_gate_allows_listed_targets() {
+        let e = ext_eng();
+        for t in [
+            ExternalTarget::Domain("example.com"),
+            ExternalTarget::Address(Ipv4Addr::new(1, 1, 1, 1)),
+        ] {
+            assert_eq!(external_gate(&e, t, NOW), GateDecision::Allow);
+            // Window bounds are inclusive.
+            assert_eq!(external_gate(&e, t, e.starts_ms), GateDecision::Allow);
+            assert_eq!(external_gate(&e, t, e.ends_ms), GateDecision::Allow);
+        }
+        // No attachment or private range is needed.
+        let mut e = ext_eng();
+        e.scope.clear();
+        assert_eq!(
+            external_gate(&e, ExternalTarget::Domain("example.com"), NOW),
+            GateDecision::Allow
+        );
+    }
+
+    #[test]
+    fn external_gate_denies_off_list_targets() {
+        let e = ext_eng();
+        for t in [
+            ExternalTarget::Domain("other.com"),
+            ExternalTarget::Domain("www.example.com"),
+            ExternalTarget::Domain("com"),
+            ExternalTarget::Address(Ipv4Addr::new(8, 8, 8, 8)),
+            ExternalTarget::Address(Ipv4Addr::new(192, 168, 1, 20)),
+        ] {
+            assert_eq!(
+                external_gate(&e, t, NOW),
+                GateDecision::Deny(DenyReason::OutOfScope),
+                "{t:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn external_gate_precedence() {
+        let mut e = ext_eng();
+        e.state = EngagementState::Closed;
+        assert_eq!(
+            external_gate(&e, ExternalTarget::Domain("other.com"), NOW + 5000),
+            GateDecision::Deny(DenyReason::NotActive)
+        );
+        let e = ext_eng();
+        assert_eq!(
+            external_gate(&e, ExternalTarget::Domain("other.com"), e.ends_ms + 1),
+            GateDecision::Deny(DenyReason::OutOfWindow)
+        );
+        assert_eq!(
+            external_gate(&e, ExternalTarget::Domain("example.com"), e.starts_ms - 1),
+            GateDecision::Deny(DenyReason::OutOfWindow)
         );
     }
 }
