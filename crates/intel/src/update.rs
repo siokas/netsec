@@ -299,10 +299,31 @@ async fn update_capped<F: Fetch>(
             break;
         };
         let parsed = match fetched {
-            Ok(body) => parse_body(feed, &body).map_err(|e| e.to_string()),
+            // Inflating and splitting a big list takes a while: on the
+            // blocking pool, not the two async threads the hub shares.
+            Ok(body) => {
+                let job = tokio::task::spawn_blocking(move || {
+                    parse_body(feed, &body).map_err(|e| e.to_string())
+                });
+                let joined = tokio::select! {
+                    () = cancel.cancelled() => None,
+                    r = job => Some(r),
+                };
+                let Some(joined) = joined else {
+                    sum.cancelled = true;
+                    break;
+                };
+                joined
+                    .unwrap_or_else(|_| Err(format!("{}: the file could not be read", feed.name())))
+            }
             Err(e) => Err(fetch_message(feed, e)),
         };
-        let others = store.total() - store.record(feed).entries();
+        // A cancel that came while the file was parsed still stops here.
+        if cancel.is_cancelled() {
+            sum.cancelled = true;
+            break;
+        }
+        let others = store.total() - store.get(feed).map_or(0, |r| r.entries());
         let parsed = parsed.and_then(|v| {
             if others as usize + v.len() > cap {
                 Err(format!(
@@ -532,6 +553,35 @@ mod tests {
         assert_eq!(s.record(Feed::Urlhaus).state, FeedState::Never);
     }
 
+    /// Returns the Feodo body and cancels the update as it does.
+    struct CancelsOnReturn(CancellationToken);
+
+    impl Fetch for CancelsOnReturn {
+        fn get(
+            &self,
+            _url: &str,
+            _max: usize,
+        ) -> impl Future<Output = Result<Vec<u8>, FetchError>> + Send {
+            let c = self.0.clone();
+            async move {
+                c.cancel();
+                Ok(FEODO.as_bytes().to_vec())
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_that_arrives_with_the_body_stores_nothing() {
+        let mut s = Store::default();
+        let cancel = CancellationToken::new();
+        let f = CancelsOnReturn(cancel.clone());
+        let sum = update(&mut s, &f, &FeedUrls::default(), None, 5, &|_| {}, &cancel).await;
+        assert!(sum.cancelled);
+        assert!(sum.updated.is_empty());
+        assert_eq!(s.record(Feed::Feodo).state, FeedState::Never);
+        assert_eq!(s.total(), 0);
+    }
+
     #[tokio::test]
     async fn total_cap_fails_the_feed_that_overflows() {
         let mut s = Store::default();
@@ -612,7 +662,9 @@ mod tests {
 
     #[test]
     fn redirect_to_another_host_is_refused() {
-        let first = [url("https://urlhaus-api.abuse.ch/v2/files/exports/K/recent.csv")];
+        let first = [url(
+            "https://urlhaus-api.abuse.ch/v2/files/exports/K/recent.csv",
+        )];
         assert!(!follow_redirect(&url("https://evil.example/x"), &first));
         assert!(!follow_redirect(&url("https://abuse.ch/x"), &first));
         // The first URL of the chain decides, not the latest one.
@@ -625,7 +677,9 @@ mod tests {
 
     #[test]
     fn redirect_to_the_same_host_over_https_is_followed() {
-        let first = [url("https://urlhaus-api.abuse.ch/v2/files/exports/K/recent.csv")];
+        let first = [url(
+            "https://urlhaus-api.abuse.ch/v2/files/exports/K/recent.csv",
+        )];
         assert!(follow_redirect(
             &url("https://urlhaus-api.abuse.ch/v2/files/other.csv"),
             &first
@@ -638,7 +692,9 @@ mod tests {
 
     #[test]
     fn redirect_to_plain_http_is_refused() {
-        let first = [url("https://feodotracker.abuse.ch/downloads/ipblocklist.csv")];
+        let first = [url(
+            "https://feodotracker.abuse.ch/downloads/ipblocklist.csv",
+        )];
         assert!(!follow_redirect(
             &url("http://feodotracker.abuse.ch/downloads/ipblocklist.csv"),
             &first

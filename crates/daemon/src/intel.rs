@@ -485,7 +485,8 @@ impl Actor {
         let tx = self.jobs_tx.clone();
         let work = tokio::spawn(async move {
             let (store, summary) = updater(job).await;
-            // Saving and building the matcher are slow on big lists: off the async threads.
+            // The update parses each list on the blocking pool. Saving and
+            // building the matcher are slow on big lists too: there as well.
             // A damaged file is replaced only by an update that brought entries.
             let keep_file = damaged && summary.updated.is_empty();
             let (store, saved, matcher) = tokio::task::spawn_blocking(move || {
