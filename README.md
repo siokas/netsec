@@ -15,6 +15,8 @@ It needs no paid Apple Developer account: no Network Extension, no Endpoint Secu
 
 - Phase 6: Assessment. It matches the services found by a Devices scan against a local CVE database, flags devices that are likely exposed to default credentials, optionally confirms a suspected CVE with a safe active check, and produces a BACKLOG-branded report for the client. Every active step is held inside an engagement (scope, time window, authorisation). See [Assessment](#assessment).
 
+- Passive fingerprinting. It adds the maker, operating system evidence and names to devices a scan has found, from traffic it already hears, without sending anything. See [Passive fingerprinting](#passive-fingerprinting).
+
 The design and the phase history are in [docs/PROPOSAL.md](docs/PROPOSAL.md).
 
 ## How it works
@@ -23,7 +25,7 @@ The design and the phase history are in [docs/PROPOSAL.md](docs/PROPOSAL.md).
  pktap,all (libpcap, root) ──► capture thread ──► preallocated packet pool (lock-free rings, drops are counted)
                                                         │
                                                         ▼
-          analysis thread: parse L2–L4 → flow table → analyzers (TLS hello + JA4, DNS, scan detection)
+          analysis thread: parse L2–L4 → flow table → analyzers (TLS hello + JA4, DNS, scan detection, fingerprints)
                                                         │ deltas every 250 ms
                                                         ▼
        attribution thread (libproc + Security.framework) ◄──► hub (tokio): rules, alerts ──► Unix socket ──► Netsec.app
@@ -54,6 +56,7 @@ The design and the phase history are in [docs/PROPOSAL.md](docs/PROPOSAL.md).
 | `crates/capture-bpf` | `PacketSource` over libpcap (pktap, or per-interface BPF) |
 | `crates/procmap` | socket → pid → executable / bundle / code signature |
 | `crates/scan` | `netsec-scan`: the Devices scanner (target checks, ARP discovery, TCP connect scan, read-only service probes, risk checks, OS guess) |
+| `crates/fingerprint` | `netsec-fingerprint`: passive device fingerprinting (the bundled IEEE MAC address table and its importer, p0f-style TCP signatures, DHCP, LLDP, CDP and SSDP readers, the in-memory evidence store). No I/O |
 | `crates/assess` | `netsec-assess`: the Assessment engine (SQLite CVE store with NVD, CISA KEV and EPSS updates, product recognition with bundled Rapid7 Recog fingerprints, version matching, the check plugins `cve.match`, `cred.exposure`, `verify.*` and `nuclei.http` (with a bundled safe subset of the Nuclei templates), the engagement gate, the audit log, the HTML report) |
 | `crates/tlsi` | `netsec-tlsi`: the local CA and leaf certificates, the CONNECT proxy (tunnel or intercept), the HTTP/1.1 exchange parser, body previews and the bounded in-memory exchange store. No FFI |
 | `crates/dns` | `netsec-dns`: the forwarder (UDP and TCP on loopback, limits, decision trait) and `sysdns`, the configd session that adds and removes the DNS override |
@@ -61,7 +64,7 @@ The design and the phase history are in [docs/PROPOSAL.md](docs/PROPOSAL.md).
 | `crates/daemon` | `netsecd`: config, logging, threads, hub, rules, alerts, enforcement thread, Devices actor and inventory, DNS actor, TLS inspection actor, Assessment actor, IPC server |
 | `app/` | SwiftUI app (SwiftPM). `NetsecKit` holds the protocol and client code; `NetsecApp` holds the UI |
 | `packaging/` | LaunchDaemon plist template, example config |
-| `scripts/` | app bundling, fixture capture |
+| `scripts/` | app bundling, fixture capture, `update-recog.sh`, `update-oui.sh` |
 
 ## Devices
 
@@ -100,6 +103,32 @@ When the daemon runs with `--no-scan`, in replay mode, or with `devices.enabled 
 **Inventory.** The daemon remembers networks and devices in `/usr/local/etc/netsec/inventory.json` (root, mode 0600, written atomically). A corrupt file is moved aside as `inventory.bad-<timestamp>`. It keeps at most 8 networks, 4096 devices per network and the last 20 scan summaries per network. Scanning a ninth network forgets the network scanned longest ago, with its devices and alerts. A network is identified by `<cidr>@<gateway MAC>`, or `<cidr>@<interface>` when there is no gateway, so the same office network is recognised again. A device is identified by its MAC address; a MAC that answers at several addresses in one scan (a proxy-ARP router or bridge) identifies none of them, so those hosts are listed by address. This Mac is always one device, whatever address it has. Each risk is `open`, `acknowledged` or `resolved`. You can rename a network or forget a device in the app. For development, `--inventory <path>` overrides the file, and `--no-scan` refuses scans.
 
 **Alerts.** Alerts use the tool `devices.scan` and appear on the Alerts page. They are raised for risks found on a device, for a new device on a network that was scanned before (never on the first scan of a network), and for a new open port on a known device. An alert is removed when its risk is resolved by a later scan or its device is forgotten. Acknowledging or deleting the alert acknowledges the risk, so it is not raised again after a restart.
+
+### Passive fingerprinting
+
+The capture already hears what other devices on your network send on their own. The `fingerprint.passive` analyzer reads five kinds of it and adds what it learns to devices **a scan has already found**. It sends nothing: no probe, no UPnP search, no fetch of a device description. A device that was only heard never appears in Devices, so the inventory still grows only when you scan.
+
+**What it reads.**
+- **Maker**, from the MAC address: the IEEE registry (24, 28 and 36-bit assignments), bundled in `crates/fingerprint/data/oui.tsv`. A private (randomised) address, as phones and laptops use on Wi-Fi, names no maker and is shown as "Private address".
+- **TCP handshakes**: the SYN a device sends when it connects to this Mac, and the SYN+ACK it answers with. The signature is written in p0f's notation, for example `4:64:0:1460:65160,7:mss,sok,ts,nop,ws:df:0`, and matched against `crates/fingerprint/data/tcp.fp`. A Devices scan makes every open port answer, so scanned devices normally get this during the scan.
+- **DHCP requests**: the vendor class (`MSFT 5.0`, `android-dhcp-13`, `udhcp ...`), the list of options the device asks for, and its host name.
+- **LLDP and CDP**: the name, port, model and software a switch, access point or phone announces.
+- **SSDP (UPnP)**: the `SERVER` line of announcements and the `USER-AGENT` line of searches.
+
+**Where it shows.** The device table has a Maker column. The device inspector has a Fingerprint section: each line shows the protocol, what it points to, the raw value and when it was last heard. The OS guess of a device is the scan's own guess when there is one, else the best passive one in this order: DHCP, an exact TCP match, SSDP, a CDP platform, a broad TCP match ("probably ..."). A device without a Bonjour, NetBIOS or reverse DNS name is listed by the host name from its DHCP request.
+
+**What keeps it honest.**
+- A TCP or SSDP packet is attributed to a device only when ARP has named that device's MAC for the packet's source address. A server on the internet answers through your router, with the router's MAC; such a packet is never attributed to the router.
+- DHCP is attributed to the client address inside the message, and only when the frame comes from that same address. Relayed messages are ignored.
+- Packets this Mac sent are skipped.
+- A guess always stands next to the raw value it came from. A value no rule knows is shown without a guess.
+- Text from the wire is reduced to printable ASCII and capped at 256 bytes.
+
+**Limits kept.** Evidence is held in memory for at most 4096 MAC addresses, one line per kind (TCP SYN, TCP SYN+ACK, DHCP, LLDP, CDP, SSDP server, SSDP user agent). The same value is recorded again at most every 10 minutes. Evidence for a device in the inventory is saved with it in `inventory.json`; forgetting the device removes it.
+
+**Tables.** `tcp.fp` is a small table kept by hand in this repository, not p0f's database (which is LGPL and stopped around 2014). The IEEE table is refreshed by hand with `scripts/update-oui.sh`, which downloads the three registry files from `standards-oui.ieee.org` over HTTPS and converts them; rebuild afterwards. Nothing is fetched at build or run time. With an empty table the Maker column stays empty.
+
+**Configuration.** `[fingerprint] enabled = true` in `netsecd.toml`. With `false` the analyzer is left out and devices keep the evidence they have. In replay mode nothing is recorded, because replayed traffic is not this network.
 
 ## DNS
 
@@ -441,6 +470,8 @@ One trace stays outside this list. macOS keeps a record of past background items
 - **Devices: other routers' networks.** Devices behind another router or in another subnet do not answer ARP and are not found. Only networks this Mac is attached to can be scanned.
 - **Devices: scans leave traces.** A TCP connect scan shows up in the logs of the devices and firewalls it touches, and a device that detects scans may report this Mac. Scan only networks you are allowed to scan.
 - **Devices: guesses.** The OS guess and the service version come from what the device says about itself and can be wrong. A device that does not answer ARP (for example one that sleeps) is shown offline until a scan finds it again.
+- **Fingerprints: only what is broadcast or sent to this Mac.** DHCP and SSDP are heard when a device joins, renews or announces itself. LLDP and CDP are heard only on wired Ethernet, from the switch this Mac is plugged into; whether `pktap` delivers those frames has not been tested (`make spike` on wired Ethernet prints an "Lldp announcement" or "Cdp announcement" line when it does), and per-interface BPF capture (`capture.mode = "bpf"`) does.
+- **Fingerprints: guesses.** The TCP and DHCP rules are few. A signature says which TCP stack answered, which can be a firewall or proxy in front of the device, and a device can lie in DHCP and SSDP. IPv6 packets are not fingerprinted.
 - **Assessment: matches are leads, not proof.** A CVE match comes from the version a service reports, so a backported fix or an unclear version can give a false positive or a miss. Only a verification that confirms it raises the confidence.
 - **Assessment: no credential login and no exploits.** Default-credential findings are exposure only. Whether a default login works is not tested.
 - **Assessment: Nuclei templates are a subset.** About half of the upstream templates in the three folders are left out, most of them because they follow redirects. A device that redirects `/` to a login page is therefore missed by many panel templates. A template match is a lead to check by hand, not proof. A request that gets no reply counts as "no match", so a finding can be marked resolved by a run in which the device did not answer; it comes back on the next run that reaches it.

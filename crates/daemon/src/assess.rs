@@ -1775,6 +1775,7 @@ mod tests {
             }],
             risks: vec![],
             answers_all_ports: false,
+            fingerprints: vec![],
         }
     }
 
@@ -1924,6 +1925,7 @@ mod tests {
             req,
             events: events_tx,
             scan_enabled: false,
+            fingerprint_enabled: false,
         };
         let conn = FakeConnector::new(hold);
         let key_seen = Arc::new(Mutex::new(None));
@@ -2608,6 +2610,7 @@ mod tests {
             req,
             events: events_tx,
             scan_enabled: false,
+            fingerprint_enabled: false,
         };
         let seams = Seams {
             env: FakeEnv::new(),

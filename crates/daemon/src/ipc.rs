@@ -498,6 +498,11 @@ async fn handle(
                     enabled: hub.scan_enabled,
                 },
                 p::ToolInfo {
+                    id: "fingerprint.passive".into(),
+                    name: "Passive device fingerprinting".into(),
+                    enabled: hub.fingerprint_enabled,
+                },
+                p::ToolInfo {
                     id: "rules".into(),
                     name: "Rules (alert and block)".into(),
                     enabled: true,

@@ -25,6 +25,46 @@ use nom::IResult;
 use nom::bytes::complete::take;
 use nom::number::complete::{le_i32, le_u32};
 
+/// A link-layer discovery protocol: a device announcing itself to its
+/// direct neighbours. Never routed, so the frame's source is the device.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiscoveryProto {
+    /// IEEE 802.1AB, EtherType `0x88cc`.
+    Lldp,
+    /// Cisco Discovery Protocol, LLC/SNAP `00:00:0c` / `0x2000`.
+    Cdp,
+}
+
+const ETHERTYPE_LLDP: u16 = 0x88cc;
+const ETHERTYPE_VLAN: [u16; 2] = [0x8100, 0x88a8];
+/// LLC `aa aa 03`, then the Cisco OUI and the CDP protocol id.
+const CDP_SNAP: [u8; 8] = [0xaa, 0xaa, 0x03, 0x00, 0x00, 0x0c, 0x20, 0x00];
+
+/// When an Ethernet frame carries LLDP or CDP: the protocol, the sender's
+/// MAC address and the protocol's payload. Up to two VLAN tags are skipped.
+pub fn discovery(frame: &[u8]) -> Option<(DiscoveryProto, [u8; 6], &[u8])> {
+    let mut src = [0u8; 6];
+    src.copy_from_slice(frame.get(6..12)?);
+    let mut at = 12;
+    let mut ty = u16::from_be_bytes([*frame.get(at)?, *frame.get(at + 1)?]);
+    for _ in 0..2 {
+        if !ETHERTYPE_VLAN.contains(&ty) {
+            break;
+        }
+        at += 4;
+        ty = u16::from_be_bytes([*frame.get(at)?, *frame.get(at + 1)?]);
+    }
+    let payload = frame.get(at + 2..)?;
+    if ty == ETHERTYPE_LLDP {
+        return Some((DiscoveryProto::Lldp, src, payload));
+    }
+    // An 802.3 frame: the type field is a length, and LLC follows.
+    if ty <= 1500 && payload.starts_with(&CDP_SNAP) {
+        return Some((DiscoveryProto::Cdp, src, &payload[CDP_SNAP.len()..]));
+    }
+    None
+}
+
 /// Minimum header we need (through `pth_ecomm`).
 pub const PKTAP_MIN_LEN: usize = 108;
 
@@ -198,6 +238,41 @@ pub(crate) mod tests {
     fn no_proc_when_pid_unknown() {
         let pkt = pktap_header(1, "en0", 0, -1, "", -1, "");
         assert!(parse_pktap(&pkt).unwrap().0.proc.is_none());
+    }
+
+    #[test]
+    fn discovery_frames() {
+        let mut lldp = vec![0x01, 0x80, 0xc2, 0, 0, 0x0e, 2, 0, 0, 0, 0, 7, 0x88, 0xcc];
+        lldp.extend_from_slice(&[0x02, 0x03, 5, b'e', b'0']);
+        let (p, src, payload) = discovery(&lldp).unwrap();
+        assert_eq!((p, src), (DiscoveryProto::Lldp, [2, 0, 0, 0, 0, 7]));
+        assert_eq!(payload, &[0x02, 0x03, 5, b'e', b'0']);
+
+        // The same behind a VLAN tag.
+        let mut tagged = lldp[..12].to_vec();
+        tagged.extend_from_slice(&[0x81, 0x00, 0x00, 0x05]);
+        tagged.extend_from_slice(&lldp[12..]);
+        assert_eq!(discovery(&tagged).unwrap().2, payload);
+
+        let mut cdp = vec![
+            0x01, 0x00, 0x0c, 0xcc, 0xcc, 0xcc, 2, 0, 0, 0, 0, 8, 0x00, 0x20,
+        ];
+        cdp.extend_from_slice(&CDP_SNAP);
+        cdp.extend_from_slice(&[2, 180, 0, 0]);
+        let (p, src, payload) = discovery(&cdp).unwrap();
+        assert_eq!((p, src), (DiscoveryProto::Cdp, [2, 0, 0, 0, 0, 8]));
+        assert_eq!(payload, &[2, 180, 0, 0]);
+
+        // IPv4, another SNAP protocol (VTP), and truncated frames are not discovery.
+        let mut ip = lldp.clone();
+        ip[12..14].copy_from_slice(&[0x08, 0x00]);
+        assert!(discovery(&ip).is_none());
+        let mut vtp = cdp.clone();
+        vtp[20..22].copy_from_slice(&[0x20, 0x03]);
+        assert!(discovery(&vtp).is_none());
+        assert!(discovery(&lldp[..13]).is_none());
+        assert!(discovery(&tagged[..15]).is_none());
+        assert!(discovery(&[]).is_none());
     }
 
     #[test]

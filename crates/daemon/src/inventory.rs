@@ -11,6 +11,7 @@
 //! parsed is moved aside as `<name>.bad-<ms>`, like the rules file.
 
 use crate::alerts::NewAlert;
+use netsec_fingerprint::{Observation, Slot, oui};
 use netsec_proto::v1 as p;
 use netsec_scan::job::{HostResult, JobOutcome, JobStatus, PortSet, Profile};
 use netsec_scan::ports::TOP_100;
@@ -125,6 +126,39 @@ struct Device {
     answers_all_ports: bool,
     #[serde(default)]
     risks: Vec<p::DeviceRisk>,
+    /// Passive fingerprint evidence, at most one entry per slot.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    heard: Vec<Heard>,
+}
+
+/// One piece of passive fingerprint evidence as stored: an
+/// [`Observation`] without its MAC address, and when it was last heard.
+#[derive(Serialize, Deserialize)]
+struct Heard {
+    /// [`Slot::id`]. An entry whose slot this version does not know is kept
+    /// in the file and not shown.
+    slot: String,
+    text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    guess: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    broad: bool,
+    seen_ms: i64,
+}
+
+impl Heard {
+    fn observation(&self) -> Option<Observation> {
+        Some(Observation {
+            mac: [0; 6],
+            slot: Slot::from_id(&self.slot)?,
+            text: self.text.clone(),
+            guess: self.guess.clone(),
+            name: self.name.clone(),
+            broad: self.broad,
+        })
+    }
 }
 
 pub struct Inventory {
@@ -402,6 +436,49 @@ impl Device {
             checked_all_ms: None,
             answers_all_ports: false,
             risks: Vec::new(),
+            heard: Vec::new(),
+        }
+    }
+
+    /// The stored passive evidence, in the order it is shown.
+    fn observations(&self) -> Vec<(Observation, i64)> {
+        let mut all: Vec<(Observation, i64)> = self
+            .heard
+            .iter()
+            .filter_map(|h| Some((h.observation()?, h.seen_ms)))
+            .collect();
+        all.sort_by_key(|(o, _)| Slot::ALL.iter().position(|s| *s == o.slot));
+        all
+    }
+
+    /// Stores `obs` in its slot. Returns whether what is shown changed (the
+    /// time alone does not count).
+    fn hear(&mut self, obs: &Observation, seen_ms: i64) -> bool {
+        let new = Heard {
+            slot: obs.slot.id().to_string(),
+            text: obs.text.clone(),
+            guess: obs.guess.clone(),
+            name: obs.name.clone(),
+            broad: obs.broad,
+            seen_ms,
+        };
+        match self.heard.iter_mut().find(|h| h.slot == new.slot) {
+            Some(old) => {
+                // An older copy from the in-memory store never replaces a newer one.
+                if seen_ms < old.seen_ms {
+                    return false;
+                }
+                let changed = old.text != new.text
+                    || old.guess != new.guess
+                    || old.name != new.name
+                    || old.broad != new.broad;
+                *old = new;
+                changed
+            }
+            None => {
+                self.heard.push(new);
+                true
+            }
         }
     }
 
@@ -412,11 +489,29 @@ impl Device {
 
     fn summary(&self, id: &str) -> p::DeviceSummary {
         let n = &self.names;
+        let heard = self.observations();
+        let heard = || heard.iter().map(|(o, _)| o);
+        // The maker comes from the device's own MAC address; a device listed
+        // by address (this Mac, a shared MAC) has none to look up.
+        let mac = self
+            .mac
+            .as_deref()
+            .filter(|m| *m == id)
+            .and_then(netsec_fingerprint::parse_mac);
         p::DeviceSummary {
             mac: id.to_string(),
             ip: self.ip.to_string(),
-            name: n.mdns.clone().or(n.netbios.clone()).or(n.rdns.clone()),
-            os_guess: self.os_guess.clone(),
+            name: n
+                .mdns
+                .clone()
+                .or(n.netbios.clone())
+                .or(n.rdns.clone())
+                .or_else(|| netsec_fingerprint::best_name(heard()).map(str::to_string)),
+            // What a scan read from the device itself comes first.
+            os_guess: self
+                .os_guess
+                .clone()
+                .or_else(|| netsec_fingerprint::best_guess(heard())),
             open_ports: self.ports.keys().copied().collect(),
             top_risk: self
                 .risks
@@ -429,7 +524,21 @@ impl Device {
             last_seen_ms: self.last_seen_ms,
             is_self: self.is_self,
             answers_all_ports: self.answers_all_ports,
+            vendor: mac.and_then(oui::vendor).map(str::to_string),
+            private_mac: mac.is_some_and(oui::is_private),
         }
+    }
+
+    fn fingerprints(&self) -> Vec<p::FingerprintEvidence> {
+        self.observations()
+            .into_iter()
+            .map(|(o, seen_ms)| p::FingerprintEvidence {
+                source: o.slot.source().to_string(),
+                guess: o.label(),
+                text: o.text,
+                seen_ms,
+            })
+            .collect()
     }
 
     fn merge_names(&mut self, h: &HostResult) {
@@ -978,7 +1087,31 @@ impl Inventory {
             ports: d.ports.values().cloned().collect(),
             risks: d.risks.clone(),
             answers_all_ports: d.answers_all_ports,
+            fingerprints: d.fingerprints(),
         })
+    }
+
+    /// Adds passive fingerprint evidence to every device known by the MAC
+    /// address it was heard from, in any network. No device is created: a
+    /// MAC no scan has found changes nothing. Returns the rows to show again
+    /// (network key and summary) where the shown evidence changed.
+    pub fn apply_observation(
+        &mut self,
+        obs: &Observation,
+        seen_ms: i64,
+    ) -> Vec<(String, p::DeviceSummary)> {
+        let id = mac_str(obs.mac);
+        let mut changed = Vec::new();
+        for (key, net) in &mut self.file.networks {
+            // Devices are keyed by MAC; one listed by address (`ip:...`)
+            // shares its MAC with others and is left alone.
+            if let Some(d) = net.devices.get_mut(&id)
+                && d.hear(obs, seen_ms)
+            {
+                changed.push((key.clone(), d.summary(&id)));
+            }
+        }
+        changed
     }
 
     /// Scan summaries of a network, oldest first.
@@ -1873,6 +2006,231 @@ mod tests {
         scan(&mut inv, &k, "192.168.1.0/24", &[]);
         let r = inv.apply_host(&k, &host(5, 5, &[], PortSet::Top100), 9);
         assert!(matches!(r, Err(InventoryError::NotRunning)));
+    }
+
+    fn heard(m: u8, slot: Slot, text: &str, guess: Option<&str>) -> Observation {
+        Observation {
+            mac: mac(m),
+            slot,
+            text: text.into(),
+            guess: guess.map(str::to_string),
+            name: None,
+            broad: false,
+        }
+    }
+
+    #[test]
+    fn fingerprint_only_enriches_known_devices() {
+        let k = key1();
+        let mut inv = Inventory::empty(None);
+        scan(
+            &mut inv,
+            &k,
+            "192.168.1.0/24",
+            &[host(5, 5, &[], PortSet::Top100)],
+        );
+        // Heard from a MAC no scan has found: nothing changes, nothing is created.
+        let stranger = heard(9, Slot::Dhcp, "vendor class \"MSFT 5.0\"", Some("Windows"));
+        assert!(inv.apply_observation(&stranger, 5_000).is_empty());
+        assert_eq!(inv.summaries(&k).unwrap().len(), 1);
+        assert!(inv.detail(&k, &mac_s(9)).is_none());
+
+        let o = heard(5, Slot::Dhcp, "vendor class \"MSFT 5.0\"", Some("Windows"));
+        let changed = inv.apply_observation(&o, 5_000);
+        assert_eq!(changed.len(), 1);
+        assert_eq!(changed[0].0, k);
+        assert_eq!(changed[0].1.os_guess.as_deref(), Some("Windows"));
+        let d = inv.detail(&k, &mac_s(5)).unwrap();
+        assert_eq!(
+            d.fingerprints,
+            vec![p::FingerprintEvidence {
+                source: "dhcp".into(),
+                text: "vendor class \"MSFT 5.0\"".into(),
+                guess: Some("Windows".into()),
+                seen_ms: 5_000,
+            }]
+        );
+        // The same value again only moves the time; an older copy changes nothing.
+        assert!(inv.apply_observation(&o, 6_000).is_empty());
+        assert!(inv.apply_observation(&o, 1_000).is_empty());
+        let d = inv.detail(&k, &mac_s(5)).unwrap();
+        assert_eq!(d.fingerprints[0].seen_ms, 6_000);
+        // A new value in the same slot replaces the old one.
+        let newer = heard(
+            5,
+            Slot::Dhcp,
+            "vendor class \"udhcp 1.31.1\"",
+            Some("Linux (BusyBox)"),
+        );
+        assert_eq!(inv.apply_observation(&newer, 7_000).len(), 1);
+        assert_eq!(inv.detail(&k, &mac_s(5)).unwrap().fingerprints.len(), 1);
+    }
+
+    #[test]
+    fn os_guess_prefers_scan_then_dhcp_then_tcp() {
+        let k = key1();
+        let mut inv = Inventory::empty(None);
+        let mut scanned = host(6, 6, &[], PortSet::Top100);
+        scanned.os = Some(("Ubuntu".into(), vec!["SSH banner".into()]));
+        scan(
+            &mut inv,
+            &k,
+            "192.168.1.0/24",
+            &[host(5, 5, &[], PortSet::Top100), scanned],
+        );
+        let broad = Observation {
+            broad: true,
+            ..heard(
+                5,
+                Slot::TcpSynAck,
+                "SYN+ACK 4:128:0:1460:8192,*:mss:df,id+:0",
+                Some("Windows"),
+            )
+        };
+        inv.apply_observation(&broad, 4_000);
+        let os = |inv: &Inventory, m: u8| {
+            let rows = inv.summaries(&k).unwrap();
+            rows.into_iter()
+                .find(|d| d.mac == mac_s(m))
+                .unwrap()
+                .os_guess
+        };
+        assert_eq!(os(&inv, 5).as_deref(), Some("probably Windows"));
+        let exact = heard(
+            5,
+            Slot::TcpSyn,
+            "SYN 4:128:0:1460:64240,8:mss,nop,ws,nop,nop,sok:df,id+:0",
+            Some("Windows 7 or newer"),
+        );
+        inv.apply_observation(&exact, 4_100);
+        assert_eq!(os(&inv, 5).as_deref(), Some("Windows 7 or newer"));
+        inv.apply_observation(
+            &heard(5, Slot::Dhcp, "vendor class \"MSFT 5.0\"", Some("Windows")),
+            4_200,
+        );
+        assert_eq!(os(&inv, 5).as_deref(), Some("Windows"));
+        // Evidence is listed DHCP first, then TCP SYN, then TCP SYN+ACK.
+        let d = inv.detail(&k, &mac_s(5)).unwrap();
+        let sources: Vec<&str> = d.fingerprints.iter().map(|f| f.source.as_str()).collect();
+        assert_eq!(sources, ["dhcp", "tcp", "tcp"]);
+        assert_eq!(d.fingerprints[2].guess.as_deref(), Some("probably Windows"));
+
+        // What the scan read from the device wins over anything heard.
+        inv.apply_observation(
+            &heard(6, Slot::Dhcp, "vendor class \"MSFT 5.0\"", Some("Windows")),
+            4_300,
+        );
+        assert_eq!(os(&inv, 6).as_deref(), Some("Ubuntu"));
+    }
+
+    #[test]
+    fn dhcp_name_is_last_resort_and_private_mac_is_flagged() {
+        let k = key1();
+        let mut inv = Inventory::empty(None);
+        let mut named = host(6, 6, &[], PortSet::Top100);
+        named.names.rdns = Some("printer.lan".into());
+        scan(
+            &mut inv,
+            &k,
+            "192.168.1.0/24",
+            &[host(5, 5, &[], PortSet::Top100), named],
+        );
+        for m in [5, 6] {
+            let o = Observation {
+                name: Some("pc-7".into()),
+                ..heard(m, Slot::Dhcp, "host name \"pc-7\"", None)
+            };
+            inv.apply_observation(&o, 4_000);
+        }
+        let rows = inv.summaries(&k).unwrap();
+        let row = |m: u8| rows.iter().find(|d| d.mac == mac_s(m)).unwrap();
+        assert_eq!(row(5).name.as_deref(), Some("pc-7"));
+        assert_eq!(row(6).name.as_deref(), Some("printer.lan"));
+        // 02:... is a locally administered address: no maker is looked up.
+        assert!(row(5).private_mac);
+        assert_eq!(row(5).vendor, None);
+    }
+
+    #[test]
+    fn fingerprints_survive_a_reload_and_old_files_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("inventory.json");
+        let k = key1();
+        let mut inv = Inventory::load(&path);
+        scan(
+            &mut inv,
+            &k,
+            "192.168.1.0/24",
+            &[host(5, 5, &[], PortSet::Top100)],
+        );
+        inv.save().unwrap();
+        // A file written before fingerprints existed has no `heard` field.
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(!text.contains("heard"));
+        let mut inv = Inventory::load(&path);
+        assert!(inv.detail(&k, &mac_s(5)).unwrap().fingerprints.is_empty());
+
+        let o = heard(
+            5,
+            Slot::SsdpServer,
+            "server \"Linux/4.4 UPnP/1.0 X/1\"",
+            Some("Linux 4.4"),
+        );
+        inv.apply_observation(&o, 5_000);
+        inv.save().unwrap();
+        let mut v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(v["version"], 1);
+        // An entry from a later version, with a slot this one does not know,
+        // is kept in the file and not shown.
+        let dev = &mut v["networks"][&k]["devices"][mac_s(5)];
+        dev["heard"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "slot": "future.proto", "text": "x", "seen_ms": 1
+            }));
+        std::fs::write(&path, v.to_string()).unwrap();
+        let inv = Inventory::load(&path);
+        let d = inv.detail(&k, &mac_s(5)).unwrap();
+        assert_eq!(d.fingerprints.len(), 1);
+        assert_eq!(d.fingerprints[0].source, "ssdp");
+        assert_eq!(d.summary.os_guess.as_deref(), Some("Linux 4.4"));
+        inv.save().unwrap();
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("future.proto")
+        );
+    }
+
+    #[test]
+    fn rescan_keeps_fingerprints_and_forget_drops_them() {
+        let k = key1();
+        let mut inv = Inventory::empty(None);
+        let hosts = [host(5, 5, &[], PortSet::Top100)];
+        scan(&mut inv, &k, "192.168.1.0/24", &hosts);
+        let o = heard(5, Slot::Dhcp, "vendor class \"MSFT 5.0\"", Some("Windows"));
+        inv.apply_observation(&o, 5_000);
+        let applied = scan(&mut inv, &k, "192.168.1.0/24", &hosts);
+        assert_eq!(applied[0].summary.os_guess.as_deref(), Some("Windows"));
+        assert!(inv.forget(&k, &mac_s(5)));
+        assert!(inv.apply_observation(&o, 6_000).is_empty());
+    }
+
+    #[test]
+    fn shared_mac_devices_get_no_fingerprints() {
+        let k = key1();
+        let mut inv = Inventory::empty(None);
+        let mut a = host(5, 5, &[], PortSet::Top100);
+        let mut b = host(6, 5, &[], PortSet::Top100);
+        a.shared_mac = true;
+        b.shared_mac = true;
+        scan(&mut inv, &k, "192.168.1.0/24", &[a, b]);
+        let o = heard(5, Slot::Dhcp, "vendor class \"MSFT 5.0\"", Some("Windows"));
+        assert!(inv.apply_observation(&o, 5_000).is_empty());
+        let rows = inv.summaries(&k).unwrap();
+        assert!(rows.iter().all(|d| d.os_guess.is_none() && !d.private_mac));
     }
 
     #[test]

@@ -11,6 +11,7 @@ use crate::engine::CaptureRegistry;
 use crate::frames;
 use crate::rules::{self, RuleSet};
 use bytes::Bytes;
+use netsec_core::analyzer::Observation;
 use netsec_core::flow::{FlowView, L4Kind};
 use netsec_core::net::IpNet;
 use netsec_core::pipeline::{Delta, PipelineCounters};
@@ -338,6 +339,8 @@ pub struct HubHandle {
     pub events: broadcast::Sender<Event>,
     /// Reported by `get_tools`.
     pub scan_enabled: bool,
+    /// Passive fingerprinting feeds the device inventory (reported by `get_tools`).
+    pub fingerprint_enabled: bool,
 }
 
 struct FlowEntry {
@@ -432,6 +435,8 @@ pub struct Hub {
     rules_dirty: bool,
     /// Keys of acknowledged device alerts go to the devices actor.
     device_acks: mpsc::Sender<Vec<String>>,
+    /// Passive fingerprint observations go to the devices actor, when set.
+    observations: Option<mpsc::Sender<Vec<Observation>>>,
     /// The resolver's rule decisions, replaced after rule or enforcement changes.
     dns_policy: watch::Sender<Arc<dyn Policy>>,
     dns_log_len: usize,
@@ -507,6 +512,7 @@ impl Hub {
             enforce,
             rules_dirty: false,
             device_acks,
+            observations: None,
             dns_policy,
             dns_log_len: dns_log_len.max(1),
             dns_seq: 0,
@@ -531,6 +537,7 @@ impl Hub {
                 req: req_tx,
                 events,
                 scan_enabled: false,
+                fingerprint_enabled: false,
             },
             req_rx,
         )
@@ -1153,8 +1160,20 @@ impl Hub {
         }
     }
 
-    fn on_delta(&mut self, d: Delta) {
+    /// Sends every delta's fingerprint observations to `tx`. When the
+    /// receiver is behind, a batch is dropped: the same evidence is heard
+    /// and reported again.
+    pub fn forward_observations(&mut self, tx: mpsc::Sender<Vec<Observation>>) {
+        self.observations = Some(tx);
+    }
+
+    fn on_delta(&mut self, mut d: Delta) {
         self.counters = d.counters;
+        if !d.observations.is_empty()
+            && let Some(tx) = &self.observations
+        {
+            let _ = tx.try_send(std::mem::take(&mut d.observations));
+        }
         let mut upserts: Vec<u64> = d.upserts.iter().map(|v| v.id).collect();
         for v in &d.upserts {
             self.apply_view(v);
@@ -2350,6 +2369,7 @@ mod tests {
             closed: Vec::new(),
             dns: Vec::new(),
             findings: Vec::new(),
+            observations: Vec::new(),
             counters: PipelineCounters::default(),
             flows_active: 0,
         }

@@ -97,6 +97,7 @@ public struct DeviceRow: Identifiable, Hashable, Sendable {
     public let openPortCount: Int
     public let portsText: String
     public let osGuess: String
+    public let maker: String
     public let lastSeenMs: Int64
     let searchBlob: String
 
@@ -112,8 +113,9 @@ public struct DeviceRow: Identifiable, Hashable, Sendable {
         openPortCount = d.openPorts.count
         portsText = d.portsText
         osGuess = d.osGuess ?? ""
+        maker = d.makerLabel
         lastSeenMs = d.lastSeenMs
-        searchBlob = [nameKey, d.ip, d.mac.lowercased(), osGuess.lowercased()].joined(separator: "\n")
+        searchBlob = [nameKey, d.ip, d.mac.lowercased(), osGuess.lowercased(), maker.lowercased()].joined(separator: "\n")
     }
 
     /// `query` is lowercased and trimmed. A number also matches an open port exactly.

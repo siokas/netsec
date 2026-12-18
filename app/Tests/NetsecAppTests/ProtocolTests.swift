@@ -219,9 +219,20 @@ struct ProtocolTests {
         #expect(d.device.ports[3].smb?.dialects.last == 785)
         #expect(d.device.risks[1].state == "acknowledged")
         #expect(d.device.answersAllPorts == false)
+        #expect(d.device.summary.vendor == "Synology Incorporated")
+        #expect(d.device.summary.makerLabel == "Synology Incorporated")
+        #expect(d.device.fingerprints.count == 2)
+        #expect(d.device.fingerprints[0].source == "tcp")
+        #expect(d.device.fingerprints[0].sourceLabel == "TCP handshake")
+        #expect(d.device.fingerprints[0].guess == "Linux 3.x or newer, or Android")
+        #expect(d.device.fingerprints[1].seenMs == 1_765_820_000_000)
         guard case .devicesSnapshot(let s) = try ServerMessage.decode(try fixture("server_devices_snapshot.json")) else {
             Issue.record("wrong type"); return
         }
+        #expect(s.devices[0].vendor == "Synology Incorporated")
+        #expect(s.devices[1].vendor == nil)
+        #expect(s.devices[1].privateMac == false)
+        #expect(s.devices[1].makerLabel == "")
         #expect(s.devices[1].isSelf)
         #expect(s.devices[1].mac == "ip:192.168.1.20")
         #expect(s.devices[1].topRisk == nil)

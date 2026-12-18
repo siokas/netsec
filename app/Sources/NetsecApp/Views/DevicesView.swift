@@ -233,6 +233,16 @@ struct DevicesView: View {
             }
             .width(min: 90, ideal: 140)
 
+            TableColumn("Maker", value: \.maker) { r in
+                Text(r.maker.isEmpty ? "—" : r.maker)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .help(r.device.privateMac
+                        ? "This device uses a private (randomised) address, which names no maker."
+                        : r.maker)
+            }
+            .width(min: 70, ideal: 130)
+
             TableColumn("Open Ports", value: \.openPortCount) { r in
                 if r.device.answersAllPorts {
                     AnswersAllPortsLabel()

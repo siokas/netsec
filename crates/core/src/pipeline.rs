@@ -3,8 +3,8 @@
 
 use crate::Timestamp;
 use crate::analyzer::{
-    Analyzer, Ctx, DnsAnalyzer, DnsRecord, Finding, Interests, ScanConfig, ScanDetector,
-    TlsAnalyzer,
+    Analyzer, Ctx, DnsAnalyzer, DnsRecord, Finding, Interests, Observation, ScanConfig,
+    ScanDetector, TlsAnalyzer,
 };
 use crate::flow::{FlowTable, FlowTableConfig, FlowView};
 use crate::names::NameCache;
@@ -32,6 +32,9 @@ pub struct Delta {
     pub closed: Vec<u64>,
     pub dns: Vec<DnsRecord>,
     pub findings: Vec<Finding>,
+    /// Passive fingerprint evidence (empty unless the fingerprint analyzer
+    /// is registered).
+    pub observations: Vec<Observation>,
     pub counters: PipelineCounters,
     pub flows_active: usize,
 }
@@ -45,6 +48,7 @@ pub struct Pipeline {
     counters: PipelineCounters,
     dns: Vec<DnsRecord>,
     findings: Vec<Finding>,
+    observations: Vec<Observation>,
     last_tick: Timestamp,
 }
 
@@ -53,7 +57,8 @@ const MAX_PENDING_DNS: usize = 10_000;
 
 impl Pipeline {
     /// Creates a pipeline with the standard analyzers (TLS hello and JA4,
-    /// DNS) plus the scan detector when `scan` is given.
+    /// DNS) plus the scan detector when `scan` is given. The passive
+    /// fingerprint analyzer is added with [`Pipeline::register`].
     pub fn new(cfg: FlowTableConfig, scan: Option<ScanConfig>) -> Self {
         let mut p = Self::bare(cfg);
         p.register(Box::new(TlsAnalyzer));
@@ -75,6 +80,7 @@ impl Pipeline {
             counters: PipelineCounters::default(),
             dns: Vec::new(),
             findings: Vec::new(),
+            observations: Vec::new(),
             last_tick: Timestamp(0),
         }
     }
@@ -127,6 +133,7 @@ impl Pipeline {
         };
         let want = match pkt.l4 {
             _ if matches!(pkt.net, Net::Arp(_)) => Interests::ARP,
+            _ if matches!(pkt.net, Net::Discovery(_)) => Interests::L2_DISCOVERY,
             L4::Tcp { flags, payload, .. } => {
                 let mut w = Interests::ALL_IP;
                 if !payload.is_empty() {
@@ -146,6 +153,7 @@ impl Pipeline {
             names: &mut self.names,
             dns: &mut self.dns,
             findings: &mut self.findings,
+            observations: &mut self.observations,
             local_addrs: &self.local_addrs,
         };
         let mut touched = self.table.update(&pkt, &self.local_addrs);
@@ -174,6 +182,7 @@ impl Pipeline {
             names: &mut self.names,
             dns: &mut self.dns,
             findings: &mut self.findings,
+            observations: &mut self.observations,
             local_addrs: &self.local_addrs,
         };
         for (_, a) in &mut self.analyzers {
@@ -195,6 +204,7 @@ impl Pipeline {
             closed,
             dns: std::mem::take(&mut self.dns),
             findings: std::mem::take(&mut self.findings),
+            observations: std::mem::take(&mut self.observations),
             counters: self.counters(),
             flows_active: self.table.len(),
         }

@@ -1012,6 +1012,7 @@ mod tests {
             req,
             events: events_tx,
             scan_enabled: false,
+            fingerprint_enabled: false,
         };
         let (_policy_tx, policy) = watch::channel::<Arc<dyn Policy>>(Arc::new(AllowAll));
         let (dns, task) = start_with(
