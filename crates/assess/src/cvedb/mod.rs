@@ -282,6 +282,29 @@ impl CveStore {
     }
 }
 
+/// Ids among `ids` flagged KEV in the store at `path`, opened read-only
+/// (never created). A missing, empty or unreadable store gives an empty set.
+pub fn kev_listed(path: &Path, ids: &[String]) -> std::collections::BTreeSet<String> {
+    let mut out = std::collections::BTreeSet::new();
+    if ids.is_empty() || !path.exists() {
+        return out;
+    }
+    let Ok(conn) = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+    else {
+        return out;
+    };
+    let Ok(mut st) = conn.prepare("SELECT kev FROM cve WHERE id = ?1") else {
+        return out;
+    };
+    for id in ids {
+        let kev: Option<i64> = st.query_row([id], |r| r.get(0)).optional().ok().flatten();
+        if kev.is_some_and(|k| k != 0) {
+            out.insert(id.clone());
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -493,5 +516,32 @@ INSERT INTO cve(id,published,modified,cvss,severity,summary,kev,kev_added)
         assert_eq!(s.counts().unwrap().epss, 0);
         drop(s);
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn kev_listed_reads_without_creating() {
+        let dir = std::env::temp_dir().join(format!("netsec-kev-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let ids = vec!["CVE-2023-38408".to_string(), "CVE-2020-15778".to_string()];
+        let missing = dir.join("missing.db");
+        assert!(kev_listed(&missing, &ids).is_empty());
+        assert!(!missing.exists());
+        let path = dir.join("cve.db");
+        {
+            let mut s = CveStore::open(&path).unwrap();
+            s.upsert(&[cve("CVE-2023-38408"), cve("CVE-2020-15778")], &[])
+                .unwrap();
+            s.set_kev(&[("CVE-2023-38408".into(), 0)]).unwrap();
+        }
+        let got = kev_listed(&path, &ids);
+        assert_eq!(
+            got,
+            std::collections::BTreeSet::from(["CVE-2023-38408".to_string()])
+        );
+        let garbage = dir.join("garbage.db");
+        std::fs::write(&garbage, b"garbage").unwrap();
+        assert!(kev_listed(&garbage, &ids).is_empty());
+        assert_eq!(std::fs::read(&garbage).unwrap(), b"garbage");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

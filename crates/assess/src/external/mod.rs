@@ -5,8 +5,11 @@
 //! Every byte from the network is hostile input: answers are capped, parsed
 //! without panics and never followed without bounds.
 
+pub mod ct;
 pub mod dns;
 pub mod email;
+pub mod exposure;
+pub mod http;
 #[cfg(test)]
 pub(crate) mod testkit;
 
@@ -18,6 +21,11 @@ pub const CHECK_DMARC: &str = "ext.dmarc";
 pub const CHECK_DKIM: &str = "ext.dkim";
 pub const CHECK_CT: &str = "ext.ct";
 pub const CHECK_EXPOSURE: &str = "ext.exposure";
+
+/// crt.sh's JSON answer for a domain (undocumented by crt.sh; a config value).
+pub const DEFAULT_CRTSH_URL: &str = "https://crt.sh/?Identity={domain}&deduplicate=Y&output=json";
+/// Shodan InternetDB's answer for an address.
+pub const DEFAULT_INTERNETDB_URL: &str = "https://internetdb.shodan.io/{address}";
 
 /// Common DKIM selectors tried for every domain (selectors cannot be listed).
 pub const DKIM_SELECTORS: [&str; 20] = [

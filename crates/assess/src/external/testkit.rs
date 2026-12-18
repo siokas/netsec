@@ -7,6 +7,7 @@ use std::sync::Mutex;
 use futures::future::BoxFuture;
 
 use super::dns::{DnsUsage, Lookup, LookupError, Resolver};
+use super::http::{Capped, Fetch, FetchError};
 
 /// Answers from a table. An unknown name answers `NxDomain`; every call
 /// counts one query to 192.0.2.53.
@@ -90,4 +91,56 @@ impl Resolver for CannedResolver {
 /// Shorthand for a TXT/MX answer with records.
 pub fn records(v: &[&str]) -> Result<Lookup, LookupError> {
     Ok(Lookup::Records(v.iter().map(|s| s.to_string()).collect()))
+}
+
+/// Answers URLs from a table; an unknown URL answers `Status(404)`.
+pub struct CannedFetch {
+    replies: HashMap<String, Result<Capped, FetchError>>,
+    asked: Mutex<Vec<String>>,
+}
+
+impl CannedFetch {
+    pub fn new() -> Self {
+        Self {
+            replies: HashMap::new(),
+            asked: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub fn reply(mut self, url: &str, r: Result<Capped, FetchError>) -> Self {
+        self.replies.insert(url.to_string(), r);
+        self
+    }
+
+    /// Every URL asked, in order.
+    pub fn asked(&self) -> Vec<String> {
+        self.asked.lock().unwrap().clone()
+    }
+}
+
+impl Fetch for CannedFetch {
+    fn get<'a>(&'a self, url: &'a str, max: usize) -> BoxFuture<'a, Result<Capped, FetchError>> {
+        self.asked.lock().unwrap().push(url.to_string());
+        let r = self
+            .replies
+            .get(url)
+            .cloned()
+            .unwrap_or(Err(FetchError::Status(404)))
+            .map(|mut c| {
+                if c.body.len() > max {
+                    c.body.truncate(max);
+                    c.cut = true;
+                }
+                c
+            });
+        Box::pin(async move { r })
+    }
+}
+
+/// A whole body.
+pub fn body(b: &[u8]) -> Result<Capped, FetchError> {
+    Ok(Capped {
+        body: b.to_vec(),
+        cut: false,
+    })
 }
