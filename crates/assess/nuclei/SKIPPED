@@ -1,0 +1,26 @@
+read: 3361
+accepted: 1616
+distinct paths: 1259
+skipped: 1745
+  uses redirects: 579
+  matcher kind or option not supported: 397
+  no matchers: 184
+  path has a query string: 121
+  raw request: 101
+  flow or variables: 96
+  tagged as intrusive, an attack class or a CVE: 59
+  path has characters outside the plain set: 56
+  matcher part not supported: 41
+  severity missing or unknown: 36
+  payloads or fuzzing: 34
+  custom headers or cookies: 19
+  path uses a variable: 6
+  more than 8 paths: 3
+  more than one request block: 3
+  matcher uses a variable or an empty value: 2
+  method is not GET: 2
+  other protocol or top-level option: 2
+  other request option: 1
+  path does not start at the site root: 1
+  regex does not compile: 1
+  request body: 1
