@@ -21,6 +21,7 @@ pub struct Config {
     pub dns: DnsConfig,
     pub assess: AssessConfig,
     pub tlsi: TlsiConfig,
+    pub intel: IntelConfig,
 }
 
 /// Which dynamic-store key carries the temporary system proxy entry.
@@ -213,6 +214,68 @@ impl std::fmt::Debug for AssessConfig {
             .field(
                 "nvd_api_key",
                 &if self.nvd_api_key.is_empty() {
+                    "<unset>"
+                } else {
+                    "<redacted>"
+                },
+            )
+            .finish()
+    }
+}
+
+/// Threat intel (the `intel` actor): the abuse.ch lists, downloaded only when
+/// the user presses Update, and matched against this Mac's connections.
+/// `abuse_ch_key` is a credential: it is never logged or shown in a status.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct IntelConfig {
+    /// `false`: no matching, and updates are refused.
+    pub enabled: bool,
+    /// The stored lists, written by the daemon (root, mode 0600).
+    pub path: PathBuf,
+    /// Download addresses; `{key}` is replaced by the Auth-Key.
+    pub feodo_url: String,
+    pub urlhaus_url: String,
+    pub threatfox_url: String,
+    /// Optional; URLhaus and ThreatFox need it. Empty means none.
+    pub abuse_ch_key: String,
+}
+
+impl Default for IntelConfig {
+    fn default() -> Self {
+        let u = netsec_intel::FeedUrls::default();
+        Self {
+            enabled: true,
+            path: PathBuf::from(CONF_DIR).join("intel.json"),
+            feodo_url: u.feodo,
+            urlhaus_url: u.urlhaus,
+            threatfox_url: u.threatfox,
+            abuse_ch_key: String::new(),
+        }
+    }
+}
+
+impl IntelConfig {
+    pub fn urls(&self) -> netsec_intel::FeedUrls {
+        netsec_intel::FeedUrls {
+            feodo: self.feodo_url.clone(),
+            urlhaus: self.urlhaus_url.clone(),
+            threatfox: self.threatfox_url.clone(),
+        }
+    }
+}
+
+impl std::fmt::Debug for IntelConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IntelConfig")
+            .field("enabled", &self.enabled)
+            .field("path", &self.path)
+            .field("feodo_url", &self.feodo_url)
+            .field("urlhaus_url", &self.urlhaus_url)
+            .field("threatfox_url", &self.threatfox_url)
+            .field(
+                "abuse_ch_key",
+                &if self.abuse_ch_key.is_empty() {
                     "<unset>"
                 } else {
                     "<redacted>"
@@ -563,6 +626,26 @@ impl Config {
             t.state_path.is_absolute(),
             "tlsi.state_path must be absolute"
         );
+        let i = &self.intel;
+        anyhow::ensure!(i.path.is_absolute(), "intel.path must be absolute");
+        for (n, u) in [
+            ("feodo_url", &i.feodo_url),
+            ("urlhaus_url", &i.urlhaus_url),
+            ("threatfox_url", &i.threatfox_url),
+        ] {
+            anyhow::ensure!(
+                u.starts_with("https://") && u.len() <= 512 && !u.chars().any(char::is_whitespace),
+                "intel.{n} must be an https:// address"
+            );
+        }
+        anyhow::ensure!(
+            !i.feodo_url.contains(netsec_intel::update::KEY_PLACEHOLDER),
+            "intel.feodo_url must not contain {{key}}: Feodo Tracker needs no key"
+        );
+        anyhow::ensure!(
+            i.abuse_ch_key.is_empty() || netsec_intel::update::valid_key(&i.abuse_ch_key),
+            "intel.abuse_ch_key must be at most 128 characters from A-Z a-z 0-9 - _ ."
+        );
         for a in &sc.allow {
             anyhow::ensure!(
                 a.parse::<std::net::IpAddr>().is_ok(),
@@ -620,6 +703,14 @@ mod tests {
         assert_eq!(cfg.tlsi.proxy_target, d.proxy_target);
         assert_eq!(cfg.tlsi.ca_dir, d.ca_dir);
         assert_eq!(cfg.tlsi.state_path, d.state_path);
+        let d = IntelConfig::default();
+        assert!(text.contains("[intel]"));
+        assert_eq!(cfg.intel.enabled, d.enabled);
+        assert_eq!(cfg.intel.path, d.path);
+        assert_eq!(cfg.intel.feodo_url, d.feodo_url);
+        assert_eq!(cfg.intel.urlhaus_url, d.urlhaus_url);
+        assert_eq!(cfg.intel.threatfox_url, d.threatfox_url);
+        assert!(cfg.intel.abuse_ch_key.is_empty());
     }
 
     #[test]
@@ -696,6 +787,54 @@ mod tests {
         cfg.validate().unwrap();
         let shown = format!("{cfg:?} {:?}", cfg.assess);
         assert!(!shown.contains("SECRET-KEY-VALUE"));
+        assert!(shown.contains("<redacted>"));
+    }
+
+    #[test]
+    fn intel_defaults_limits_and_secret() {
+        let cfg: Config = toml::from_str("").unwrap();
+        let i = &cfg.intel;
+        assert!(i.enabled);
+        assert_eq!(i.path, PathBuf::from("/usr/local/etc/netsec/intel.json"));
+        assert_eq!(
+            i.feodo_url,
+            "https://feodotracker.abuse.ch/downloads/ipblocklist.csv"
+        );
+        assert_eq!(
+            i.urlhaus_url,
+            "https://urlhaus-api.abuse.ch/v2/files/exports/{key}/recent.csv"
+        );
+        assert_eq!(
+            i.threatfox_url,
+            "https://threatfox-api.abuse.ch/v2/files/exports/{key}/full.csv.zip"
+        );
+        assert!(i.abuse_ch_key.is_empty());
+        cfg.validate().unwrap();
+        for bad in [
+            "path = \"intel.json\"",
+            "feodo_url = \"http://feodotracker.abuse.ch/x.csv\"",
+            "urlhaus_url = \"ftp://x/{key}\"",
+            "threatfox_url = \"https://x/ {key}\"",
+            "feodo_url = \"https://x/{key}/a.csv\"",
+            "abuse_ch_key = \"has space\"",
+            "abuse_ch_key = \"a/b\"",
+        ] {
+            let cfg: Config = toml::from_str(&format!("[intel]\n{bad}")).unwrap();
+            assert!(cfg.validate().is_err(), "{bad} accepted");
+        }
+        assert!(toml::from_str::<Config>("[intel]\nsslbl_url = \"https://x\"").is_err());
+        let cfg: Config = toml::from_str(
+            "[intel]\nenabled = false\nurlhaus_url = \"https://example.org/{key}/r.csv\"",
+        )
+        .unwrap();
+        cfg.validate().unwrap();
+        assert!(!cfg.intel.enabled);
+        assert_eq!(cfg.intel.urls().urlhaus, "https://example.org/{key}/r.csv");
+        // The key never shows in Debug output of the config.
+        let cfg: Config = toml::from_str("[intel]\nabuse_ch_key = \"SECRETABUSEKEY\"").unwrap();
+        cfg.validate().unwrap();
+        let shown = format!("{cfg:?} {:?}", cfg.intel);
+        assert!(!shown.contains("SECRETABUSEKEY"));
         assert!(shown.contains("<redacted>"));
     }
 

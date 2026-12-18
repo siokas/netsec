@@ -846,6 +846,80 @@ pub struct CveDbStatus {
     pub eta_secs: Option<u64>,
 }
 
+// ---------------------------------------------------------------- threat intel
+
+/// Downloads the abuse.ch lists (Feodo Tracker, URLhaus, ThreatFox). Replies
+/// `intel_status`; progress is pushed on the `intel` topic.
+///
+/// `abuse_ch_key` is a secret: it may appear in this request only. It is
+/// never echoed in any reply, push, alert or log, and `Debug` prints it as
+/// `<redacted>`. Without it, URLhaus and ThreatFox are skipped (`needs_key`).
+#[derive(Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateIntel {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abuse_ch_key: Option<String>,
+}
+
+impl std::fmt::Debug for UpdateIntel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("UpdateIntel")
+            .field("id", &self.id)
+            .field(
+                "abuse_ch_key",
+                &self.abuse_ch_key.as_ref().map(|_| "<redacted>"),
+            )
+            .finish()
+    }
+}
+
+/// Outcome of a list's last update.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum IntelFeedState {
+    Ok,
+    /// Skipped: the list needs an abuse.ch Auth-Key and none was given.
+    NeedsKey,
+    /// The last download failed; the previous entries are still used.
+    Failed,
+    /// Never downloaded.
+    Never,
+}
+
+/// One list in `intel_status`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct IntelFeedStatus {
+    /// `"feodo"`, `"urlhaus"` or `"threatfox"`.
+    pub id: String,
+    pub name: String,
+    /// Entries in use for matching.
+    pub entries: u64,
+    /// When the entries were last downloaded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_ms: Option<i64>,
+    pub state: IntelFeedState,
+    /// Why the last update failed; names the list, never a URL or key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// State of the threat-intel lists. Never carries the Auth-Key.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct IntelStatus {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub feeds: Vec<IntelFeedStatus>,
+    pub updating: bool,
+    /// Entries over all lists.
+    pub total: u64,
+    /// While `updating`: the list being downloaded, for example `"URLhaus"`.
+    /// Otherwise a note on the last update, such as `"update cancelled"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<String>,
+}
+
 /// The HTML report. The daemon returns the content and never writes a client path.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Report {

@@ -15,6 +15,7 @@ netsec-procmap.workspace = true
 netsec-scan.workspace = true
 netsec-dns.workspace = true
 netsec-assess.workspace = true
+netsec-intel.workspace = true
 # Production: no `test-util` (UpstreamTls::for_tests must stay unreachable).
 netsec-tlsi.workspace = true
 pcap.workspace = true

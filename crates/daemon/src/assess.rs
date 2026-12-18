@@ -917,7 +917,10 @@ impl Actor {
             | ClientMessage::SetBypassDomains(_)
             | ClientMessage::GetExchanges(_)
             | ClientMessage::RevealHeader(_)
-            | ClientMessage::ClearExchanges(_) => {
+            | ClientMessage::ClearExchanges(_)
+            | ClientMessage::GetIntelStatus(_)
+            | ClientMessage::UpdateIntel(_)
+            | ClientMessage::CancelIntelUpdate(_) => {
                 error(id, ErrorCode::Internal, "not an assessment request")
             }
         }

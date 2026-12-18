@@ -11,6 +11,7 @@ use crate::devices::DevicesHandle;
 use crate::dns::DnsHandle;
 use crate::frames::fit_flows_snapshot;
 use crate::hub::{HubHandle, HubReq};
+use crate::intel::IntelHandle;
 use crate::tlsi::TlsiHandle;
 use bytes::Bytes;
 use futures::{SinkExt, StreamExt};
@@ -70,15 +71,7 @@ pub fn remove_socket(path: &Path) {
     }
 }
 
-pub async fn serve(
-    listener: UnixListener,
-    cfg: ServerConfig,
-    hub: HubHandle,
-    devices: DevicesHandle,
-    dns: DnsHandle,
-    assess: AssessHandle,
-    tlsi: TlsiHandle,
-) {
+pub async fn serve(listener: UnixListener, cfg: ServerConfig, hub: HubHandle, actors: Actors) {
     let slots = Arc::new(Semaphore::new(cfg.max_clients));
     loop {
         let (stream, _) = match listener.accept().await {
@@ -107,18 +100,9 @@ pub async fn serve(
             continue;
         };
         let hub = hub.clone();
-        let devices = devices.clone();
-        let dns = dns.clone();
-        let assess = assess.clone();
-        let tlsi = tlsi.clone();
+        let actors = actors.clone();
         tokio::spawn(async move {
             let started = Instant::now();
-            let actors = Actors {
-                devices,
-                dns,
-                assess,
-                tlsi,
-            };
             match session(stream, hub, actors).await {
                 Ok(()) => tracing::info!(
                     uid,
@@ -229,6 +213,7 @@ async fn handshake(conn: &mut Conn) -> anyhow::Result<()> {
             "resolver".into(),
             "assess".into(),
             "tlsi".into(),
+            "intel".into(),
         ],
     });
     send_msg(conn, &welcome).await
@@ -267,11 +252,13 @@ async fn ask<T>(
 }
 
 /// The actors a session talks to besides the hub.
-struct Actors {
-    devices: DevicesHandle,
-    dns: DnsHandle,
-    assess: AssessHandle,
-    tlsi: TlsiHandle,
+#[derive(Clone)]
+pub struct Actors {
+    pub devices: DevicesHandle,
+    pub dns: DnsHandle,
+    pub assess: AssessHandle,
+    pub tlsi: TlsiHandle,
+    pub intel: IntelHandle,
 }
 
 async fn snapshot(
@@ -354,6 +341,13 @@ async fn snapshot(
         // The current status; changes are pushed by the tlsi actor.
         Topic::Tlsi => {
             for m in a.tlsi.snapshot(id).await {
+                send_msg(conn, &m).await?;
+            }
+            Ok(())
+        }
+        // The lists' status; update progress is pushed by the intel actor.
+        Topic::Intel => {
+            for m in a.intel.snapshot(id).await {
                 send_msg(conn, &m).await?;
             }
             Ok(())
@@ -512,6 +506,11 @@ async fn handle(
                     name: "Vulnerability assessment".into(),
                     enabled: assess.enabled,
                 },
+                p::ToolInfo {
+                    id: crate::intel::TOOL_ID.into(),
+                    name: "Threat intel (abuse.ch lists)".into(),
+                    enabled: actors.intel.enabled,
+                },
             ];
             send_msg(conn, &ServerMessage::Tools(p::Tools { id, tools })).await
         }
@@ -559,5 +558,9 @@ async fn handle(
         | ClientMessage::GetExchanges(_)
         | ClientMessage::RevealHeader(_)
         | ClientMessage::ClearExchanges(_)) => send_msg(conn, &actors.tlsi.call(m).await).await,
+        // Threat intel. Every request is named so a new one cannot be silently swallowed.
+        m @ (ClientMessage::GetIntelStatus(_)
+        | ClientMessage::UpdateIntel(_)
+        | ClientMessage::CancelIntelUpdate(_)) => send_msg(conn, &actors.intel.call(m).await).await,
     }
 }

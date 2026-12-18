@@ -25,7 +25,7 @@ Every message is a JSON object with a `type`. Requests may carry an `id`, which 
 
 | Client → daemon | Notes |
 |---|---|
-| `subscribe` / `unsubscribe` `{topics}` | topics: `flows`, `apps`, `dns`, `status`, `findings`, `rules`, `devices`, `assess`, `tlsi`. Subscribing sends a snapshot first, then deltas |
+| `subscribe` / `unsubscribe` `{topics}` | topics: `flows`, `apps`, `dns`, `status`, `findings`, `rules`, `devices`, `assess`, `tlsi`, `intel`. Subscribing sends a snapshot first, then deltas |
 | `get_flows` `{limit 1..5000, filter?}` | filter: `text` (≤128 chars), `proto`, `active_only` |
 | `get_apps` `{window_secs 60..86400}` | the series covers at most the last hour |
 | `get_dns` `{limit 1..5000, since_ms?}` | |
@@ -180,13 +180,32 @@ The proxy listens on `127.0.0.1` and `::1` only (`tlsi.port`, 39443 by default; 
 
 Error codes added with TLS inspection: `existing_proxy` (another proxy is already configured, so inspection did not start) and `ca_missing` (the action needs the CA and none exists). `unavailable`, `not_found`, `invalid_request` and `busy` are reused.
 
+### Threat intel (still protocol 1)
+
+Threat intel is additive: nothing in v1 changed. The daemon keeps a local copy of three abuse.ch lists (Feodo Tracker, URLhaus, ThreatFox), downloads them only on `update_intel`, and compares this Mac's connections and DNS names with them; a match is an alert (`tool_id` `intel.match`, see Alerts). Watch-only: nothing is blocked. The capability string is `intel` and the topic is `intel`; clients check `welcome.capabilities` before subscribing. Subscribing sends an `intel_status` first, then one as each list starts downloading and one when the update ends.
+
+| Client → daemon | Notes |
+|---|---|
+| `get_intel_status` | replies `intel_status` |
+| `update_intel` `{abuse_ch_key?}` | downloads the lists; replies `intel_status` (`updating: true`). `abuse_ch_key` is 1..=128 characters from `A-Z a-z 0-9 - _ .`; without it (and without `abuse_ch_key` in `netsecd.toml`) URLhaus and ThreatFox are skipped with the state `needs_key`. Errors: `unavailable` in replay mode or with `intel.enabled = false`, `busy` while an update runs, `rate_limited` less than 5 minutes after the last successful download (the message says when it can run again) |
+| `cancel_intel_update` | replies `ok`, also when no update runs. Lists finished before the cancel are kept |
+
+| Daemon → client | When |
+|---|---|
+| `intel_status` `{feeds, updating, total, progress?}` | reply to the requests above and the `intel` topic. `feeds` is one entry per list: `{id, name, entries, updated_ms?, state, error?}`. `id` is `feodo`, `threatfox` or `urlhaus`; `state` is `ok`, `needs_key`, `failed` or `never`; `entries` are the entries in use (a failed list keeps its previous ones); `error` says why the last update of that list failed and names the list, never a URL. `total` is the entries over all lists. `progress` is the list being downloaded while `updating`, otherwise a note such as `update cancelled` |
+
+Each list is independent: one failing (HTTP error, a file without the expected columns, an empty file) keeps its previous entries and never affects the others. In replay mode stored lists are still matched; only updates are refused.
+
+**Secret.** `abuse_ch_key` may appear in the `update_intel` request only. It travels inside the download URL, so the daemon never logs a URL or puts one in an error; it is never returned in any reply, push or alert.
+
 ### Alerts (`finding`)
 
-`tool_id` names the source: `scan.detect`, `rules` or `devices.scan`. `title` and `detail` are ready to show. `data` holds tool-specific fields:
+`tool_id` names the source: `scan.detect`, `rules`, `devices.scan` or `intel.match`. `title` and `detail` are ready to show. `data` holds tool-specific fields:
 
 - `scan.detect`: `kind` (`port_scan`, `host_sweep`, `arp_sweep`, `ping_sweep`), `source_ip`, `source_mac`, `count`, `window_secs`, `probe_types` (`syn`, `fin`, `null`, `xmas`, `udp`) and `sample` (`target` and `ports`, or `targets`).
 - `devices.scan`: `network`, `mac`, `ip`, `check_id`, `port`, `evidence` and `remediation`. The alert key is `device:<network>:<mac>:<check_id>[:<port>]`. `check_id` is a risk (for example `telnet.open`, `smb.v1`, `tls.expired`) or a change (`change.new_device`, `change.new_port`).
 - `rules`: `rule_name`, `action`, `enforced`, `host`, `remote_ip`, `remote_port`, `proto` and `target` (the pf target). A block that came from a DNS answer has `addresses` and `source: "dns"` instead.
+- `intel.match`: `indicator`, `kind` (`ip`, `ip_port` or `host`), `feed` (`feodo`, `threatfox`, `urlhaus`), `feed_name`, `threat`, `first_seen`, `list_updated_ms` and `source`: `flow` (with `remote_ip`, `remote_port` and `host` when the match was the TLS server name or DNS name) or `dns` (with `host` and `query`). The alert key is `intel:<indicator>:<app key or ->`, so each indicator is one alert per app and repeats raise its `count`. Severity is `high` for Feodo Tracker and ThreatFox `botnet_cc` entries, `medium` otherwise.
 
 ### Rules
 

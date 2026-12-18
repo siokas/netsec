@@ -129,3 +129,26 @@ proxy_target = "primary"
 ca_dir = "/usr/local/etc/netsec"
 # Selected apps and bypass list, written by the daemon (root, mode 0600).
 state_path = "/usr/local/etc/netsec/tlsi.json"
+
+[intel]
+# Threat intel: compares this Mac's connections and DNS names with the
+# abuse.ch lists (Feodo Tracker, URLhaus, ThreatFox) and raises an alert on a
+# match. Watch-only: it never blocks. The lists are downloaded whole, only when
+# you press Update on the app's Threat Intel page (at most once every 5
+# minutes); nothing about your traffic is sent anywhere.
+# false: no matching, and updates are refused. Replay mode refuses updates but
+# still matches against lists already stored.
+enabled = true
+# The stored lists, written by the daemon (root, mode 0600).
+path = "/usr/local/etc/netsec/intel.json"
+# Download addresses (https only). {key} is replaced by the abuse.ch Auth-Key;
+# correct a file name here if abuse.ch changes one.
+feodo_url = "https://feodotracker.abuse.ch/downloads/ipblocklist.csv"
+urlhaus_url = "https://urlhaus-api.abuse.ch/v2/files/exports/{key}/recent.csv"
+threatfox_url = "https://threatfox-api.abuse.ch/v2/files/exports/{key}/full.csv.zip"
+# Optional abuse.ch Auth-Key: URLhaus and ThreatFox need one. A credential: the
+# daemon does not log or show it, but a key kept here is only as protected as
+# this file. The installed file is root-only (0600). Prefer entering the key on
+# the app's Threat Intel page (sent once, never stored). Leave unset to update
+# Feodo Tracker only.
+# abuse_ch_key = ""

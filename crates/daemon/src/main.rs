@@ -15,6 +15,7 @@ mod engine;
 mod fds;
 mod frames;
 mod hub;
+mod intel;
 mod inventory;
 mod ipc;
 mod logging;
@@ -332,15 +333,27 @@ async fn run(cfg: Config, args: Args) -> anyhow::Result<()> {
         tlsi::system_seams(cfg.tlsi.proxy_target),
     );
 
+    // Lists are downloaded only on request, never from a replay; stored lists
+    // are still matched in replay mode (the demo).
+    let intel_updates = if replaying {
+        Err("replay mode".to_string())
+    } else {
+        Ok(())
+    };
+    let (intel, intel_task) = intel::start(&cfg.intel, intel_updates, handle.clone());
+
     let socket_path = server_cfg.path.clone();
     let server = tokio::spawn(ipc::serve(
         listener,
         server_cfg,
         handle,
-        devices.clone(),
-        dns.clone(),
-        assess.clone(),
-        tlsi.clone(),
+        ipc::Actors {
+            devices: devices.clone(),
+            dns: dns.clone(),
+            assess: assess.clone(),
+            tlsi: tlsi.clone(),
+            intel: intel.clone(),
+        },
     ));
 
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -376,6 +389,14 @@ async fn run(cfg: Config, args: Args) -> anyhow::Result<()> {
         tracing::warn!("assess actor did not stop in time");
     }
     let _ = tokio::time::timeout(std::time::Duration::from_secs(1), assess_task).await;
+    // A running list update is cancelled; the lists finished so far are saved.
+    if tokio::time::timeout(std::time::Duration::from_secs(3), intel.shutdown())
+        .await
+        .is_err()
+    {
+        tracing::warn!("intel actor did not stop in time");
+    }
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), intel_task).await;
     // Stop any scan and save the inventory with the scan marked interrupted.
     if tokio::time::timeout(std::time::Duration::from_secs(3), devices.shutdown())
         .await

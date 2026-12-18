@@ -1,0 +1,30 @@
+{
+  "type": "intel_status",
+  "id": 60,
+  "feeds": [
+    {
+      "id": "feodo",
+      "name": "Feodo Tracker",
+      "entries": 5,
+      "updated_ms": 1765823000000,
+      "state": "ok"
+    },
+    {
+      "id": "threatfox",
+      "name": "ThreatFox",
+      "entries": 0,
+      "state": "needs_key"
+    },
+    {
+      "id": "urlhaus",
+      "name": "URLhaus",
+      "entries": 1200,
+      "updated_ms": 1765700000000,
+      "state": "failed",
+      "error": "URLhaus: the server refused the download (HTTP 403); check the abuse.ch Auth-Key"
+    }
+  ],
+  "updating": true,
+  "total": 1205,
+  "progress": "Feodo Tracker"
+}

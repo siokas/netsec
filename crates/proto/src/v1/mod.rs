@@ -71,6 +71,10 @@ pub enum ClientMessage {
     GetExchanges(GetExchanges),
     RevealHeader(RevealHeader),
     ClearExchanges(Simple),
+    // Threat intel (see `docs/PROTOCOL.md`, "Threat intel").
+    GetIntelStatus(Simple),
+    UpdateIntel(UpdateIntel),
+    CancelIntelUpdate(Simple),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -125,6 +129,8 @@ pub enum Topic {
     /// TLS inspection: `tlsi_status` on subscribe, then whenever it changes.
     /// Exchanges are fetched with `get_exchanges`, never pushed.
     Tlsi,
+    /// Threat intel: `intel_status` on subscribe, then during and after an update.
+    Intel,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -309,6 +315,8 @@ pub enum ServerMessage {
     Exchanges(Exchanges),
     /// Reply to `reveal_header` only.
     HeaderValue(HeaderValue),
+    // Threat intel.
+    IntelStatus(IntelStatus),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -590,6 +598,8 @@ impl ClientMessage {
             Self::SetBypassDomains(m) => m.id,
             Self::GetExchanges(m) => m.id,
             Self::RevealHeader(m) => m.id,
+            Self::GetIntelStatus(m) | Self::CancelIntelUpdate(m) => m.id,
+            Self::UpdateIntel(m) => m.id,
         }
     }
 }

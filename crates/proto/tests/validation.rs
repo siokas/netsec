@@ -758,3 +758,87 @@ mod tlsi {
         assert!(!again.contains("epss_last_ms") && !again.contains("epss_error"));
     }
 }
+
+// ---------------------------------------------------------------- threat intel
+
+mod intel {
+    use super::parse;
+    use netsec_proto::v1::*;
+
+    #[test]
+    fn requests_round_trip_and_validate() {
+        for s in [
+            r#"{"type":"get_intel_status","id":1}"#,
+            r#"{"type":"update_intel","id":2}"#,
+            r#"{"type":"update_intel","abuse_ch_key":"0123abcd-_."}"#,
+            r#"{"type":"cancel_intel_update"}"#,
+            r#"{"type":"subscribe","topics":["intel"]}"#,
+        ] {
+            let m = parse(s).unwrap();
+            m.validate().unwrap_or_else(|e| panic!("{s}: {e}"));
+            assert_eq!(
+                parse(&serde_json::to_string(&m).unwrap()).unwrap(),
+                m,
+                "{s}"
+            );
+        }
+        assert_eq!(
+            parse(r#"{"type":"update_intel","id":9}"#).unwrap().id(),
+            Some(9)
+        );
+    }
+
+    #[test]
+    fn bad_input_is_rejected() {
+        let long = format!(
+            r#"{{"type":"update_intel","abuse_ch_key":"{}"}}"#,
+            "k".repeat(129)
+        );
+        for b in [
+            r#"{"type":"update_intel","extra":1}"#,
+            r#"{"type":"update_intel","abuse_ch_key":""}"#,
+            r#"{"type":"update_intel","abuse_ch_key":"a/b"}"#,
+            r#"{"type":"update_intel","abuse_ch_key":"a b"}"#,
+            r#"{"type":"update_intel","abuse_ch_key":"a?b=c"}"#,
+            r#"{"type":"update_intel","abuse_ch_key":".."}"#,
+            long.as_str(),
+        ] {
+            match parse(b) {
+                Err(_) => {}
+                Ok(m) => assert!(m.validate().is_err(), "{b} should fail"),
+            }
+        }
+    }
+
+    #[test]
+    fn key_is_request_only_and_redacted() {
+        let req = parse(r#"{"type":"update_intel","abuse_ch_key":"SECRET-KEY-2"}"#).unwrap();
+        assert!(!format!("{req:?}").contains("SECRET-KEY-2"));
+        assert!(format!("{req:?}").contains("<redacted>"));
+        let schema: serde_json::Value = serde_json::from_str(&schema_json()).unwrap();
+        let server = serde_json::to_string(&schema["$defs"]["ServerMessage"]).unwrap();
+        assert!(!server.contains("abuse_ch_key"));
+        for t in ["IntelStatus", "IntelFeedStatus"] {
+            let def = serde_json::to_string(&schema["$defs"][t]).unwrap();
+            assert!(def != "null", "{t} in schema");
+            assert!(!def.contains("key\""), "{t}");
+        }
+    }
+
+    #[test]
+    fn status_shape_and_old_daemon_defaults() {
+        let s: ServerMessage = serde_json::from_str(
+            r#"{"type":"intel_status","feeds":[{"id":"feodo","name":"Feodo Tracker","entries":5,"updated_ms":1,"state":"ok"},{"id":"urlhaus","name":"URLhaus","entries":0,"state":"needs_key"}],"updating":false,"total":5}"#,
+        )
+        .unwrap();
+        let ServerMessage::IntelStatus(s) = s else {
+            panic!("not intel_status")
+        };
+        assert_eq!(s.feeds[0].state, IntelFeedState::Ok);
+        assert_eq!(s.feeds[1].state, IntelFeedState::NeedsKey);
+        assert_eq!(s.feeds[1].updated_ms, None);
+        assert_eq!(s.progress, None);
+        let json = serde_json::to_string(&ServerMessage::IntelStatus(s)).unwrap();
+        assert!(!json.contains("progress") && !json.contains("error"));
+    }
+}

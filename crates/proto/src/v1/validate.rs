@@ -206,6 +206,16 @@ impl ClientMessage {
                     return Err(err("nvd_api_key", "must be 1..=128 printable characters"));
                 }
             }
+            Self::UpdateIntel(u) => {
+                if let Some(k) = &u.abuse_ch_key
+                    && !abuse_ch_key(k)
+                {
+                    return Err(err(
+                        "abuse_ch_key",
+                        "must be 1..=128 characters from A-Z a-z 0-9 - _ .",
+                    ));
+                }
+            }
             Self::SetInspectedApps(s) => {
                 if s.apps.len() > MAX_INSPECTED_APPS {
                     return Err(err("apps", "at most 64 apps"));
@@ -240,7 +250,9 @@ impl ClientMessage {
                     return Err(err("name", "not a header name"));
                 }
             }
-            Self::GetTlsiStatus(_)
+            Self::GetIntelStatus(_)
+            | Self::CancelIntelUpdate(_)
+            | Self::GetTlsiStatus(_)
             | Self::CreateCa(_)
             | Self::RemoveCa(_)
             | Self::ExportCaCert(_)
@@ -261,6 +273,16 @@ impl ClientMessage {
         }
         Ok(())
     }
+}
+
+/// The abuse.ch Auth-Key goes into a URL path: only characters that cannot
+/// change the URL's shape.
+fn abuse_ch_key(k: &str) -> bool {
+    (1..=limits::MAX_API_KEY).contains(&k.len())
+        && k.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        && k != "."
+        && k != ".."
 }
 
 fn app_key(field: &'static str, v: &str) -> Result<(), ValidationError> {

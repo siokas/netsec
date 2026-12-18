@@ -131,6 +131,9 @@ pub enum HubReq {
     ProxyUnlink {
         client_local: SocketAddr,
     },
+    /// New threat-intel lists (built by the intel actor): swapped in, then
+    /// the open flows are checked against them.
+    SetIntel(Arc<netsec_intel::Matcher>),
 }
 
 type Tuple = ((IpAddr, u16), (IpAddr, u16));
@@ -355,6 +358,8 @@ struct FlowEntry {
     tuple: Tuple,
     /// Set for an upstream leg of the TLS inspection proxy.
     link_tls: Option<LinkTls>,
+    /// Threat-intel indicators this flow already alerted on.
+    intel_seen: Vec<String>,
 }
 
 struct AppAgg {
@@ -460,6 +465,8 @@ pub struct Hub {
     linked_clients: HashMap<(IpAddr, u16), LinkedClient>,
     /// Flow ids by (local, remote).
     by_tuple: HashMap<Tuple, u64>,
+    /// Threat-intel lists; empty until the intel actor sends some.
+    intel: Arc<netsec_intel::Matcher>,
 }
 
 fn now_ms() -> i64 {
@@ -523,6 +530,7 @@ impl Hub {
             leg_ids: HashMap::new(),
             linked_clients: HashMap::new(),
             by_tuple: HashMap::new(),
+            intel: Arc::new(netsec_intel::Matcher::default()),
         };
         hub.send_policy();
         (
@@ -803,6 +811,7 @@ impl Hub {
                     dns_seq,
                     tuple: t,
                     link_tls: None,
+                    intel_seen: Vec::new(),
                 },
             );
             if let Some(pl) = self.pending_links.remove(&t) {
@@ -1279,6 +1288,7 @@ impl Hub {
             .collect();
         for e in &events {
             self.dns_preblock(e, None);
+            self.intel_dns(e, now);
         }
         self.push_dns(events);
     }
@@ -1305,6 +1315,7 @@ impl Hub {
             for ip in ev.answers.iter().filter_map(|a| a.parse::<IpAddr>().ok()) {
                 self.resolver_answers.insert(ip, seq, now);
             }
+            self.intel_dns(&ev, now);
             events.push(ev);
         }
         self.push_dns(events);
@@ -1422,6 +1433,42 @@ impl Hub {
         self.publish(Topic::Findings, &ServerMessage::Finding(f));
     }
 
+    /// Checks a flow (app known) against the threat-intel lists.
+    fn intel_flow(&mut self, id: u64, now: i64) {
+        if self.intel.is_empty() {
+            return;
+        }
+        let Some(e) = self.flows.get_mut(&id) else {
+            return;
+        };
+        let Some(app_key) = e.app_key.as_deref() else {
+            return;
+        };
+        let alerts =
+            crate::intel::flow_alerts(&self.intel, &e.flow, app_key, &mut e.intel_seen, now);
+        for a in alerts {
+            self.raise(a);
+        }
+    }
+
+    /// Checks the names of a DNS event against the threat-intel lists.
+    fn intel_dns(&mut self, e: &p::DnsEvent, now: i64) {
+        for a in crate::intel::dns_alerts(&self.intel, e, now) {
+            self.raise(a);
+        }
+    }
+
+    /// New lists: a pointer swap, then every flow whose app is known is
+    /// checked again (each flow alerts at most once per indicator).
+    fn set_intel(&mut self, m: Arc<netsec_intel::Matcher>) {
+        self.intel = m;
+        let now = now_ms();
+        let ids: Vec<u64> = self.flows.keys().copied().collect();
+        for id in ids {
+            self.intel_flow(id, now);
+        }
+    }
+
     fn rules_msg(&self, id: Option<u64>) -> ServerMessage {
         ServerMessage::Rules(p::Rules {
             id,
@@ -1464,6 +1511,11 @@ impl Hub {
             return;
         }
         e.rule_sig = Some(sig);
+        self.intel_flow(id, now);
+        let Some(e) = self.flows.get(&id) else {
+            return;
+        };
+        let f = &e.flow;
         let Ok(ip) = f.remote.ip.parse::<IpAddr>() else {
             return;
         };
@@ -1803,6 +1855,7 @@ impl Hub {
                 client_hello,
             ),
             HubReq::ProxyUnlink { client_local } => self.on_proxy_unlink(client_local),
+            HubReq::SetIntel(m) => self.set_intel(m),
         }
     }
 
@@ -3176,5 +3229,160 @@ mod tests {
         t.hub
             .on_delta(delta(vec![leg(5, "127.0.0.1:55004", "127.0.0.1:8443")]));
         assert!(get_flows(&mut t.hub).iter().all(|f| f.id != 5));
+    }
+
+    // ------------------------------------------------------------ threat intel
+
+    fn intel_matcher() -> Arc<netsec_intel::Matcher> {
+        use netsec_intel::{Feed, Indicator, IndicatorKind, Store};
+        let ind = |feed, kind, v: &str, threat: &str| Indicator {
+            kind,
+            value: v.into(),
+            feed,
+            threat: threat.into(),
+            first_seen: None,
+        };
+        let mut s = Store::default();
+        let r = s.record_mut(Feed::Feodo);
+        r.updated_ms = Some(1_772_634_519_000);
+        r.indicators = vec![ind(
+            Feed::Feodo,
+            IndicatorKind::Ip,
+            "50.16.16.211",
+            "QakBot (online, port 443)",
+        )];
+        let r = s.record_mut(Feed::Urlhaus);
+        r.updated_ms = Some(1_772_634_519_000);
+        r.indicators = vec![ind(
+            Feed::Urlhaus,
+            IndicatorKind::Host,
+            "evil.example",
+            "malware_download",
+        )];
+        Arc::new(netsec_intel::Matcher::new(&s))
+    }
+
+    fn intel_alerts(hub: &Hub) -> Vec<p::Finding> {
+        hub.alerts
+            .list(100, None)
+            .into_iter()
+            .filter(|a| a.tool_id == "intel.match")
+            .collect()
+    }
+
+    #[test]
+    fn intel_flow_to_listed_address_alerts_once_per_app() {
+        let mut t = test_hub(p::EnforcementState::Idle, 100);
+        t.hub.on_request(HubReq::SetIntel(intel_matcher()));
+        t.hub.on_delta(delta(vec![
+            flow_view(1, "50.16.16.211"),
+            flow_view(2, "8.8.8.8"),
+        ]));
+        assert!(intel_alerts(&t.hub).is_empty(), "waits for the app");
+        t.hub.on_attrib(AttribRes {
+            flow_id: 1,
+            app: Some(safari()),
+        });
+        t.hub.on_attrib(AttribRes {
+            flow_id: 2,
+            app: Some(safari()),
+        });
+        let a = intel_alerts(&t.hub);
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].severity, p::Severity::High);
+        assert_eq!(
+            a[0].title,
+            "Safari connected to an address on the Feodo Tracker list"
+        );
+        assert!(a[0].detail.contains("50.16.16.211"));
+        assert!(a[0].detail.contains("QakBot (online, port 443)"));
+        assert!(a[0].detail.contains("2026-03-04 14:28 UTC"));
+        assert!(
+            a[0].detail
+                .contains("This is a match against a public list, not proof of infection.")
+        );
+        assert_eq!(a[0].data["feed"], "feodo");
+        assert_eq!(a[0].data["indicator"], "50.16.16.211");
+        assert_eq!(a[0].flow_id, Some(1));
+        // The same flow seen again does not count twice; a new flow of the same app does.
+        t.hub.on_delta(delta(vec![flow_view(1, "50.16.16.211")]));
+        assert_eq!(intel_alerts(&t.hub)[0].count, 1);
+        t.hub.on_delta(delta(vec![flow_view(3, "50.16.16.211")]));
+        t.hub.on_attrib(AttribRes {
+            flow_id: 3,
+            app: Some(safari()),
+        });
+        let a = intel_alerts(&t.hub);
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].count, 2);
+        // Another app is another alert.
+        t.hub.on_delta(delta(vec![flow_view(4, "50.16.16.211")]));
+        t.hub.on_attrib(AttribRes {
+            flow_id: 4,
+            app: None,
+        });
+        let a = intel_alerts(&t.hub);
+        assert_eq!(a.len(), 2);
+        assert!(
+            a.iter()
+                .any(|f| f.title
+                    == "An unknown app connected to an address on the Feodo Tracker list")
+        );
+    }
+
+    #[test]
+    fn intel_host_from_tls_name_and_dns() {
+        let mut t = test_hub(p::EnforcementState::Idle, 100);
+        t.hub.on_request(HubReq::SetIntel(intel_matcher()));
+        let mut v = flow_view(1, "93.184.216.34");
+        v.sni = Some("www.evil.example".into());
+        t.hub.on_delta(delta(vec![v.clone()]));
+        t.hub.on_attrib(AttribRes {
+            flow_id: 1,
+            app: Some(safari()),
+        });
+        assert!(intel_alerts(&t.hub).is_empty(), "no parent-domain matching");
+        v.sni = Some("Evil.Example".into());
+        t.hub.on_delta(delta(vec![v]));
+        let a = intel_alerts(&t.hub);
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].severity, p::Severity::Medium);
+        assert_eq!(a[0].title, "Safari connected to a host on the URLhaus list");
+        assert!(a[0].detail.contains("compromised"));
+        // A DNS query for the listed name, without an app yet.
+        t.hub.on_resolver_records(
+            vec![record("evil.example", &["93.184.216.34"], Decision::Allow)],
+            now_ms(),
+        );
+        let a = intel_alerts(&t.hub);
+        assert_eq!(a.len(), 2);
+        assert!(a.iter().any(
+            |f| f.title == "A DNS lookup matched a host on the URLhaus list"
+                && f.data["source"] == "dns"
+        ));
+    }
+
+    #[test]
+    fn intel_swap_rechecks_open_flows_and_empty_matches_nothing() {
+        let mut t = test_hub(p::EnforcementState::Idle, 100);
+        t.hub.on_delta(delta(vec![flow_view(1, "50.16.16.211")]));
+        t.hub.on_attrib(AttribRes {
+            flow_id: 1,
+            app: Some(safari()),
+        });
+        assert!(intel_alerts(&t.hub).is_empty());
+        t.hub.on_request(HubReq::SetIntel(intel_matcher()));
+        assert_eq!(intel_alerts(&t.hub).len(), 1);
+        // Swapping the same lists in again does not count the flow twice.
+        t.hub.on_request(HubReq::SetIntel(intel_matcher()));
+        assert_eq!(intel_alerts(&t.hub)[0].count, 1);
+        t.hub
+            .on_request(HubReq::SetIntel(Arc::new(netsec_intel::Matcher::default())));
+        t.hub.on_delta(delta(vec![flow_view(2, "50.16.16.211")]));
+        t.hub.on_attrib(AttribRes {
+            flow_id: 2,
+            app: Some(safari()),
+        });
+        assert_eq!(intel_alerts(&t.hub)[0].count, 1);
     }
 }

@@ -1638,6 +1638,78 @@
           "required": [
             "type"
           ]
+        },
+        {
+          "description": "A request with no parameters besides the optional correlation id.",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "get_intel_status"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Downloads the abuse.ch lists (Feodo Tracker, URLhaus, ThreatFox). Replies\n`intel_status`; progress is pushed on the `intel` topic.\n\n`abuse_ch_key` is a secret: it may appear in this request only. It is\nnever echoed in any reply, push, alert or log, and `Debug` prints it as\n`<redacted>`. Without it, URLhaus and ThreatFox are skipped (`needs_key`).",
+          "type": "object",
+          "properties": {
+            "abuse_ch_key": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "update_intel"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "A request with no parameters besides the optional correlation id.",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "cancel_intel_update"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
         }
       ]
     },
@@ -2787,6 +2859,116 @@
         "exchange_id",
         "name",
         "value"
+      ]
+    },
+    "IntelFeedState": {
+      "description": "Outcome of a list's last update.",
+      "oneOf": [
+        {
+          "type": "string",
+          "enum": [
+            "ok"
+          ]
+        },
+        {
+          "description": "Skipped: the list needs an abuse.ch Auth-Key and none was given.",
+          "type": "string",
+          "const": "needs_key"
+        },
+        {
+          "description": "The last download failed; the previous entries are still used.",
+          "type": "string",
+          "const": "failed"
+        },
+        {
+          "description": "Never downloaded.",
+          "type": "string",
+          "const": "never"
+        }
+      ]
+    },
+    "IntelFeedStatus": {
+      "description": "One list in `intel_status`.",
+      "type": "object",
+      "properties": {
+        "entries": {
+          "description": "Entries in use for matching.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "error": {
+          "description": "Why the last update failed; names the list, never a URL or key.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "description": "`\"feodo\"`, `\"urlhaus\"` or `\"threatfox\"`.",
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/IntelFeedState"
+        },
+        "updated_ms": {
+          "description": "When the entries were last downloaded.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "entries",
+        "state"
+      ]
+    },
+    "IntelStatus": {
+      "description": "State of the threat-intel lists. Never carries the Auth-Key.",
+      "type": "object",
+      "properties": {
+        "feeds": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/IntelFeedStatus"
+          }
+        },
+        "id": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "progress": {
+          "description": "While `updating`: the list being downloaded, for example `\"URLhaus\"`.\nOtherwise a note on the last update, such as `\"update cancelled\"`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "total": {
+          "description": "Entries over all lists.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "updating": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "feeds",
+        "updating",
+        "total"
       ]
     },
     "InterfaceInfo": {
@@ -4479,6 +4661,19 @@
           "required": [
             "type"
           ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "intel_status"
+            }
+          },
+          "$ref": "#/$defs/IntelStatus",
+          "required": [
+            "type"
+          ]
         }
       ]
     },
@@ -4819,6 +5014,11 @@
           "description": "TLS inspection: `tlsi_status` on subscribe, then whenever it changes.\nExchanges are fetched with `get_exchanges`, never pushed.",
           "type": "string",
           "const": "tlsi"
+        },
+        {
+          "description": "Threat intel: `intel_status` on subscribe, then during and after an update.",
+          "type": "string",
+          "const": "intel"
         }
       ]
     },

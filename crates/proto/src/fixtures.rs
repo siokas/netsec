@@ -531,6 +531,22 @@ pub fn client_messages() -> Vec<(&'static str, ClientMessage)> {
             "client_clear_exchanges",
             ClientMessage::ClearExchanges(Simple { id: Some(58) }),
         ),
+        (
+            "client_get_intel_status",
+            ClientMessage::GetIntelStatus(Simple { id: Some(60) }),
+        ),
+        // Without the key: a fixture never holds a secret.
+        (
+            "client_update_intel",
+            ClientMessage::UpdateIntel(UpdateIntel {
+                id: Some(61),
+                abuse_ch_key: None,
+            }),
+        ),
+        (
+            "client_cancel_intel_update",
+            ClientMessage::CancelIntelUpdate(Simple { id: Some(62) }),
+        ),
     ]
 }
 
@@ -1089,6 +1105,44 @@ pub fn server_messages() -> Vec<(&'static str, ServerMessage)> {
                         state: ExchangeStateWire::Unparsed,
                     },
                 ],
+            }),
+        ),
+        (
+            "server_intel_status",
+            ServerMessage::IntelStatus(IntelStatus {
+                id: Some(60),
+                feeds: vec![
+                    IntelFeedStatus {
+                        id: "feodo".into(),
+                        name: "Feodo Tracker".into(),
+                        entries: 5,
+                        updated_ms: Some(1_765_823_000_000),
+                        state: IntelFeedState::Ok,
+                        error: None,
+                    },
+                    IntelFeedStatus {
+                        id: "threatfox".into(),
+                        name: "ThreatFox".into(),
+                        entries: 0,
+                        updated_ms: None,
+                        state: IntelFeedState::NeedsKey,
+                        error: None,
+                    },
+                    IntelFeedStatus {
+                        id: "urlhaus".into(),
+                        name: "URLhaus".into(),
+                        entries: 1_200,
+                        updated_ms: Some(1_765_700_000_000),
+                        state: IntelFeedState::Failed,
+                        error: Some(
+                            "URLhaus: the server refused the download (HTTP 403); check the abuse.ch Auth-Key"
+                                .into(),
+                        ),
+                    },
+                ],
+                updating: true,
+                total: 1_205,
+                progress: Some("Feodo Tracker".into()),
             }),
         ),
         (
