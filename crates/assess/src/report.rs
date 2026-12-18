@@ -13,6 +13,9 @@ use crate::audit::AuditEntry;
 use crate::cvedb::epss::score_date;
 use crate::cvedb::r#match::Confidence;
 use crate::engagement::Engagement;
+use crate::external::{
+    ExternalFinding, ExternalRecord, STEP_CT, STEP_EMAIL, STEP_EXPOSURE, StepState,
+};
 use crate::remediation;
 use crate::run::{Assessment, StoredFinding};
 
@@ -287,6 +290,110 @@ fn section(o: &mut String, title: &str, intro: &str, items: &[&StoredFinding], c
     o.push_str("</section>");
 }
 
+/// Severities from most to least severe.
+const SEVERITIES: [Severity; 5] = [
+    Severity::Critical,
+    Severity::High,
+    Severity::Medium,
+    Severity::Low,
+    Severity::Info,
+];
+
+/// `External posture: 3 open finding(s): 1 high, 2 low.`
+fn external_summary(open: &[&ExternalFinding]) -> String {
+    if open.is_empty() {
+        return "External posture: no open findings.".into();
+    }
+    let parts: Vec<String> = SEVERITIES
+        .iter()
+        .filter_map(|s| {
+            let n = open.iter().filter(|f| f.severity == *s).count();
+            (n > 0).then(|| format!("{n} {}", sev_name(*s).to_lowercase()))
+        })
+        .collect();
+    format!(
+        "External posture: {} open finding(s): {}.",
+        open.len(),
+        parts.join(", ")
+    )
+}
+
+fn ext_card(o: &mut String, f: &ExternalFinding) {
+    let sev = sev_name(f.severity);
+    let low = sev.to_lowercase();
+    let _ = write!(
+        o,
+        "<article class=\"card sev-{low}\"><header><span class=\"badge b-{low}\">{sev}</span><h3>{}</h3></header><dl>\
+<dt>Target</dt><dd>{}</dd><dt>Evidence</dt><dd><pre>{}</pre></dd><dt>Remediation</dt><dd>{}</dd>\
+<dt>Checks</dt><dd>{}</dd></dl></article>",
+        esc(&f.title),
+        esc(&f.target),
+        esc(&f.evidence),
+        steps_html(&f.remediation),
+        esc(&f.check_id)
+    );
+}
+
+/// The "External posture" section: when it ran, each source's state, what was
+/// sent where, the open findings and the hostnames per domain.
+fn external_section(o: &mut String, r: &ExternalRecord, open: &[&ExternalFinding]) {
+    let how = match r.state.as_str() {
+        "cancelled" => " (cancelled)",
+        "failed" => " (stopped: the audit log could not be written)",
+        _ => "",
+    };
+    let _ = write!(
+        o,
+        "<section><h2>External posture</h2><p>Last run: {}{how}</p>\
+<table><thead><tr><th>Source</th><th>State</th></tr></thead><tbody>",
+        datetime(r.started_ms)
+    );
+    for (step, name) in [
+        (STEP_EMAIL, "Email records (DNS)"),
+        (STEP_CT, "Certificate transparency (crt.sh)"),
+        (STEP_EXPOSURE, "Shodan InternetDB"),
+    ] {
+        let st = r.steps.iter().find(|s| s.step == step);
+        let msg = st.and_then(|s| s.message.as_deref()).unwrap_or("");
+        let state = match st.map(|s| s.state) {
+            Some(StepState::Ok) => "OK".to_string(),
+            Some(StepState::Failed) => format!("Failed: {msg}"),
+            Some(StepState::Skipped) if msg.contains("switched off") => {
+                "Not run: switched off".to_string()
+            }
+            Some(StepState::Skipped) => format!("Not run: {msg}"),
+            None => "Not run".to_string(),
+        };
+        let _ = write!(o, "<tr><td>{name}</td><td>{}</td></tr>", esc(&state));
+    }
+    o.push_str(
+        "</tbody></table><p class=\"muted\">What was sent: TXT and MX queries to this Mac's DNS resolvers; \
+one HTTPS request per domain to crt.sh; when switched on, one HTTPS request per public address to Shodan InternetDB. \
+Nothing was sent to the client's systems. When this Mac was on the client's network, its DNS resolver may have been \
+the client's own server.</p>",
+    );
+    if open.is_empty() {
+        o.push_str("<p class=\"empty\">No open external findings.</p>");
+    }
+    for f in open {
+        ext_card(o, f);
+    }
+    for h in &r.hostnames {
+        let names: Vec<String> = h.names.iter().map(|n| esc(n)).collect();
+        let _ = write!(
+            o,
+            "<h3>{} ({} hostnames)</h3><p>{}</p>",
+            esc(&h.domain),
+            h.names.len(),
+            names.join(", ")
+        );
+        if h.truncated {
+            o.push_str("<p class=\"muted\">List cut at 500 hostnames.</p>");
+        }
+    }
+    o.push_str("</section>");
+}
+
 const CSS: &str = "\
 :root{--navy:#0b1730;--card:#132243;--line:#233559;--text:#e8edf7;--muted:#a9b6d1;--accent:#4da3ff;--badge:#2a3b63;--pre:#0b1730}\
 *{box-sizing:border-box}\
@@ -315,21 +422,31 @@ footer{margin-top:48px;border-top:1px solid var(--line);padding-top:12px;color:v
 @media print{:root{--navy:#fff;--card:#f4f6fb;--line:#c3cde0;--text:#0b1730;--muted:#46546f;--accent:#1f6fd1;--badge:#dde4f1;--pre:#e9edf5}\
 body{-webkit-print-color-adjust:exact;print-color-adjust:exact}.kev,.epss{border:1px solid var(--line)}}";
 
-/// Render the full report. `inventory_scanned_ms` is when the device inventory was last
-/// scanned; `now_ms` is the generation time.
+/// Render the full report. `a` is the device assessment and `ext` the external
+/// record, either may be missing. `inventory_scanned_ms` is when the device
+/// inventory was last scanned; `now_ms` is the generation time.
 pub fn render_report(
     eng: &Engagement,
-    a: &Assessment,
+    a: Option<&Assessment>,
+    ext: Option<&ExternalRecord>,
     audit: &[AuditEntry],
     tool_version: &str,
     inventory_scanned_ms: i64,
     now_ms: i64,
 ) -> String {
     let findings: Vec<&StoredFinding> = a
-        .findings
+        .map(|a| a.findings.as_slice())
+        .unwrap_or(&[])
         .iter()
         .filter(|f| f.state != "resolved")
         .collect();
+    let mut ext_open: Vec<&ExternalFinding> = ext
+        .map(|r| r.findings.as_slice())
+        .unwrap_or(&[])
+        .iter()
+        .filter(|f| f.state != "resolved")
+        .collect();
+    ext_open.sort_by_key(|f| std::cmp::Reverse(f.severity));
     let count_sev = |s: Severity| findings.iter().filter(|f| f.finding.severity == s).count();
     let count_conf = |c: Confidence| {
         findings
@@ -372,7 +489,31 @@ pub fn render_report(
         esc(&eng.id)
     );
 
-    let scope: Vec<String> = eng.scope.iter().map(|n| esc(&n.to_string())).collect();
+    let join = |v: Vec<String>| v.join(", ");
+    let mut parts = Vec::new();
+    if !eng.scope.is_empty() {
+        parts.push(format!(
+            "private ranges {}",
+            join(eng.scope.iter().map(|n| esc(&n.to_string())).collect())
+        ));
+    }
+    if !eng.domains.is_empty() {
+        parts.push(format!(
+            "domains {}",
+            join(eng.domains.iter().map(|d| esc(d)).collect())
+        ));
+    }
+    if !eng.public_addresses.is_empty() {
+        parts.push(format!(
+            "public addresses {}",
+            join(
+                eng.public_addresses
+                    .iter()
+                    .map(|a| esc(&a.to_string()))
+                    .collect()
+            )
+        ));
+    }
     let note = eng
         .authorisation_note
         .as_deref()
@@ -387,7 +528,7 @@ Testing was limited to the agreed scope: {}.{}</p></section>",
         esc(&eng.authorised_by),
         date(eng.starts_ms),
         date(eng.ends_ms),
-        scope.join(", "),
+        parts.join("; "),
         note
     );
 
@@ -395,13 +536,7 @@ Testing was limited to the agreed scope: {}.{}</p></section>",
         o,
         "<section><h2>Executive summary</h2><div class=\"summary\">"
     );
-    for s in [
-        Severity::Critical,
-        Severity::High,
-        Severity::Medium,
-        Severity::Low,
-        Severity::Info,
-    ] {
+    for s in SEVERITIES {
         let _ = write!(
             o,
             "<div class=\"card sev-{}\"><div class=\"n\">{}</div>{}</div>",
@@ -427,8 +562,7 @@ Confirmed: {}, Likely: {}, Potential: {}.</p>",
             .filter(|f| f.finding.epss.is_some_and(|e| e >= EPSS_NOTABLE))
             .count();
         let date = a
-            .epss_info
-            .as_deref()
+            .and_then(|a| a.epss_info.as_deref())
             .and_then(score_date)
             .map(|d| format!(", score date {d}"))
             .unwrap_or_default();
@@ -439,6 +573,19 @@ Confirmed: {}, Likely: {}, Potential: {}.</p>",
             esc(&format!("EPSS scores: FIRST.org{date}"))
         );
     }
+    if ext.is_some() {
+        let _ = write!(o, "<p>{}</p>", external_summary(&ext_open));
+    }
+    let Some(a) = a else {
+        o.push_str(
+            "<p class=\"muted\">No device assessment was run for this engagement.</p></section>",
+        );
+        if let Some(r) = ext {
+            external_section(&mut o, r, &ext_open);
+        }
+        appendix(&mut o, eng, audit);
+        return o;
+    };
     let _ = write!(
         o,
         "<p class=\"muted\">Methodology: the device inventory was last scanned on {}. Checks were run \
@@ -488,7 +635,15 @@ against that inventory by netsec {} between {} and {}. Only checks permitted by 
         &potential,
         "potential",
     );
+    if let Some(r) = ext {
+        external_section(&mut o, r, &ext_open);
+    }
+    appendix(&mut o, eng, audit);
+    o
+}
 
+/// The audit appendix and the footer, closing the document.
+fn appendix(o: &mut String, eng: &Engagement, audit: &[AuditEntry]) {
     let _ = write!(
         o,
         "<section><h2>Appendix: record of authorised activity</h2>\
@@ -516,7 +671,6 @@ against that inventory by netsec {} between {} and {}. Only checks permitted by 
 Page numbers are added when printed.</footer></main></body></html>",
         esc(&eng.client)
     );
-    o
 }
 
 #[cfg(test)]

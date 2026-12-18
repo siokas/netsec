@@ -1,9 +1,13 @@
 use std::net::Ipv4Addr;
 
 use netsec_assess::cvedb::r#match::Confidence;
+use netsec_assess::external::{
+    CHECK_CT, CHECK_DMARC, CHECK_SPF, DomainHostnames, STEP_CT, STEP_EMAIL, STEP_EXPOSURE,
+    StepStatus,
+};
 use netsec_assess::{
-    AssessFinding, Assessment, AuditEntry, Engagement, EngagementState, StoredFinding,
-    render_report,
+    AssessFinding, Assessment, AuditEntry, Engagement, EngagementState, ExternalFinding,
+    ExternalRecord, StepState, StoredFinding, render_report,
 };
 use netsec_proto::v1::Severity;
 use netsec_scan::Ipv4Net;
@@ -77,7 +81,8 @@ fn audit() -> Vec<AuditEntry> {
 fn render(e: &Engagement, a: &Assessment) -> String {
     render_report(
         e,
-        a,
+        Some(a),
+        None,
         &audit(),
         "0.1.0",
         1_796_400_000_000,
@@ -196,7 +201,7 @@ fn escapes_injected_markup() {
     e.authorised_by = "<b>x</b>".into();
     let mut au = audit();
     au[0].sent = "<script>sent</script>".into();
-    let h = render_report(&e, &asm(vec![bad]), &au, "<v>", 0, 0);
+    let h = render_report(&e, Some(&asm(vec![bad])), None, &au, "<v>", 0, 0);
     assert!(!h.contains("<script"), "no raw script tag may appear");
     assert!(!h.contains("<img"));
     assert!(h.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
@@ -213,7 +218,7 @@ fn resolved_findings_are_excluded() {
 
 #[test]
 fn empty_report_renders() {
-    let h = render_report(&eng("X"), &asm(vec![]), &[], "0.1.0", 0, 0);
+    let h = render_report(&eng("X"), Some(&asm(vec![])), None, &[], "0.1.0", 0, 0);
     assert!(h.contains("</html>"));
     assert!(h.contains("No findings in this category."));
     assert!(h.contains("1970-01-01"));
@@ -341,6 +346,237 @@ fn recommended_actions_keep_different_actions_apart_and_escape_them() {
 
 #[test]
 fn no_findings_means_no_recommended_actions() {
-    let h = render_report(&eng("X"), &asm(vec![]), &[], "0.1.0", 0, 0);
+    let h = render_report(&eng("X"), Some(&asm(vec![])), None, &[], "0.1.0", 0, 0);
     assert!(!h.contains("Recommended actions"));
+}
+
+// ---- external posture ----
+
+fn eng_ext() -> Engagement {
+    Engagement {
+        domains: vec!["example.com".into()],
+        public_addresses: vec![Ipv4Addr::new(1, 1, 1, 1)],
+        ..eng("Acme A.E.")
+    }
+}
+
+fn ext_finding(
+    check: &str,
+    target: &str,
+    cond: &str,
+    sev: Severity,
+    state: &str,
+) -> ExternalFinding {
+    ExternalFinding {
+        state: state.into(),
+        first_seen_ms: 1_796_500_000_000,
+        last_seen_ms: 1_796_500_000_000,
+        ..ExternalFinding::raised(
+            check,
+            "example.com",
+            target,
+            cond,
+            sev,
+            format!("{check} {cond} on {target}"),
+            format!("evidence for {target}"),
+            "Publish the record.\nCheck it again after a day.".into(),
+        )
+    }
+}
+
+fn step(name: &str, state: StepState, message: Option<&str>) -> StepStatus {
+    StepStatus {
+        step: name.into(),
+        state,
+        message: message.map(str::to_owned),
+        at_ms: 1_796_500_000_000,
+    }
+}
+
+fn record(findings: Vec<ExternalFinding>, steps: Vec<StepStatus>) -> ExternalRecord {
+    ExternalRecord {
+        engagement_id: "eng-1".into(),
+        started_ms: 1_796_500_000_000,
+        finished_ms: Some(1_796_500_060_000),
+        state: "done".into(),
+        steps,
+        hostnames: vec![],
+        findings,
+    }
+}
+
+fn ok_steps() -> Vec<StepStatus> {
+    vec![
+        step(STEP_EMAIL, StepState::Ok, None),
+        step(STEP_CT, StepState::Ok, None),
+        step(STEP_EXPOSURE, StepState::Ok, None),
+    ]
+}
+
+fn render_ext(e: &Engagement, a: Option<&Assessment>, r: Option<&ExternalRecord>) -> String {
+    render_report(
+        e,
+        a,
+        r,
+        &audit(),
+        "0.1.0",
+        1_796_400_000_000,
+        1_796_600_000_000,
+    )
+}
+
+#[test]
+fn authorisation_lists_domains_and_addresses() {
+    let h = render_ext(&eng_ext(), Some(&asm(vec![])), None);
+    let start = h.find("<h2>Authorisation</h2>").unwrap();
+    let card = &h[start..start + h[start..].find("</section>").unwrap()];
+    assert!(card.contains("private ranges 192.168.1.0/24"), "{card}");
+    assert!(card.contains("domains example.com"), "{card}");
+    assert!(card.contains("public addresses 1.1.1.1"), "{card}");
+    // Ranges only: the parts that are empty are left out.
+    let h = render_ext(&eng("X"), Some(&asm(vec![])), None);
+    let start = h.find("<h2>Authorisation</h2>").unwrap();
+    let card = &h[start..start + h[start..].find("</section>").unwrap()];
+    assert!(
+        card.contains("agreed scope: private ranges 192.168.1.0/24."),
+        "{card}"
+    );
+    assert!(!card.contains("domains") && !card.contains("public addresses"));
+}
+
+#[test]
+fn external_section_only_with_a_record() {
+    let a = asm(vec![]);
+    let h = render_ext(&eng_ext(), Some(&a), None);
+    assert!(!h.contains("External posture"));
+    let r = record(vec![], ok_steps());
+    let h = render_ext(&eng_ext(), Some(&a), Some(&r));
+    let at = h.find("<h2>External posture</h2>").expect("section");
+    assert!(h.find("Potential").unwrap() < at);
+    assert!(at < h.find("Appendix: record of authorised activity").unwrap());
+    assert!(h.contains("Last run: 2026-"));
+}
+
+#[test]
+fn external_sources_and_what_was_sent() {
+    let r = record(
+        vec![],
+        vec![
+            step(STEP_EMAIL, StepState::Ok, None),
+            step(
+                STEP_CT,
+                StepState::Failed,
+                Some("1 of 1 lookups failed; example.com: the request timed out"),
+            ),
+            step(
+                STEP_EXPOSURE,
+                StepState::Skipped,
+                Some("switched off in the daemon's config (external.internetdb = false)"),
+            ),
+        ],
+    );
+    let h = render_ext(&eng_ext(), Some(&asm(vec![])), Some(&r));
+    assert!(h.contains("Email records (DNS)"));
+    assert!(h.contains("Certificate transparency (crt.sh)"));
+    assert!(h.contains("Shodan InternetDB"));
+    assert!(h.contains("<td>OK</td>"));
+    assert!(h.contains("Failed: 1 of 1 lookups failed"));
+    assert!(h.contains("Not run: switched off"));
+    assert!(h.contains("Nothing was sent to the client's systems."));
+    // A cancelled run says so.
+    let mut c = r.clone();
+    c.state = "cancelled".into();
+    let h = render_ext(&eng_ext(), Some(&asm(vec![])), Some(&c));
+    assert!(h.contains(" (cancelled)"));
+}
+
+#[test]
+fn external_findings_have_numbered_steps_and_hostnames() {
+    let mut r = record(
+        vec![ext_finding(
+            CHECK_DMARC,
+            "example.com",
+            "p_none",
+            Severity::Medium,
+            "open",
+        )],
+        ok_steps(),
+    );
+    r.hostnames = vec![DomainHostnames {
+        domain: "example.com".into(),
+        names: vec!["example.com".into(), "www.example.com".into()],
+        truncated: true,
+        updated_ms: 1,
+    }];
+    let h = render_ext(&eng_ext(), Some(&asm(vec![])), Some(&r));
+    let at = h.find("<h2>External posture</h2>").unwrap();
+    let sec = &h[at..];
+    assert!(sec.contains("<ol class=\"steps\">"));
+    assert!(sec.contains("card sev-medium"));
+    assert!(sec.contains("example.com (2 hostnames)"));
+    assert!(sec.contains("example.com, www.example.com"));
+    assert!(sec.contains("List cut at 500 hostnames."));
+}
+
+#[test]
+fn summary_counts_open_external_findings() {
+    let r = record(
+        vec![
+            ext_finding(CHECK_SPF, "example.com", "all_pass", Severity::High, "open"),
+            ext_finding(CHECK_SPF, "example.com", "ptr", Severity::Low, "open"),
+            ext_finding(CHECK_CT, "www.example.com", "expiry", Severity::Low, "open"),
+            ext_finding(
+                CHECK_DMARC,
+                "example.com",
+                "p_none",
+                Severity::Medium,
+                "resolved",
+            ),
+        ],
+        ok_steps(),
+    );
+    let h = render_ext(&eng_ext(), Some(&asm(vec![])), Some(&r));
+    assert!(
+        h.contains("External posture: 3 open finding(s): 1 high, 2 low."),
+        "{h}"
+    );
+    // The resolved one is not shown.
+    assert!(!h.contains("ext.dmarc p_none"));
+    let r = record(vec![], ok_steps());
+    let h = render_ext(&eng_ext(), Some(&asm(vec![])), Some(&r));
+    assert!(h.contains("External posture: no open findings."));
+}
+
+#[test]
+fn hostile_external_text_is_escaped() {
+    let mut r = record(
+        vec![ext_finding(
+            CHECK_CT,
+            "<script>y</script>.example.com",
+            "expiry",
+            Severity::Low,
+            "open",
+        )],
+        vec![step(STEP_EMAIL, StepState::Failed, Some("<b>x</b>"))],
+    );
+    r.hostnames = vec![DomainHostnames {
+        domain: "example.com".into(),
+        names: vec!["<script>x</script>.example.com".into()],
+        truncated: false,
+        updated_ms: 1,
+    }];
+    let h = render_ext(&eng_ext(), Some(&asm(vec![])), Some(&r));
+    assert!(h.contains("&lt;script&gt;"));
+    assert!(!h.contains("<script>x") && !h.contains("<script>y") && !h.contains("<b>x"));
+}
+
+#[test]
+fn report_without_device_assessment() {
+    let r = record(vec![], ok_steps());
+    let h = render_ext(&eng_ext(), None, Some(&r));
+    assert!(h.contains("No device assessment was run for this engagement."));
+    assert!(!h.contains("Confirmed and likely findings"));
+    assert!(!h.contains("Methodology"));
+    assert!(h.contains("<h2>External posture</h2>"));
+    assert!(h.contains("Appendix: record of authorised activity"));
 }

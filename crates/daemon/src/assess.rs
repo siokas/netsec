@@ -1531,11 +1531,13 @@ impl Actor {
         let Some(eng) = self.engs.get(eid) else {
             return error(id, ErrorCode::NotFound, "unknown engagement");
         };
-        let Some(asm) = self.assessments.get(eid) else {
+        let asm = self.assessments.get(eid);
+        let ext = self.external.get(eid);
+        let Some(started) = asm.map(|a| a.started_ms).or(ext.map(|r| r.started_ms)) else {
             return error(
                 id,
                 ErrorCode::NotFound,
-                "no assessment has been run for this engagement",
+                "no assessment or external run has been run for this engagement",
             );
         };
         let mut audit = match netsec_assess::audit::read_all(&self.audit.path) {
@@ -1546,12 +1548,16 @@ impl Actor {
             }
         };
         audit.retain(|e| e.engagement_id == eid);
-        let scanned = self.inventory_scanned_ms(eng, asm.started_ms).await;
+        // Without a device assessment there is no inventory to date: the external run's start.
+        let scanned = match asm {
+            Some(a) => self.inventory_scanned_ms(eng, a.started_ms).await,
+            None => started,
+        };
         let now = (self.seams.now)();
         let version = env!("CARGO_PKG_VERSION");
         let total = audit.len();
         loop {
-            let mut html = render_report(eng, asm, &audit, version, scanned, now);
+            let mut html = render_report(eng, asm, ext, &audit, version, scanned, now);
             let omitted = total - audit.len();
             if omitted > 0 {
                 // The trimmed appendix says so: the audit trail never loses rows silently.
@@ -3960,5 +3966,33 @@ mod tests {
         assert!(fit.hostnames[0].truncated);
         assert_eq!(fit.findings[0].severity, Severity::High);
         assert!(fit.findings.iter().all(|f| f.state == "open"));
+    }
+
+    #[tokio::test]
+    async fn report_for_external_only_engagement() {
+        let mut r = rig();
+        let eid = create_ext(&r, &["example.com"], &[]).await;
+        let req = ClientMessage::GetReport(p::EngagementRef {
+            id: Some(9),
+            engagement_id: eid.clone(),
+        });
+        // Nothing to report before any run.
+        let m = r.handle.call(req.clone()).await;
+        assert_eq!(code(&m), ErrorCode::NotFound);
+        assert!(format!("{m:?}").contains("no assessment or external run"));
+        r.handle.call(start_ext(&eid)).await;
+        ext_done(&mut r.events).await;
+        let ServerMessage::Report(rep) = r.handle.call(req).await else {
+            panic!("expected a report")
+        };
+        assert_eq!(rep.id, Some(9));
+        assert!(rep.html.contains("<h2>External posture</h2>"));
+        assert!(
+            rep.html
+                .contains("No device assessment was run for this engagement.")
+        );
+        assert!(rep.html.contains("domains example.com"));
+        // The run's audit entries are in the appendix.
+        assert!(rep.html.contains("ext.spf"));
     }
 }
