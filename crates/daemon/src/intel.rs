@@ -597,6 +597,14 @@ fn app_label(app: Option<&p::AppRef>) -> String {
     }
 }
 
+/// [`app_label`] for the middle of a sentence.
+fn app_label_lower(app: Option<&p::AppRef>) -> String {
+    match app {
+        Some(a) if !is_unknown(Some(a)) => a.name.clone(),
+        _ => "an unknown app".into(),
+    }
+}
+
 /// Where a match was seen.
 enum Seen<'a> {
     Flow {
@@ -636,9 +644,25 @@ fn alert(
                 Some(h) => format!("{h} ({ip} port {})", flow.remote.port),
                 None => format!("{ip} port {}", flow.remote.port),
             };
+            // Word it by direction: an inbound connection is not the app's doing.
+            let lower = app_label_lower(app);
+            let (title, what) = match flow.direction {
+                p::Direction::Outbound => (
+                    format!("{who} connected to {kind} on the {feed} list"),
+                    format!("{who} connected to {target}."),
+                ),
+                p::Direction::Inbound => (
+                    format!("Connection from {kind} on the {feed} list to {lower}"),
+                    format!("A connection came from {target} to {lower}."),
+                ),
+                p::Direction::Unknown => (
+                    format!("Connection between {lower} and {kind} on the {feed} list"),
+                    format!("{who} had a connection with {target}."),
+                ),
+            };
             (
-                format!("{who} connected to {kind} on the {feed} list"),
-                format!("{who} connected to {target}."),
+                title,
+                what,
                 Some(flow.id),
                 serde_json::json!({
                     "source": "flow",

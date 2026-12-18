@@ -3331,6 +3331,63 @@ mod tests {
     }
 
     #[test]
+    fn intel_alert_title_follows_the_direction() {
+        let mut t = test_hub(p::EnforcementState::Idle, 100);
+        t.hub.on_request(HubReq::SetIntel(intel_matcher()));
+        let mut inbound = flow_view(1, "50.16.16.211");
+        inbound.direction = netsec_core::flow::Direction::Inbound;
+        let mut unknown = flow_view(2, "50.16.16.211");
+        unknown.direction = netsec_core::flow::Direction::Unknown;
+        t.hub
+            .on_delta(delta(vec![inbound, unknown, flow_view(3, "50.16.16.211")]));
+        t.hub.on_attrib(AttribRes {
+            flow_id: 1,
+            app: Some(safari()),
+        });
+        t.hub.on_attrib(AttribRes {
+            flow_id: 2,
+            app: None,
+        });
+        let a = intel_alerts(&t.hub);
+        let inbound = a.iter().find(|f| f.flow_id == Some(1)).unwrap();
+        assert_eq!(
+            inbound.title,
+            "Connection from an address on the Feodo Tracker list to Safari"
+        );
+        assert!(
+            inbound
+                .detail
+                .starts_with("A connection came from 50.16.16.211 port 443 to Safari."),
+            "{}",
+            inbound.detail
+        );
+        let neutral = a.iter().find(|f| f.flow_id == Some(2)).unwrap();
+        assert_eq!(
+            neutral.title,
+            "Connection between an unknown app and an address on the Feodo Tracker list"
+        );
+        // Outbound keeps the brief's wording (another app, so its own alert).
+        t.hub.on_attrib(AttribRes {
+            flow_id: 3,
+            app: Some(p::AppRef {
+                name: "Mail".into(),
+                pid: 43,
+                ..convert::unknown_app()
+            }),
+        });
+        let a = intel_alerts(&t.hub);
+        let out = a.iter().find(|f| f.flow_id == Some(3)).unwrap();
+        assert_eq!(
+            out.title,
+            "Mail connected to an address on the Feodo Tracker list"
+        );
+        assert!(
+            out.detail
+                .starts_with("Mail connected to 50.16.16.211 port 443.")
+        );
+    }
+
+    #[test]
     fn intel_host_from_tls_name_and_dns() {
         let mut t = test_hub(p::EnforcementState::Idle, 100);
         t.hub.on_request(HubReq::SetIntel(intel_matcher()));
