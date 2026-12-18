@@ -18,6 +18,7 @@ pub struct Config {
     pub alerts: AlertsConfig,
     pub scan: ScanSection,
     pub devices: DevicesConfig,
+    pub fingerprint: FingerprintConfig,
     pub dns: DnsConfig,
     pub assess: AssessConfig,
     pub tlsi: TlsiConfig,
@@ -113,6 +114,21 @@ impl Default for DnsConfig {
             state_path: "/usr/local/etc/netsec/resolver.json".into(),
             marker_path: "/usr/local/var/netsec/resolver.marker".into(),
         }
+    }
+}
+
+/// Passive fingerprinting: evidence about devices from traffic the capture
+/// already hears (TCP handshakes, DHCP, LLDP, CDP, SSDP). Nothing is sent.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct FingerprintConfig {
+    /// `false` leaves the analyzer out; devices keep the evidence they have.
+    pub enabled: bool,
+}
+
+impl Default for FingerprintConfig {
+    fn default() -> Self {
+        Self { enabled: true }
     }
 }
 
@@ -591,6 +607,11 @@ mod tests {
         assert_eq!(cfg.devices.connect_timeout_ms, d.connect_timeout_ms);
         assert_eq!(cfg.devices.path, d.path);
         assert!(text.contains("[devices]"));
+        assert!(text.contains("[fingerprint]"));
+        assert_eq!(
+            cfg.fingerprint.enabled,
+            FingerprintConfig::default().enabled
+        );
         let d = DnsConfig::default();
         assert!(text.contains("[dns]"));
         assert_eq!(cfg.dns.allowed, d.allowed);

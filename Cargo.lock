@@ -1625,6 +1625,7 @@ dependencies = [
  "netsec-core",
  "netsec-dns",
  "netsec-enforce-pf",
+ "netsec-fingerprint",
  "netsec-procmap",
  "netsec-proto",
  "netsec-scan",

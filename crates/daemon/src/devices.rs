@@ -15,6 +15,7 @@ use crate::frames::{FRAME_BUDGET, encoded_len};
 use crate::hub::{Event, HubHandle, HubReq};
 use crate::inventory::{self, Inventory};
 use futures::future::BoxFuture;
+use netsec_fingerprint::{Observation, Store};
 use netsec_proto::v1::{self as p, ClientMessage, ErrorCode, ServerMessage, Topic};
 use netsec_scan::job::{self, Env, JobEvent, JobOutcome, JobStatus, Phase, Profile};
 use netsec_scan::target::{Attached, Ipv4Net, TargetError, validate_target};
@@ -28,6 +29,8 @@ use tokio_util::sync::CancellationToken;
 /// While a scan runs, the inventory is written at most this often.
 const SAVE_EVERY: Duration = Duration::from_secs(5);
 const OFF: &str = "scanning is off";
+/// MAC addresses whose passive fingerprint evidence is held in memory.
+const HEARD_MAX: usize = 4096;
 /// Open ports listed per device when a snapshot would not fit in a frame.
 const SNAPSHOT_PORTS_SHORT: usize = 16;
 
@@ -38,6 +41,8 @@ pub enum DevReq {
     },
     /// Cancels any scan, marks it interrupted and saves. Replies when done.
     Shutdown { reply: oneshot::Sender<()> },
+    /// Passive fingerprint evidence heard by the capture.
+    Observed(Vec<Observation>),
 }
 
 #[derive(Clone)]
@@ -64,6 +69,11 @@ impl DevicesHandle {
         }
         rx.await
             .unwrap_or_else(|_| error(id, ErrorCode::Internal, "devices stopped"))
+    }
+
+    /// Hands over passive fingerprint evidence. `false` when the actor is gone.
+    pub async fn observed(&self, batch: Vec<Observation>) -> bool {
+        self.tx.send(DevReq::Observed(batch)).await.is_ok()
     }
 
     pub async fn shutdown(&self) {
@@ -154,6 +164,7 @@ pub fn start_with(
         active: None,
         dirty: false,
         last_save: Instant::now(),
+        heard: Store::new(HEARD_MAX),
     };
     (handle, tokio::spawn(actor.run(rx, acks)))
 }
@@ -186,6 +197,9 @@ struct Actor {
     active: Option<Active>,
     dirty: bool,
     last_save: Instant,
+    /// Passive fingerprint evidence by MAC address, in memory. It reaches
+    /// the inventory only for devices a scan has found.
+    heard: Store,
 }
 
 fn now_ms() -> i64 {
@@ -243,7 +257,7 @@ fn fit_detail(mut reply: p::DeviceReply) -> p::DeviceReply {
 }
 
 /// Shrinks a devices snapshot until it fits in one frame: long port lists are
-/// shortened first, then devices are dropped (logged).
+/// shortened first, then makers are left out, then devices are dropped (logged).
 fn fit_snapshot(mut snap: p::DevicesSnapshot) -> p::DevicesSnapshot {
     let fits = |s: &p::DevicesSnapshot| {
         encoded_len(&ServerMessage::DevicesSnapshot(s.clone())) <= FRAME_BUDGET
@@ -253,6 +267,12 @@ fn fit_snapshot(mut snap: p::DevicesSnapshot) -> p::DevicesSnapshot {
     }
     for d in &mut snap.devices {
         d.open_ports.truncate(SNAPSHOT_PORTS_SHORT);
+    }
+    // The maker goes next: a row without it still identifies its device.
+    if !fits(&snap) {
+        for d in &mut snap.devices {
+            d.vendor = None;
+        }
     }
     let total = snap.devices.len();
     while !fits(&snap) && !snap.devices.is_empty() {
@@ -302,6 +322,7 @@ impl Actor {
                         let _ = reply.send(());
                         break;
                     }
+                    Some(DevReq::Observed(batch)) => self.on_observed(batch),
                     None => {
                         self.shutdown();
                         break;
@@ -354,6 +375,23 @@ impl Actor {
         // --no-scan) must not rewrite the inventory on every exit.
         if self.inv.interrupt_running() || self.dirty {
             self.save();
+        }
+    }
+
+    /// Remembers passive evidence and adds it to the devices the inventory
+    /// already has for that MAC address. A device that was only heard is
+    /// not created.
+    fn on_observed(&mut self, batch: Vec<Observation>) {
+        let now = now_ms();
+        for obs in batch {
+            for (network, device) in self.inv.apply_observation(&obs, now) {
+                self.dirty = true;
+                self.publish(&ServerMessage::DeviceUpdated(p::DeviceUpdated {
+                    network,
+                    device,
+                }));
+            }
+            self.heard.record(obs, now);
         }
     }
 
@@ -624,7 +662,17 @@ impl Actor {
                     return;
                 };
                 match self.inv.apply_host(&key, &h, now_ms()) {
-                    Ok(applied) => {
+                    Ok(mut applied) => {
+                        // What was heard from this MAC before the scan found it.
+                        if let Some(mac) = h.mac.filter(|_| !h.is_self && !h.shared_mac) {
+                            for (obs, seen_ms) in self.heard.get(mac) {
+                                for (network, device) in self.inv.apply_observation(obs, seen_ms) {
+                                    if network == key {
+                                        applied.summary = device;
+                                    }
+                                }
+                            }
+                        }
                         self.dirty = true;
                         self.publish(&ServerMessage::DeviceUpdated(p::DeviceUpdated {
                             network: key,
@@ -841,6 +889,7 @@ mod tests {
             req,
             events: events_tx,
             scan_enabled: false,
+            fingerprint_enabled: false,
         };
         let env: Arc<dyn Env> = Arc::new(env);
         let starter =
@@ -1577,12 +1626,15 @@ mod tests {
                     last_seen_ms: 0,
                     is_self: false,
                     answers_all_ports: true,
+                    vendor: None,
+                    private_mac: true,
                 },
                 names: p::DeviceNames::default(),
                 os_evidence: Vec::new(),
                 ports: (1..=256).map(big_port).collect(),
                 risks: Vec::new(),
                 answers_all_ports: true,
+                fingerprints: Vec::new(),
             },
         };
         assert!(encoded_len(&ServerMessage::Device(reply.clone())) > MAX_FRAME_LEN);
@@ -1615,6 +1667,8 @@ mod tests {
                 last_seen_ms: 2,
                 is_self: false,
                 answers_all_ports: false,
+                vendor: Some("v".repeat(64)),
+                private_mac: false,
             })
             .collect();
         let snap = fit_snapshot(p::DevicesSnapshot {
@@ -1626,7 +1680,8 @@ mod tests {
         assert_eq!(
             snap.devices.len(),
             4096,
-            "short port lists make room for every device"
+            "short port lists and no makers make room for every device"
         );
+        assert!(snap.devices.iter().all(|d| d.vendor.is_none()));
     }
 }

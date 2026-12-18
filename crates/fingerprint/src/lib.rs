@@ -14,7 +14,7 @@ pub mod oui;
 pub mod ssdp;
 pub mod tcp;
 
-pub use observe::{Observation, Slot, Store};
+pub use observe::{Observation, Slot, Store, best_guess, best_name};
 
 /// Longest text kept from the wire, in bytes.
 pub const TEXT_MAX: usize = 256;
@@ -29,6 +29,20 @@ pub fn clean(bytes: &[u8], max: usize) -> String {
         .map(|&b| b as char)
         .collect();
     s.trim().to_string()
+}
+
+/// Reads `aa:bb:cc:dd:ee:ff` (either case).
+pub fn parse_mac(s: &str) -> Option<[u8; 6]> {
+    let mut out = [0u8; 6];
+    let mut parts = s.split(':');
+    for b in &mut out {
+        let p = parts.next()?;
+        if p.len() != 2 || !p.bytes().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+        *b = u8::from_str_radix(p, 16).ok()?;
+    }
+    parts.next().is_none().then_some(out)
 }
 
 /// Lowercase colon-separated hex.
@@ -63,6 +77,25 @@ mod tests {
     fn clean_strips_control_and_caps() {
         assert_eq!(clean(b"  ab\x00\x1b[1mc\xff\r\n", 64), "ab[1mc");
         assert_eq!(clean(b"abcdef", 3), "abc");
+    }
+
+    #[test]
+    fn mac_text_round_trip() {
+        let m = [0x00, 0x1b, 0x54, 0xaa, 0x0b, 0xff];
+        assert_eq!(mac_string(m), "00:1b:54:aa:0b:ff");
+        assert_eq!(parse_mac("00:1b:54:aa:0b:ff"), Some(m));
+        assert_eq!(parse_mac("00:1B:54:AA:0B:FF"), Some(m));
+        for bad in [
+            "",
+            "ip:192.168.1.5",
+            "00:1b:54:aa:0b",
+            "00:1b:54:aa:0b:ff:00",
+            "0:1b:54:aa:0b:ff",
+            "zz:1b:54:aa:0b:ff",
+            "+1:1b:54:aa:0b:ff",
+        ] {
+            assert_eq!(parse_mac(bad), None, "{bad}");
+        }
     }
 
     #[test]

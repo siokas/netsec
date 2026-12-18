@@ -69,6 +69,60 @@ pub struct Observation {
     pub broad: bool,
 }
 
+impl Observation {
+    /// The guess as shown: a broad match reads "probably ...".
+    pub fn label(&self) -> Option<String> {
+        let g = self.guess.as_deref()?;
+        Some(if self.broad {
+            format!("probably {g}")
+        } else {
+            g.to_string()
+        })
+    }
+}
+
+/// How much a slot's guess is trusted, most first. What a device says in a
+/// DHCP request names its system directly; an exact TCP signature is next;
+/// SSDP is what a UPnP library claims; a CDP platform is a model; a broad
+/// TCP rule comes last.
+const GUESS_ORDER: [(Slot, bool); 8] = [
+    (Slot::Dhcp, false),
+    (Slot::TcpSyn, false),
+    (Slot::TcpSynAck, false),
+    (Slot::SsdpServer, false),
+    (Slot::SsdpAgent, false),
+    (Slot::Cdp, false),
+    (Slot::TcpSyn, true),
+    (Slot::TcpSynAck, true),
+];
+
+/// The most trusted guess among `evidence`, as [`Observation::label`] shows it.
+pub fn best_guess<'a>(
+    evidence: impl IntoIterator<Item = &'a Observation> + Clone,
+) -> Option<String> {
+    GUESS_ORDER.iter().find_map(|(slot, broad)| {
+        evidence
+            .clone()
+            .into_iter()
+            .find(|o| o.slot == *slot && o.broad == *broad && o.guess.is_some())
+            .and_then(Observation::label)
+    })
+}
+
+/// The name a device gave: its DHCP host name, else its LLDP system name,
+/// else its CDP device id.
+pub fn best_name<'a>(
+    evidence: impl IntoIterator<Item = &'a Observation> + Clone,
+) -> Option<&'a str> {
+    [Slot::Dhcp, Slot::Lldp, Slot::Cdp].iter().find_map(|slot| {
+        evidence
+            .clone()
+            .into_iter()
+            .find(|o| o.slot == *slot)
+            .and_then(|o| o.name.as_deref())
+    })
+}
+
 struct Entry {
     last_ms: i64,
     slots: Vec<(Observation, i64)>,
@@ -169,6 +223,59 @@ mod tests {
         assert!(s.get([2, 0, 0, 0, 0, 2]).is_empty());
         assert_eq!(s.get([2, 0, 0, 0, 0, 1]).len(), 1);
         assert_eq!(s.get([2, 0, 0, 0, 0, 4]).len(), 1);
+    }
+
+    fn guess(n: u8, slot: Slot, g: &str, broad: bool) -> Observation {
+        Observation {
+            guess: Some(g.into()),
+            broad,
+            ..obs(n, slot, "raw")
+        }
+    }
+
+    #[test]
+    fn best_guess_follows_trust_order() {
+        let tcp_broad = guess(1, Slot::TcpSynAck, "Windows", true);
+        let ssdp = guess(1, Slot::SsdpServer, "Linux 4.4", false);
+        let tcp = guess(1, Slot::TcpSyn, "Linux 3.x or newer, or Android", false);
+        let dhcp = guess(1, Slot::Dhcp, "Android 13", false);
+        let lldp = obs(1, Slot::Lldp, "system \"sw\"");
+        assert_eq!(best_guess([&lldp]), None);
+        assert_eq!(
+            best_guess([&tcp_broad]).as_deref(),
+            Some("probably Windows")
+        );
+        assert_eq!(
+            best_guess([&tcp_broad, &ssdp]).as_deref(),
+            Some("Linux 4.4")
+        );
+        assert_eq!(
+            best_guess([&tcp_broad, &ssdp, &tcp]).as_deref(),
+            Some("Linux 3.x or newer, or Android")
+        );
+        assert_eq!(
+            best_guess([&tcp_broad, &ssdp, &tcp, &dhcp, &lldp]).as_deref(),
+            Some("Android 13")
+        );
+        assert_eq!(best_guess(std::iter::empty::<&Observation>()), None);
+    }
+
+    #[test]
+    fn best_name_prefers_dhcp() {
+        let named = |slot, n: &str| Observation {
+            name: Some(n.into()),
+            ..obs(1, slot, "raw")
+        };
+        let (d, l, c) = (
+            named(Slot::Dhcp, "pc-7"),
+            named(Slot::Lldp, "sw-1"),
+            named(Slot::Cdp, "sw-1.example"),
+        );
+        let unnamed = obs(1, Slot::Dhcp, "raw");
+        assert_eq!(best_name([&c, &l, &d]), Some("pc-7"));
+        assert_eq!(best_name([&c, &l]), Some("sw-1"));
+        assert_eq!(best_name([&c, &unnamed]), Some("sw-1.example"));
+        assert_eq!(best_name([&unnamed]), None);
     }
 
     #[test]

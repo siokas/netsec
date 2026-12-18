@@ -61,6 +61,14 @@ connect_timeout_ms = 1500 # 200..=10000
 # Remembered devices, written by the daemon (root, mode 0600).
 path = "/usr/local/etc/netsec/inventory.json"
 
+[fingerprint]
+# Passive device fingerprinting: the daemon notes what other devices send on
+# their own (TCP handshakes, DHCP requests, LLDP and CDP announcements, SSDP)
+# and adds it to devices a scan has already found. It sends nothing, and a
+# device that was only heard never enters the inventory.
+# false: the analyzer is left out; devices keep the evidence they already have.
+enabled = true
+
 [dns]
 # The local DNS resolver on 127.0.0.1:53. While it is on, macOS sends every
 # DNS query to it (a temporary configd entry that disappears if netsecd

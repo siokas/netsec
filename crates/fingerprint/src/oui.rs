@@ -8,7 +8,7 @@ use std::sync::OnceLock;
 /// Prefix lengths the registry assigns, longest first.
 const BITS: [u8; 3] = [36, 28, 24];
 /// Longest organisation name kept.
-const NAME_MAX: usize = 96;
+const NAME_MAX: usize = 64;
 
 /// A parsed table borrowing its text.
 #[derive(Debug, Default)]

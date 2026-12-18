@@ -1431,6 +1431,7 @@ mod tests {
                 req,
                 events,
                 scan_enabled: false,
+                fingerprint_enabled: false,
             },
             rx,
             ev_rx,

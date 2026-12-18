@@ -146,14 +146,16 @@ impl Engine {
             ..Default::default()
         };
         let scan = cfg.scan.to_core();
+        let mut pipeline = Pipeline::new(flow_cfg, scan);
+        if cfg.fingerprint.enabled {
+            pipeline.register(Box::new(netsec_core::analyzer::FingerprintAnalyzer::new()));
+        }
         {
             let stop = stop.clone();
             threads.push(
                 std::thread::Builder::new()
                     .name("analysis".into())
-                    .spawn(move || {
-                        analysis_loop(Pipeline::new(flow_cfg, scan), ctl_rx, delta_tx, stop)
-                    })?,
+                    .spawn(move || analysis_loop(pipeline, ctl_rx, delta_tx, stop))?,
             );
         }
 
