@@ -1539,6 +1539,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "netsec-intel"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "netsec-procmap"
 version = "0.1.0"
 dependencies = [

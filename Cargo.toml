@@ -17,6 +17,7 @@ netsec-procmap = { path = "crates/procmap" }
 netsec-scan = { path = "crates/scan" }
 netsec-dns = { path = "crates/dns" }
 netsec-assess = { path = "crates/assess" }
+netsec-intel = { path = "crates/intel" }
 # Never with the `test-util` feature outside dev-dependencies.
 netsec-tlsi = { path = "crates/tlsi" }
 
