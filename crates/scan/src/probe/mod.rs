@@ -276,6 +276,23 @@ pub async fn reprobe_exchange(ip: IpAddr, port: u16, request: &[u8]) -> Vec<u8> 
     exchange(ip, port, request).await
 }
 
+/// As [`reprobe_exchange`], over TLS: handshake as in the Devices scan (certificate not
+/// validated, no SNI), then `request`. Connect, handshake and exchange share one deadline.
+pub async fn reprobe_exchange_tls(ip: IpAddr, port: u16, request: &[u8]) -> Vec<u8> {
+    let end = Instant::now() + PROBE_DEADLINE;
+    let left = || end.saturating_duration_since(Instant::now());
+    let Some(s) = connect(ip, port, left()).await else {
+        return Vec::new();
+    };
+    let Some((_, mut stream)) = tls::probe(s, None, end).await else {
+        return Vec::new();
+    };
+    if !matches!(timeout(left(), stream.write_all(request)).await, Ok(Ok(()))) {
+        return Vec::new();
+    }
+    read_until(&mut stream, MAX_READ, left(), Some(IDLE)).await
+}
+
 /// Read-only re-probe: connect, send nothing, read the server-first banner (same deadlines
 /// and caps as [`inspect_port`]). Empty on any failure.
 pub async fn reprobe_banner(ip: IpAddr, port: u16) -> Vec<u8> {
@@ -765,5 +782,33 @@ mod tests {
             "{:?}",
             t.elapsed()
         );
+    }
+
+    #[tokio::test]
+    async fn reprobe_exchange_tls_sends_the_request_inside_tls() {
+        let (port, mut rx) = tls_web_server(false).await;
+        let got = reprobe_exchange_tls(LO, port, b"GET /x HTTP/1.1\r\nHost: h\r\n\r\n").await;
+        assert!(
+            got.starts_with(b"HTTP/1.1 "),
+            "{:?}",
+            String::from_utf8_lossy(&got)
+        );
+        let req = rx.recv().await.unwrap();
+        assert!(req.starts_with(b"GET /x HTTP/1.1\r\n"));
+    }
+
+    #[tokio::test]
+    async fn reprobe_exchange_tls_is_empty_on_a_closed_or_plain_port() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        drop(l);
+        assert!(reprobe_exchange_tls(LO, port, b"x").await.is_empty());
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            let _ = s.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
+        });
+        assert!(reprobe_exchange_tls(LO, port, b"x").await.is_empty());
     }
 }

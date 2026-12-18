@@ -95,6 +95,9 @@ public struct IntrusiveCheck: Sendable, Hashable, Identifiable {
                        sends: "One plain HTTP GET / (no body, no credentials).", lockoutRisk: false),
         IntrusiveCheck(id: "verify.banner", title: "Confirm service version from the banner",
                        sends: "Nothing after connecting; reads the server’s greeting banner.", lockoutRisk: false),
+        IntrusiveCheck(id: "nuclei.http", title: "Check web interfaces with Nuclei templates",
+                       sends: "Plain HTTP GET requests to fixed paths from the bundled Nuclei templates (no body, no credentials).",
+                       lockoutRisk: false),
     ]
 }
 

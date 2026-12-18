@@ -38,7 +38,7 @@ use netsec_assess::cvedb::nvd::{self, UpdateProgress, UpdateSummary};
 use netsec_assess::cvedb::{Counts, CveStore, epss};
 use netsec_assess::{
     AssessError, Assessment, Assessments, AuditLog, Check, Connector, Engagement, EngagementState,
-    Engagements, NetworkContext, RunProgress, builtin_checks, render_report,
+    Engagements, NetworkContext, RunProgress, builtin_checks_with, render_report,
     run_assessment_detailed,
 };
 use netsec_proto::v1::{self as p, ClientMessage, DeviceDetail, ErrorCode, ServerMessage, Topic};
@@ -247,7 +247,8 @@ pub fn start_with(
         assessments,
         hub,
         seams,
-        checks: builtin_checks(),
+        checks: builtin_checks_with(cfg.nuclei_max_requests_per_port),
+        nuclei_max_requests: cfg.nuclei_max_requests_per_port,
         jobs_tx,
         run: None,
         upd: None,
@@ -293,6 +294,16 @@ impl Connector for PacedConnector {
         Box::pin(async move {
             tokio::time::sleep_until(at).await;
             tokio::time::timeout(self.timeout, self.inner.get(ip, port, path))
+                .await
+                .unwrap_or_default()
+        })
+    }
+
+    fn get_tls<'a>(&'a self, ip: IpAddr, port: u16, path: &'a str) -> BoxFuture<'a, Vec<u8>> {
+        let at = self.slot();
+        Box::pin(async move {
+            tokio::time::sleep_until(at).await;
+            tokio::time::timeout(self.timeout, self.inner.get_tls(ip, port, path))
                 .await
                 .unwrap_or_default()
         })
@@ -506,6 +517,7 @@ struct RunInput {
     inv_key: String,
     existing: Option<Assessment>,
     cve_path: PathBuf,
+    nuclei_max_requests: usize,
     audit: AuditLog,
     env: Arc<dyn Env>,
     connector: Arc<dyn Connector>,
@@ -526,7 +538,7 @@ async fn run_job(i: RunInput) -> RunOutcome {
             };
         }
     };
-    let checks = builtin_checks();
+    let checks = builtin_checks_with(i.nuclei_max_requests);
     let changed = Arc::new(AtomicBool::new(false));
     let watch = watch_network(
         Arc::clone(&i.env),
@@ -586,6 +598,8 @@ struct Actor {
     hub: HubHandle,
     seams: Seams,
     checks: Vec<Box<dyn Check>>,
+    /// `assess.nuclei_max_requests_per_port`, handed to each run.
+    nuclei_max_requests: usize,
     jobs_tx: mpsc::UnboundedSender<JobMsg>,
     run: Option<RunJob>,
     upd: Option<UpdateJob>,
@@ -1404,6 +1418,7 @@ impl Actor {
             inv_key: key,
             existing: self.assessments.get(&eng.id).cloned(),
             cve_path: self.cve_path.clone(),
+            nuclei_max_requests: self.nuclei_max_requests,
             audit: self.audit.clone(),
             env: Arc::clone(&self.seams.env),
             connector: Arc::clone(&self.seams.connector),
@@ -1712,6 +1727,10 @@ mod tests {
                 }
                 b"HTTP/1.1 200 OK\r\nServer: Apache/2.4.49 (Unix)\r\n\r\nhi".to_vec()
             })
+        }
+
+        fn get_tls<'a>(&'a self, ip: IpAddr, port: u16, path: &'a str) -> BoxFuture<'a, Vec<u8>> {
+            self.get(ip, port, path)
         }
 
         fn banner<'a>(&'a self, ip: IpAddr, port: u16) -> BoxFuture<'a, Vec<u8>> {
@@ -2495,6 +2514,16 @@ mod tests {
             );
         }
         let eid = create(&r, "192.168.77.0/24", &[]).await;
+        // The Nuclei check and its family are known.
+        let m = r
+            .handle
+            .call(ClientMessage::SetIntrusive(p::SetIntrusive {
+                id: None,
+                engagement_id: eid.clone(),
+                checks: vec!["nuclei".into(), "nuclei.http".into()],
+            }))
+            .await;
+        assert!(matches!(m, ServerMessage::Engagements(_)));
         // Unknown check ids are refused.
         let m = r
             .handle

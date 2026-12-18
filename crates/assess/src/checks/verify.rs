@@ -335,6 +335,7 @@ mod tests {
             now_ms: 9,
             audit: &audit,
             engagement_id: "e1",
+            cancel: Default::default(),
         };
         let f = c.run(&ctx).await;
         let a = read_all(&path).unwrap();

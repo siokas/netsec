@@ -150,6 +150,7 @@ mod tests {
             now_ms: 5,
             audit: &audit,
             engagement_id: "e1",
+            cancel: Default::default(),
         };
         let c = CredExposure;
         let applies = c.applies(&d, &p);

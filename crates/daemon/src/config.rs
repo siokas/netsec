@@ -195,6 +195,8 @@ pub struct AssessConfig {
     /// Kept for the configuration surface; checks run one probe at a time.
     pub max_in_flight: usize,
     pub connect_timeout_ms: u64,
+    /// Most requests `nuclei.http` sends to one web port in a run.
+    pub nuclei_max_requests_per_port: usize,
     /// Optional; raises the NVD update rate. Empty means none.
     pub nvd_api_key: String,
 }
@@ -210,6 +212,7 @@ impl Default for AssessConfig {
             rate_per_sec: 20,
             max_in_flight: 64,
             connect_timeout_ms: 3000,
+            nuclei_max_requests_per_port: 200,
             nvd_api_key: String::new(),
         }
     }
@@ -226,6 +229,10 @@ impl std::fmt::Debug for AssessConfig {
             .field("rate_per_sec", &self.rate_per_sec)
             .field("max_in_flight", &self.max_in_flight)
             .field("connect_timeout_ms", &self.connect_timeout_ms)
+            .field(
+                "nuclei_max_requests_per_port",
+                &self.nuclei_max_requests_per_port,
+            )
             .field(
                 "nvd_api_key",
                 &if self.nvd_api_key.is_empty() {
@@ -522,6 +529,10 @@ impl Config {
             "assess.connect_timeout_ms must be 200..=10000"
         );
         anyhow::ensure!(
+            (1..=2000).contains(&a.nuclei_max_requests_per_port),
+            "assess.nuclei_max_requests_per_port must be 1..=2000"
+        );
+        anyhow::ensure!(
             a.nvd_api_key.len() <= 128 && a.nvd_api_key.chars().all(|c| c.is_ascii_graphic()),
             "assess.nvd_api_key must be at most 128 printable characters"
         );
@@ -685,6 +696,7 @@ mod tests {
         assert_eq!(a.rate_per_sec, 20);
         assert_eq!(a.max_in_flight, 64);
         assert_eq!(a.connect_timeout_ms, 3000);
+        assert_eq!(a.nuclei_max_requests_per_port, 200);
         assert_eq!(
             a.engagements_path,
             PathBuf::from("/usr/local/etc/netsec/engagements.json")
@@ -706,6 +718,8 @@ mod tests {
             "max_in_flight = 257",
             "connect_timeout_ms = 199",
             "connect_timeout_ms = 10001",
+            "nuclei_max_requests_per_port = 0",
+            "nuclei_max_requests_per_port = 2001",
             "nvd_api_key = \"has space\"",
         ] {
             let cfg: Config = toml::from_str(&format!("[assess]\n{bad}")).unwrap();
