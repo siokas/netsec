@@ -433,6 +433,7 @@ mod tests {
             proc: None,
             ifname: None,
             src_mac: Some([2, 0, 0, 0, 0, 9]),
+            net_bytes: &[],
             net: Net::Ip {
                 src: IpAddr::from(src),
                 dst: IpAddr::from(dst),
@@ -453,6 +454,7 @@ mod tests {
         names: NameCache,
         dns: Vec<super::super::DnsRecord>,
         findings: Vec<Finding>,
+        observations: Vec<crate::analyzer::Observation>,
         local: HashSet<IpAddr>,
     }
 
@@ -462,6 +464,7 @@ mod tests {
                 names: NameCache::new(16),
                 dns: Vec::new(),
                 findings: Vec::new(),
+                observations: Vec::new(),
                 local: [IpAddr::from([192, 168, 1, 20])].into_iter().collect(),
             }
         }
@@ -471,6 +474,7 @@ mod tests {
                 names: &mut self.names,
                 dns: &mut self.dns,
                 findings: &mut self.findings,
+                observations: &mut self.observations,
                 local_addrs: &self.local,
             };
             d.on_packet(&mut ctx, p, None, false);
@@ -481,6 +485,7 @@ mod tests {
                 names: &mut self.names,
                 dns: &mut self.dns,
                 findings: &mut self.findings,
+                observations: &mut self.observations,
                 local_addrs: &self.local,
             };
             d.on_tick(&mut ctx);
@@ -594,6 +599,7 @@ mod tests {
                 proc: None,
                 ifname: None,
                 src_mac: None,
+                net_bytes: &[],
                 net: Net::Arp(ArpInfo {
                     op: 1,
                     sender_mac: [2, 0, 0, 0, 0, 7],

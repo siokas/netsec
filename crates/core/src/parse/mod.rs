@@ -7,4 +7,5 @@ pub mod link;
 pub mod packet;
 pub mod tls;
 
+pub use link::DiscoveryProto;
 pub use packet::{ArpInfo, L4, Net, ParseError, ParsedPacket, TcpFlags, parse_packet};

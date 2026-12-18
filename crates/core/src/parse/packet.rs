@@ -1,6 +1,6 @@
 //! L2–L4 parsing into a borrowed [`ParsedPacket`].
 
-use super::link::{self, dlt};
+use super::link::{self, DiscoveryProto, dlt};
 use crate::source::{LinkType, PacketDir, PacketMeta, ProcHint};
 use etherparse::{EtherType, LaxNetSlice, LaxSlicedPacket, LinkSlice, TransportSlice};
 use std::net::{IpAddr, Ipv4Addr};
@@ -39,6 +39,8 @@ pub enum Net {
         len: u32,
     },
     Arp(ArpInfo),
+    /// An LLDP or CDP frame; its payload is [`ParsedPacket::net_bytes`].
+    Discovery(DiscoveryProto),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +74,9 @@ pub struct ParsedPacket<'a> {
     /// Interface name from PKTAP, if present.
     pub ifname: Option<&'a [u8]>,
     pub src_mac: Option<[u8; 6]>,
+    /// The packet from its network header on: the IP header and everything
+    /// after it, or the payload of a discovery frame. Empty for ARP.
+    pub net_bytes: &'a [u8],
     pub net: Net,
     pub l4: L4<'a>,
 }
@@ -95,6 +100,7 @@ pub fn parse_packet<'a>(meta: &PacketMeta, data: &'a [u8]) -> Result<ParsedPacke
         proc: None,
         ifname: None,
         src_mac: None,
+        net_bytes: &[],
         net: Net::Ip {
             src: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             dst: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
@@ -116,7 +122,15 @@ pub fn parse_packet<'a>(meta: &PacketMeta, data: &'a [u8]) -> Result<ParsedPacke
         }
     };
     let sliced = match dlt {
-        dlt::EN10MB => LaxSlicedPacket::from_ethernet(frame).map_err(|_| ParseError::Link)?,
+        dlt::EN10MB => {
+            if let Some((proto, src, payload)) = link::discovery(frame) {
+                out.src_mac = Some(src);
+                out.net = Net::Discovery(proto);
+                out.net_bytes = payload;
+                return Ok(out);
+            }
+            LaxSlicedPacket::from_ethernet(frame).map_err(|_| ParseError::Link)?
+        }
         dlt::NULL => from_ip(link::strip_null(frame, false).ok_or(ParseError::NotIp)?)?,
         dlt::LOOP => from_ip(link::strip_null(frame, true).ok_or(ParseError::NotIp)?)?,
         dlt::RAW | dlt::RAW_ALT | dlt::LINKTYPE_RAW => from_ip(frame)?,
@@ -128,6 +142,7 @@ pub fn parse_packet<'a>(meta: &PacketMeta, data: &'a [u8]) -> Result<ParsedPacke
     match sliced.net {
         Some(LaxNetSlice::Ipv4(v4)) => {
             let h = v4.header();
+            out.net_bytes = tail_from(frame, h.slice());
             out.net = Net::Ip {
                 src: h.source_addr().into(),
                 dst: h.destination_addr().into(),
@@ -137,6 +152,7 @@ pub fn parse_packet<'a>(meta: &PacketMeta, data: &'a [u8]) -> Result<ParsedPacke
         }
         Some(LaxNetSlice::Ipv6(v6)) => {
             let h = v6.header();
+            out.net_bytes = tail_from(frame, h.slice());
             out.net = Net::Ip {
                 src: h.source_addr().into(),
                 dst: h.destination_addr().into(),
@@ -207,6 +223,15 @@ pub fn parse_packet<'a>(meta: &PacketMeta, data: &'a [u8]) -> Result<ParsedPacke
     Ok(out)
 }
 
+/// `frame` from the start of `inner`, which is a slice of it. Empty when
+/// `inner` lies elsewhere.
+fn tail_from<'a>(frame: &'a [u8], inner: &[u8]) -> &'a [u8] {
+    (inner.as_ptr() as usize)
+        .checked_sub(frame.as_ptr() as usize)
+        .and_then(|off| frame.get(off..))
+        .unwrap_or(&[])
+}
+
 fn from_ip(data: &[u8]) -> Result<LaxSlicedPacket<'_>, ParseError> {
     LaxSlicedPacket::from_ip(data).map_err(|_| ParseError::Net)
 }
@@ -258,6 +283,58 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn net_bytes_starts_at_ip_header() {
+        let b = PacketBuilder::ethernet2([1, 2, 3, 4, 5, 6], [6, 5, 4, 3, 2, 1])
+            .ipv4([10, 0, 0, 1], [10, 0, 0, 2], 64)
+            .tcp(50000, 443, 7, 1024)
+            .syn();
+        let mut buf = Vec::new();
+        b.write(&mut buf, b"hi").unwrap();
+        let p = parse_packet(&meta(LinkType::Ethernet), &buf).unwrap();
+        assert_eq!(p.net_bytes, &buf[14..]);
+        assert_eq!(p.net_bytes[0], 0x45);
+
+        let b = PacketBuilder::ethernet2([1, 2, 3, 4, 5, 6], [6, 5, 4, 3, 2, 1])
+            .single_vlan(5.try_into().unwrap())
+            .ipv4([10, 0, 0, 1], [10, 0, 0, 2], 64)
+            .udp(1, 2);
+        let mut tagged = Vec::new();
+        b.write(&mut tagged, b"x").unwrap();
+        let p = parse_packet(&meta(LinkType::Ethernet), &tagged).unwrap();
+        assert_eq!(p.net_bytes, &tagged[18..]);
+
+        let b = PacketBuilder::ipv6([1; 16], [2; 16], 64).udp(1, 2);
+        let mut raw = Vec::new();
+        b.write(&mut raw, b"x").unwrap();
+        let p = parse_packet(&meta(LinkType::Raw), &raw).unwrap();
+        assert_eq!(p.net_bytes, &raw[..]);
+    }
+
+    #[test]
+    fn lldp_and_cdp_frames_parse_as_discovery() {
+        let mut lldp = vec![0x01, 0x80, 0xc2, 0, 0, 0x0e, 2, 0, 0, 0, 0, 7, 0x88, 0xcc];
+        lldp.extend_from_slice(&[0x0a, 0x02, b's', b'w', 0, 0]);
+        let p = parse_packet(&meta(LinkType::Ethernet), &lldp).unwrap();
+        assert_eq!(p.net, Net::Discovery(DiscoveryProto::Lldp));
+        assert_eq!(p.src_mac, Some([2, 0, 0, 0, 0, 7]));
+        assert_eq!(p.net_bytes, &lldp[14..]);
+        assert_eq!(p.l4, L4::None);
+
+        let mut cdp = vec![
+            0x01, 0x00, 0x0c, 0xcc, 0xcc, 0xcc, 2, 0, 0, 0, 0, 8, 0x00, 0x0c,
+        ];
+        cdp.extend_from_slice(&[0xaa, 0xaa, 0x03, 0x00, 0x00, 0x0c, 0x20, 0x00, 2, 180, 0, 0]);
+        let p = parse_packet(&meta(LinkType::Ethernet), &cdp).unwrap();
+        assert_eq!(p.net, Net::Discovery(DiscoveryProto::Cdp));
+        assert_eq!(p.net_bytes, &[2, 180, 0, 0]);
+
+        // Any other non-IP frame is still "not IP".
+        let mut other = lldp.clone();
+        other[12..14].copy_from_slice(&[0x88, 0x8e]);
+        assert!(parse_packet(&meta(LinkType::Ethernet), &other).is_err());
     }
 
     #[test]

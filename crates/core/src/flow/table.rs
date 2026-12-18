@@ -449,6 +449,7 @@ mod tests {
             proc: None,
             ifname: None,
             src_mac: None,
+            net_bytes: &[],
             net: Net::Ip {
                 src: src.parse().unwrap(),
                 dst: dst.parse().unwrap(),

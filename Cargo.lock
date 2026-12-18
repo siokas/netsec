@@ -1502,6 +1502,7 @@ dependencies = [
  "etherparse",
  "hickory-proto",
  "lru",
+ "netsec-fingerprint",
  "nom 8.0.0",
  "pcap-file",
  "proptest",
