@@ -11,7 +11,7 @@ use crate::{
     Feed, Indicator, IndicatorKind, MAX_DECOMPRESSED, MAX_INDICATORS, MAX_THREAT, MAX_VALUE,
 };
 use std::collections::HashSet;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 /// Why a feed's file was not accepted. The text names the feed and never
 /// carries a URL.
@@ -225,64 +225,127 @@ pub fn clean_text(s: &str) -> String {
         .to_string()
 }
 
+/// Not a public IPv4 address: private, loopback, link-local, carrier-grade
+/// NAT and the other special-purpose ranges.
+fn local_v4(a: Ipv4Addr) -> bool {
+    let [o0, o1, o2, _] = a.octets();
+    a.is_private()
+        || a.is_loopback()
+        || a.is_link_local()
+        || a.is_broadcast()
+        || a.is_multicast()
+        || o0 == 0 // 0.0.0.0/8, "this network"
+        || (o0 == 100 && (o1 & 0xc0) == 64) // 100.64.0.0/10, carrier-grade NAT
+        || (o0 == 192 && o1 == 0 && o2 == 0) // 192.0.0.0/24, IETF protocol assignments
+        || (o0 == 198 && (o1 & 0xfe) == 18) // 198.18.0.0/15, benchmarking
+        || o0 >= 240 // 240.0.0.0/4, reserved (and broadcast)
+}
+
 /// A public address: private, loopback, link-local, unspecified (and the
 /// like) are dropped so a poisoned list cannot flag the local network.
+/// NAT64 (64:ff9b::/96) and 6to4 (2002::/16) addresses count only when the
+/// IPv4 address inside them is public.
 pub fn public_ip(ip: IpAddr) -> Option<IpAddr> {
     let ip = match ip {
         IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
         v4 => v4,
     };
     let local = match ip {
-        IpAddr::V4(a) => {
-            a.is_private()
-                || a.is_loopback()
-                || a.is_link_local()
-                || a.is_unspecified()
-                || a.is_broadcast()
-                || a.is_multicast()
-                // 100.64.0.0/10, carrier-grade NAT.
-                || (a.octets()[0] == 100 && (a.octets()[1] & 0xc0) == 64)
-        }
+        IpAddr::V4(a) => local_v4(a),
         IpAddr::V6(a) => {
-            let s = a.segments()[0];
+            let s = a.segments();
+            let embedded =
+                |hi: u16, lo: u16| local_v4(Ipv4Addr::from((u32::from(hi) << 16) | u32::from(lo)));
             a.is_loopback()
                 || a.is_unspecified()
                 || a.is_multicast()
-                || (s & 0xfe00) == 0xfc00 // unique local fc00::/7
-                || (s & 0xffc0) == 0xfe80 // link-local fe80::/10
+                || (s[0] & 0xfe00) == 0xfc00 // unique local fc00::/7
+                || (s[0] & 0xffc0) == 0xfe80 // link-local fe80::/10
+                || (s[0] & 0xffc0) == 0xfec0 // site-local fec0::/10
+                || (s[0] == 0x2001 && s[1] == 0x0db8) // documentation 2001:db8::/32
+                || (s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] && embedded(s[6], s[7])) // NAT64
+                || (s[0] == 0x2002 && embedded(s[1], s[2])) // 6to4
         }
     };
     (!local).then_some(ip)
 }
 
+/// Names that only mean something on a local network.
+const LOCAL_SUFFIXES: [&str; 8] = [
+    "localhost",
+    "local",
+    "home.arpa",
+    "internal",
+    "lan",
+    "intranet",
+    "corp",
+    "home",
+];
+
 /// A DNS name: lower-cased, trailing dot removed, letters, digits, `-`, `_`
-/// and `.` only, no empty label.
+/// and `.` only. At least two labels, none empty, the last not all digits
+/// (so no address), and not a local-network name (`localhost`, `*.local`,
+/// `*.home.arpa` and the like), so a poisoned list cannot flag the LAN.
 pub fn normal_host(h: &str) -> Option<String> {
     let h = h.trim().trim_end_matches('.').to_ascii_lowercase();
-    let ok = !h.is_empty()
-        && h.len() <= MAX_VALUE
-        && h != "localhost"
-        && h.split('.').all(|l| {
+    let labels: Vec<&str> = h.split('.').collect();
+    let local = LOCAL_SUFFIXES
+        .iter()
+        .any(|s| h == *s || h.strip_suffix(s).is_some_and(|p| p.ends_with('.')));
+    let ok = h.len() <= MAX_VALUE
+        && labels.len() >= 2
+        && labels.iter().all(|l| {
             !l.is_empty()
                 && l.len() <= 63
                 && l.bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        });
+        })
+        && !labels
+            .last()
+            .is_some_and(|l| l.bytes().all(|b| b.is_ascii_digit()))
+        && !local;
     ok.then_some(h)
 }
 
-/// The host of a URL (`scheme://[user@]host[:port]/...`), as an address or a name.
-fn url_host(url: &str) -> Option<(IndicatorKind, String)> {
+/// The host part of a URL, before any filtering.
+#[derive(Debug, PartialEq, Eq)]
+enum UrlHost<'a> {
+    Ip(IpAddr),
+    Name(&'a str),
+}
+
+/// The host of a URL (`scheme://[user@]host[:port]/...`). An IPv6 literal
+/// must be bracketed (`[2001:db8::1]:8080`); an unbracketed one is refused.
+fn url_authority(url: &str) -> Option<UrlHost<'_>> {
     let rest = url.trim();
     let rest = rest.split_once("://").map_or(rest, |(_, r)| r);
     let authority = rest.split(['/', '?', '#']).next()?;
     let hostport = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    let host = if let Some(v6) = hostport.strip_prefix('[') {
-        v6.split_once(']')?.0
-    } else {
-        hostport.split(':').next()?
+    if let Some(v6) = hostport.strip_prefix('[') {
+        let (addr, after) = v6.split_once(']')?;
+        if !(after.is_empty() || after.starts_with(':')) {
+            return None;
+        }
+        return addr.parse::<Ipv6Addr>().ok().map(|a| UrlHost::Ip(a.into()));
+    }
+    let host = match hostport.split_once(':') {
+        // More than one colon: an IPv6 address without brackets.
+        Some((_, port)) if port.contains(':') => return None,
+        Some((h, _)) => h,
+        None => hostport,
     };
-    host_or_ip(host)
+    Some(match host.parse::<IpAddr>() {
+        Ok(ip) => UrlHost::Ip(ip),
+        Err(_) => UrlHost::Name(host),
+    })
+}
+
+/// The host of a URL as an indicator: an address (public only) or a name.
+fn url_host(url: &str) -> Option<(IndicatorKind, String)> {
+    match url_authority(url)? {
+        UrlHost::Ip(ip) => public_ip(ip).map(|ip| (IndicatorKind::Ip, ip.to_string())),
+        UrlHost::Name(h) => host_or_ip(h),
+    }
 }
 
 /// An IP literal becomes an `Ip` indicator (public only), anything else a `Host`.
@@ -381,7 +444,8 @@ pub fn parse_threatfox(text: &str) -> Result<Vec<Indicator>, ParseError> {
         let value = cols.get(row, "ioc_value").unwrap_or("");
         let parsed = match cols.get(row, "ioc_type").map(str::trim) {
             Some("ip:port") => ip_port(value).map(|v| (IndicatorKind::IpPort, v)),
-            Some("domain") => normal_host(value).map(|h| (IndicatorKind::Host, h)),
+            // An address listed as a domain goes through the address filter.
+            Some("domain") => host_or_ip(value),
             Some("url") => url_host(value),
             _ => None,
         };
@@ -593,6 +657,132 @@ mod tests {
             public_ip("::ffff:8.8.8.8".parse().unwrap()),
             Some("8.8.8.8".parse().unwrap())
         );
+    }
+
+    #[test]
+    fn lan_names_are_not_hosts() {
+        for bad in [
+            "example",
+            "a..b",
+            ".a.example",
+            "foo.123",
+            "1.2.3.4",
+            "999.1.1.1",
+            "localhost",
+            "printer.localhost",
+            "nas.local",
+            "router.home.arpa",
+            "home.arpa",
+            "db.internal",
+            "pc.lan",
+            "wiki.intranet",
+            "mail.corp",
+            "tv.home",
+            "TV.Home.",
+        ] {
+            assert_eq!(normal_host(bad), None, "{bad}");
+        }
+        for good in [
+            "evil.example",
+            "a.b.example.com",
+            "x1.example",
+            "local.example",
+            "lan.example.net",
+            "home.example",
+        ] {
+            assert_eq!(normal_host(good).as_deref(), Some(good), "{good}");
+        }
+    }
+
+    #[test]
+    fn threatfox_domain_that_is_an_address_goes_through_the_address_path() {
+        let text = "ioc_value,ioc_type\n8.8.8.8,domain\n10.0.0.1,domain\nnas.local,domain\n2001:4860::8888,domain\n";
+        let v = parse_threatfox(text).unwrap();
+        let got: Vec<(IndicatorKind, &str)> =
+            v.iter().map(|i| (i.kind, i.value.as_str())).collect();
+        assert_eq!(
+            got,
+            [
+                (IndicatorKind::Ip, "8.8.8.8"),
+                (IndicatorKind::Ip, "2001:4860::8888"),
+            ]
+        );
+    }
+
+    #[test]
+    fn url_hosts_and_ipv6_literals() {
+        assert_eq!(
+            url_authority("http://[2001:db8::1]:8080/x"),
+            Some(UrlHost::Ip("2001:db8::1".parse().unwrap()))
+        );
+        assert_eq!(
+            url_host("http://[2001:4860::1]:8080/x"),
+            Some((IndicatorKind::Ip, "2001:4860::1".into()))
+        );
+        assert_eq!(
+            url_host("http://[2001:4860::1]/x"),
+            Some((IndicatorKind::Ip, "2001:4860::1".into()))
+        );
+        // Unbracketed IPv6 is not a URL host: rejected, not cut to "2001".
+        assert_eq!(url_authority("http://2001:4860::1/x"), None);
+        assert_eq!(url_host("http://2001:4860::1/x"), None);
+        // A bracketed value must be an IPv6 address, followed by a port or nothing.
+        assert_eq!(url_host("http://[evil.example]/x"), None);
+        assert_eq!(url_host("http://[2001:4860::1]junk/x"), None);
+        // Addresses use the public filter, never become hosts.
+        assert_eq!(url_host("http://10.0.0.5:8080/x"), None);
+        assert_eq!(url_host("http://[fd00::1]/x"), None);
+        assert_eq!(
+            url_host("http://8.8.8.8:80/x"),
+            Some((IndicatorKind::Ip, "8.8.8.8".into()))
+        );
+        // LAN names from a URL are dropped too.
+        assert_eq!(url_host("http://nas.local/x"), None);
+        assert_eq!(url_host("http://intranet/x"), None);
+        assert_eq!(
+            url_host("https://user@Evil.Example:443/x"),
+            Some((IndicatorKind::Host, "evil.example".into()))
+        );
+    }
+
+    #[test]
+    fn special_purpose_addresses_are_not_public() {
+        for local in [
+            "0.1.2.3",
+            "100.127.255.254",
+            "192.0.0.8",
+            "198.18.0.1",
+            "198.19.255.255",
+            "240.0.0.1",
+            "255.255.255.255",
+            "224.0.0.251",
+            "239.255.255.250",
+            "fec0::1",
+            "fc00::1",
+            "fe80::1",
+            "ff02::fb",
+            "2001:db8::1",
+            "2001:db8:ffff::1",
+            "64:ff9b::10.0.0.1",
+            "64:ff9b::7f00:1",
+            "2002:c0a8:0101::1",
+            "2002:0a00:0001::",
+        ] {
+            assert_eq!(public_ip(local.parse().unwrap()), None, "{local}");
+        }
+        for public in [
+            "8.8.8.8",
+            "100.128.0.1",
+            "198.20.0.1",
+            "192.0.1.1",
+            "2001:4860::8888",
+            "2001:db9::1",
+            "64:ff9b::808:808",
+            "2002:0808:0808::1",
+        ] {
+            let ip: IpAddr = public.parse().unwrap();
+            assert_eq!(public_ip(ip), Some(ip), "{public}");
+        }
     }
 
     #[test]
