@@ -1467,6 +1467,7 @@ version = "0.1.0"
 dependencies = [
  "flate2",
  "futures",
+ "hickory-proto",
  "netsec-proto",
  "netsec-scan",
  "regex",

@@ -7,6 +7,7 @@ pub mod checks;
 pub mod cvedb;
 pub mod engagement;
 pub mod error;
+pub mod external;
 pub mod gate;
 pub mod nuclei;
 pub mod recog;
