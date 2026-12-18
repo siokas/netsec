@@ -356,7 +356,8 @@ struct FindingRow: View {
                 Text(finding.title)
                     .fontWeight(finding.isAcknowledged ? .regular : .semibold)
                     .foregroundStyle(finding.isAcknowledged ? .secondary : .primary)
-                HStack(spacing: 8) {
+                // Each item stays whole; when the line is too narrow, whole items move to the next line.
+                WrappingRow(spacing: 8, lineSpacing: 2) {
                     Text(finding.port.map { "\(finding.deviceIp):\($0)" } ?? finding.deviceIp).monospaced()
                     if let cve = finding.cveId { Text(cve).monospaced() }
                     if finding.kev {
@@ -371,6 +372,7 @@ struct FindingRow: View {
                     Label(finding.confidence.label, systemImage: finding.confidence.symbol)
                         .help(finding.confidence.help)
                 }
+                .lineLimit(1)
                 .font(.callout)
                 .foregroundStyle(.secondary)
             }
@@ -385,6 +387,52 @@ struct FindingRow: View {
         .padding(.vertical, 2)
         .listRowBackground(selected ? Color.accentColor.opacity(0.12) : nil)
         .accessibilityElement(children: .contain)
+    }
+}
+
+/// Lays items out left to right at their ideal width and starts a new line when the next
+/// item does not fit, so no item is ever squeezed into breaking mid-word.
+struct WrappingRow: Layout {
+    var spacing: CGFloat = 8
+    var lineSpacing: CGFloat = 2
+
+    private func lines(_ subviews: Subviews, width: CGFloat) -> [[(index: Int, size: CGSize)]] {
+        var lines: [[(index: Int, size: CGSize)]] = [[]]
+        var x: CGFloat = 0
+        for (i, v) in subviews.enumerated() {
+            let size = v.sizeThatFits(.unspecified)
+            if x > 0, x + size.width > width {
+                lines.append([])
+                x = 0
+            }
+            lines[lines.count - 1].append((i, size))
+            x += size.width + spacing
+        }
+        return lines
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let ls = lines(subviews, width: proposal.width ?? .infinity)
+        let widths = ls.map { $0.reduce(0) { $0 + $1.size.width } + spacing * CGFloat(max($0.count - 1, 0)) }
+        let heights = ls.map { $0.map(\.size.height).max() ?? 0 }
+        return CGSize(width: widths.max() ?? 0,
+                      height: heights.reduce(0, +) + lineSpacing * CGFloat(max(ls.count - 1, 0)))
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var y = bounds.minY
+        for line in lines(subviews, width: bounds.width) {
+            let height = line.map(\.size.height).max() ?? 0
+            var x = bounds.minX
+            for item in line {
+                // An item wider than the whole line is clipped to it (and truncates) instead of overflowing.
+                let w = min(item.size.width, bounds.width)
+                subviews[item.index].place(at: CGPoint(x: x, y: y + (height - item.size.height) / 2),
+                                           proposal: ProposedViewSize(width: w, height: item.size.height))
+                x += w + spacing
+            }
+            y += height + lineSpacing
+        }
     }
 }
 
