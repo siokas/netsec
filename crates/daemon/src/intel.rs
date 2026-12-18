@@ -201,6 +201,7 @@ pub fn start_with(
             .flatten(),
         store: Some(Store::default()),
         damaged: false,
+        damaged_note: None,
         view: View::default(),
         job: None,
         note: None,
@@ -284,6 +285,8 @@ struct Actor {
     /// The file on disk could not be read: never overwrite it unless an
     /// update brought new entries.
     damaged: bool,
+    /// Why the file is damaged; shown until an update stores data.
+    damaged_note: Option<String>,
     view: View,
     job: Option<Running>,
     /// A note on the last update (cancelled, could not save, damaged file).
@@ -338,7 +341,7 @@ impl Actor {
                         break;
                     }
                 },
-                Some(m) = jobs.recv() => self.on_job(m),
+                Some(m) = jobs.recv() => self.on_job(m).await,
             }
         }
         tracing::info!("intel actor stopped");
@@ -363,7 +366,8 @@ impl Actor {
             Ok(Err(e)) => {
                 tracing::error!(error = %e, path = %self.path.display(), "cannot read the threat-intel lists; matching nothing until an update");
                 self.damaged = true;
-                self.note = Some(format!("{e}. Update to replace it."));
+                self.damaged_note = Some(format!("{e}. Update to replace it."));
+                self.note = self.damaged_note.clone();
             }
             Err(_) => {
                 tracing::error!("reading the threat-intel lists stopped unexpectedly");
@@ -385,7 +389,7 @@ impl Actor {
         }
         while self.job.is_some() {
             match tokio::time::timeout(Duration::from_secs(2), jobs.recv()).await {
-                Ok(Some(m)) => self.on_job(m),
+                Ok(Some(m)) => self.on_job(m).await,
                 _ => break,
             }
         }
@@ -529,7 +533,8 @@ impl Actor {
                 let _ = tx.send(JobMsg::Crashed);
             }
         });
-        self.note = None;
+        // The note stays until the job ends: a damaged-file note is cleared
+        // only by an update that stores data.
         self.job = Some(Running {
             cancel,
             progress: "starting".into(),
@@ -538,7 +543,7 @@ impl Actor {
         ServerMessage::IntelStatus(self.status(id))
     }
 
-    fn on_job(&mut self, m: JobMsg) {
+    async fn on_job(&mut self, m: JobMsg) {
         match m {
             JobMsg::Progress(f) => {
                 if let Some(j) = &mut self.job {
@@ -555,8 +560,11 @@ impl Actor {
                 self.job = None;
                 if !summary.updated.is_empty() && saved.is_ok() {
                     self.damaged = false;
+                    self.damaged_note = None;
                 }
-                self.note = if summary.cancelled {
+                self.note = if self.damaged && self.damaged_note.is_some() {
+                    self.damaged_note.clone()
+                } else if summary.cancelled {
                     Some("update cancelled".into())
                 } else {
                     None
@@ -583,9 +591,16 @@ impl Actor {
             JobMsg::Crashed => {
                 tracing::error!("threat-intel update stopped unexpectedly");
                 self.job = None;
-                // The job owned the store: read the file again.
-                let s = match Store::load(&self.path) {
-                    Ok(s) => s,
+                // The job owned the store: read the file again, on the blocking pool.
+                let path = self.path.clone();
+                let loaded = tokio::task::spawn_blocking(move || Store::load(&path)).await;
+                let s = match loaded {
+                    Ok(Ok(s)) => s,
+                    Ok(Err(e)) => {
+                        self.damaged = true;
+                        self.damaged_note = Some(format!("{e}. Update to replace it."));
+                        Store::default()
+                    }
                     Err(_) => {
                         self.damaged = true;
                         Store::default()
@@ -1169,6 +1184,97 @@ mod tests {
         assert_eq!(fin.progress.as_deref(), Some("update cancelled"));
         assert_eq!(fin.total, 0);
         hold.add_permits(10);
+    }
+
+    async fn note(r: &Rig) -> Option<String> {
+        status(
+            r.handle
+                .call(ClientMessage::GetIntelStatus(p::Simple { id: None }))
+                .await,
+        )
+        .progress
+    }
+
+    #[tokio::test]
+    async fn damaged_note_stays_until_an_update_stores_data() {
+        let mut bodies = HashMap::new();
+        bodies.insert(FeedUrls::default().feodo, Err(FetchError::Connect));
+        let failing = Arc::new(Canned {
+            bodies,
+            asked: Mutex::new(Vec::new()),
+            hold: None,
+        });
+        let mut r = rig_with(failing, Ok(()), true, Some(b"{ not json"));
+        let damaged = note(&r).await.unwrap();
+        assert!(damaged.starts_with("the threat-intel file is damaged"));
+        // An update that brings nothing leaves the note in place.
+        r.handle.call(upd(None)).await;
+        let (_, fin) = wait_done(&mut r).await;
+        assert_eq!(fin.progress.as_deref(), Some(damaged.as_str()));
+        assert_eq!(note(&r).await.as_deref(), Some(damaged.as_str()));
+        // One that stores data clears it.
+        let mut r2 = rig_with(
+            canned(Err(FetchError::Connect), None),
+            Ok(()),
+            true,
+            Some(b"{ not json"),
+        );
+        r2.handle.call(upd(None)).await;
+        let (_, fin) = wait_done(&mut r2).await;
+        assert_eq!(fin.progress, None);
+    }
+
+    #[tokio::test]
+    async fn a_crashed_update_reads_the_stored_lists_again() {
+        let mut s = Store::default();
+        *s.record_mut(Feed::Feodo) = FeedRecord {
+            state: FeedState::Ok,
+            updated_ms: Some(1),
+            error: None,
+            indicators: vec![Indicator {
+                kind: IndicatorKind::Ip,
+                value: "50.16.16.211".into(),
+                feed: Feed::Feodo,
+                threat: String::new(),
+                first_seen: None,
+            }],
+        };
+        let mut r = rig_with(canned(Ok(URLHAUS), None), Ok(()), true, None);
+        std::fs::write(r.path(), serde_json::to_vec(&s).unwrap()).unwrap();
+        // Same rig, but an updater that panics.
+        let cfg = IntelConfig {
+            enabled: true,
+            path: r.path(),
+            ..IntelConfig::default()
+        };
+        let (req_tx, _hub_rx) = mpsc::channel(16);
+        let (events_tx, events) = broadcast::channel(64);
+        let hub = HubHandle {
+            req: req_tx,
+            events: events_tx,
+            scan_enabled: false,
+        };
+        let (handle, _task) = start_with(
+            &cfg,
+            Ok(()),
+            hub,
+            Seams {
+                now: Arc::new(|| 10 * MIN_INTERVAL_MS),
+                updater: Arc::new(|_job| Box::pin(async { panic!("updater crashed") })),
+            },
+        );
+        r.handle = handle;
+        r.events = events;
+        r.handle.call(upd(None)).await;
+        let (_, fin) = wait_done(&mut r).await;
+        assert_eq!(
+            fin.progress.as_deref(),
+            Some("the update stopped unexpectedly")
+        );
+        assert_eq!(fin.total, 1, "the stored lists were read again");
+        // The store is back with the actor: another update can start.
+        assert!(status(r.handle.call(upd(None)).await).updating);
+        wait_done(&mut r).await;
     }
 
     #[tokio::test]
