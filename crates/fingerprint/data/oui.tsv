@@ -1,0 +1,2 @@
+# IEEE MAC address block assignments (MA-L, MA-M, MA-S): <hex prefix>/<bits><TAB><organisation>.
+# Written by scripts/update-oui.sh. Never fetched at build or run time. Empty until that script is run.

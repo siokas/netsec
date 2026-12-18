@@ -1539,6 +1539,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "netsec-fingerprint"
+version = "0.1.0"
+dependencies = [
+ "proptest",
+]
+
+[[package]]
 name = "netsec-procmap"
 version = "0.1.0"
 dependencies = [
