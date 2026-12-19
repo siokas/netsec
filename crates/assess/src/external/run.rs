@@ -7,7 +7,7 @@ use std::path::Path;
 
 use tokio_util::sync::CancellationToken;
 
-use super::ct::{CRTSH_MAX_BODY, ct_findings, hostnames_for, parse_crtsh};
+use super::ct::{CRTSH_MAX_BODY, ct_findings, parse_crtsh};
 use super::dns::{LookupError, Resolver};
 use super::email::{check_dkim, check_dmarc, check_mx, check_spf};
 use super::exposure::{INTERNETDB_MAX_BODY, exposure_findings, parse_internetdb};
@@ -15,7 +15,7 @@ use super::http::{Fetch, FetchError, Pacer, service_host, url_for};
 use super::{
     CHECK_CT, CHECK_DKIM, CHECK_DMARC, CHECK_EXPOSURE, CHECK_SPF, CheckOutcome, DomainHostnames,
     ExternalFinding, ExternalRecord, ExternalSettings, STEP_CT, STEP_EMAIL, STEP_EXPOSURE,
-    StepState, StepStatus, external_key, merge_external,
+    StepState, StepStatus, entry_on_engagement, external_key, merge_external,
 };
 use crate::audit::{AuditEntry, AuditLog};
 use crate::cvedb::kev_listed;
@@ -164,8 +164,11 @@ impl Run<'_, '_> {
             (self.env.progress)(format!("email: {d}"));
             let _ = r.take_usage();
             let has_mx = check_mx(r, d).await.ok();
-            let spf = check_spf(r, d, has_mx).await;
+            let spf = check_spf(r, d, has_mx, cancel).await;
             self.dns_audit(CHECK_SPF, d)?;
+            if spf.error.as_deref() == Some(CANCELLED) {
+                return Err(Stop::Cancelled);
+            }
             t.outcome(CHECK_SPF, d, &spf);
             self.fresh.extend(spf.findings);
             let dmarc = check_dmarc(r, d, has_mx).await;
@@ -198,22 +201,21 @@ impl Run<'_, '_> {
             let url = url_for(&self.settings.crtsh_url, "{domain}", d);
             let got = self.env.fetch.get(&url, CRTSH_MAX_BODY).await;
             self.audit(CHECK_CT, d, format!("1 HTTPS request to {host}"))?;
-            let answer = match got {
+            let h = match got {
                 Err(e) => {
                     t.failure(d, &e.to_string());
                     continue;
                 }
-                Ok(c) => match parse_crtsh(&c.body, c.cut) {
+                Ok(c) => match parse_crtsh(&c.body, c.cut, d) {
                     Err(m) => {
                         t.failure(d, &m);
                         continue;
                     }
-                    Ok(a) => a,
+                    Ok(h) => h,
                 },
             };
-            let h = hostnames_for(d, &answer);
             self.fresh.extend(ct_findings(d, &h, self.started));
-            let whole = answer.complete && !h.truncated;
+            let whole = !h.truncated;
             self.hostnames.retain(|x| x.domain != *d);
             self.hostnames.push(DomainHostnames {
                 domain: d.clone(),
@@ -360,11 +362,19 @@ pub async fn run_external(
             }
         }
     }
-    let prior = existing.map(|e| e.findings.as_slice()).unwrap_or(&[]);
+    // Findings of domains and addresses taken off the engagement are dropped:
+    // they are out of scope now, neither open nor resolved.
+    let prior: Vec<ExternalFinding> = existing
+        .map(|e| e.findings.as_slice())
+        .unwrap_or(&[])
+        .iter()
+        .filter(|f| entry_on_engagement(eng, &f.entry))
+        .cloned()
+        .collect();
     // A key is raised at most once per run (a domain listed once, a check once per domain).
     let mut seen = BTreeSet::new();
     run.fresh.retain(|f| seen.insert(external_key(f)));
-    let findings = merge_external(prior, run.fresh, &ok, (env.now)());
+    let findings = merge_external(&prior, run.fresh, &ok, (env.now)());
     let mut hostnames = run.hostnames;
     hostnames.retain(|h| eng.domains.contains(&h.domain));
     ExternalRecord {
@@ -918,6 +928,39 @@ mod tests {
         .await;
         assert_eq!(step(&o.rec, STEP_CT).state, StepState::Failed);
         assert_eq!(o.rec.hostnames, p.hostnames[..1]);
+    }
+
+    #[tokio::test]
+    async fn findings_of_targets_taken_off_are_dropped() {
+        let mut p = prior("gone.example", CHECK_SPF, "missing", "gone.example");
+        let mut off_addr = prior("2.2.2.2", CHECK_EXPOSURE, "listing", "2.2.2.2").findings;
+        let kept = prior("example.com", CHECK_SPF, "ptr", "example.com").findings;
+        p.findings.append(&mut off_addr);
+        p.findings.extend(kept);
+        let r = CannedResolver::new().txt("example.com", Err(LookupError::Timeout));
+        let f = CannedFetch::new();
+        // Cancelled before anything is sent: still dropped.
+        let t = CancellationToken::new();
+        t.cancel();
+        for cancel in [CancellationToken::new(), t] {
+            let o = run(
+                "offscope",
+                &eng(),
+                &settings(false, false),
+                &r,
+                &f,
+                Some(&p),
+                &cancel,
+            )
+            .await;
+            let keys: Vec<String> = o.rec.findings.iter().map(external_key).collect();
+            assert!(
+                !keys.iter().any(|k| k.starts_with("gone.example")),
+                "{keys:?}"
+            );
+            assert!(!keys.iter().any(|k| k.starts_with("2.2.2.2")), "{keys:?}");
+            assert_eq!(state_of(&o.rec, "example.com|ext.spf|ptr"), "open");
+        }
     }
 
     fn with_address() -> Engagement {

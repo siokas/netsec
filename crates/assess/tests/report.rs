@@ -2,8 +2,8 @@ use std::net::Ipv4Addr;
 
 use netsec_assess::cvedb::r#match::Confidence;
 use netsec_assess::external::{
-    CHECK_CT, CHECK_DMARC, CHECK_SPF, DomainHostnames, STEP_CT, STEP_EMAIL, STEP_EXPOSURE,
-    StepStatus,
+    CHECK_CT, CHECK_DMARC, CHECK_EXPOSURE, CHECK_SPF, DomainHostnames, STEP_CT, STEP_EMAIL,
+    STEP_EXPOSURE, StepStatus,
 };
 use netsec_assess::{
     AssessFinding, Assessment, AuditEntry, Engagement, EngagementState, ExternalFinding,
@@ -482,7 +482,9 @@ fn external_sources_and_what_was_sent() {
     assert!(h.contains("<td>OK</td>"));
     assert!(h.contains("Failed: 1 of 1 lookups failed"));
     assert!(h.contains("Not run: switched off"));
-    assert!(h.contains("Nothing was sent to the client's systems."));
+    assert!(h.contains("No request went to the client's web, mail or other hosts"));
+    assert!(h.contains("its DNS resolver may have been the client's own server"));
+    assert!(h.contains("answered by the domain's own name servers, which the client may run."));
     // A cancelled run says so.
     let mut c = r.clone();
     c.state = "cancelled".into();
@@ -515,7 +517,9 @@ fn external_findings_have_numbered_steps_and_hostnames() {
     assert!(sec.contains("card sev-medium"));
     assert!(sec.contains("example.com (2 hostnames)"));
     assert!(sec.contains("example.com, www.example.com"));
-    assert!(sec.contains("List cut at 500 hostnames."));
+    assert!(sec.contains(
+        "This list may be incomplete: it was cut at 500 hostnames, or the crt.sh answer was not read in full."
+    ));
 }
 
 #[test]
@@ -545,6 +549,39 @@ fn summary_counts_open_external_findings() {
     let r = record(vec![], ok_steps());
     let h = render_ext(&eng_ext(), Some(&asm(vec![])), Some(&r));
     assert!(h.contains("External posture: no open findings."));
+}
+
+#[test]
+fn findings_of_targets_off_the_engagement_are_not_shown() {
+    let mut gone = ext_finding(CHECK_SPF, "gone.example", "missing", Severity::High, "open");
+    gone.entry = "gone.example".into();
+    let mut off_addr = ext_finding(CHECK_EXPOSURE, "2.2.2.2", "listing", Severity::Info, "open");
+    off_addr.entry = "2.2.2.2".into();
+    let mut on_addr = ext_finding(CHECK_EXPOSURE, "1.1.1.1", "vulns", Severity::Medium, "open");
+    on_addr.entry = "1.1.1.1".into();
+    let mut r = record(
+        vec![
+            gone,
+            off_addr,
+            on_addr,
+            ext_finding(CHECK_SPF, "example.com", "ptr", Severity::Low, "open"),
+        ],
+        ok_steps(),
+    );
+    r.hostnames = vec![DomainHostnames {
+        domain: "gone.example".into(),
+        names: vec!["www.gone.example".into()],
+        truncated: false,
+        updated_ms: 1,
+    }];
+    let h = render_ext(&eng_ext(), Some(&asm(vec![])), Some(&r));
+    assert!(!h.contains("gone.example"), "{h}");
+    assert!(!h.contains("2.2.2.2"), "{h}");
+    assert!(h.contains("ext.exposure vulns on 1.1.1.1"));
+    assert!(
+        h.contains("External posture: 2 open finding(s): 1 medium, 1 low."),
+        "{h}"
+    );
 }
 
 #[test]

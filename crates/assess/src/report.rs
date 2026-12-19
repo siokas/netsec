@@ -15,6 +15,7 @@ use crate::cvedb::r#match::Confidence;
 use crate::engagement::Engagement;
 use crate::external::{
     ExternalFinding, ExternalRecord, STEP_CT, STEP_EMAIL, STEP_EXPOSURE, StepState,
+    entry_on_engagement,
 };
 use crate::remediation;
 use crate::run::{Assessment, StoredFinding};
@@ -336,7 +337,12 @@ fn ext_card(o: &mut String, f: &ExternalFinding) {
 
 /// The "External posture" section: when it ran, each source's state, what was
 /// sent where, the open findings and the hostnames per domain.
-fn external_section(o: &mut String, r: &ExternalRecord, open: &[&ExternalFinding]) {
+fn external_section(
+    o: &mut String,
+    eng: &Engagement,
+    r: &ExternalRecord,
+    open: &[&ExternalFinding],
+) {
     let how = match r.state.as_str() {
         "cancelled" => " (cancelled)",
         "failed" => " (stopped: the audit log could not be written)",
@@ -369,8 +375,9 @@ fn external_section(o: &mut String, r: &ExternalRecord, open: &[&ExternalFinding
     o.push_str(
         "</tbody></table><p class=\"muted\">What was sent: TXT and MX queries to this Mac's DNS resolvers; \
 one HTTPS request per domain to crt.sh; when switched on, one HTTPS request per public address to Shodan InternetDB. \
-Nothing was sent to the client's systems. When this Mac was on the client's network, its DNS resolver may have been \
-the client's own server.</p>",
+No request went to the client's web, mail or other hosts, with two caveats: when this Mac was on the client's network, \
+its DNS resolver may have been the client's own server, and DNS lookups are answered by the domain's own name servers, \
+which the client may run.</p>",
     );
     if open.is_empty() {
         o.push_str("<p class=\"empty\">No open external findings.</p>");
@@ -378,7 +385,11 @@ the client's own server.</p>",
     for f in open {
         ext_card(o, f);
     }
-    for h in &r.hostnames {
+    for h in r
+        .hostnames
+        .iter()
+        .filter(|h| eng.domains.contains(&h.domain))
+    {
         let names: Vec<String> = h.names.iter().map(|n| esc(n)).collect();
         let _ = write!(
             o,
@@ -388,7 +399,9 @@ the client's own server.</p>",
             names.join(", ")
         );
         if h.truncated {
-            o.push_str("<p class=\"muted\">List cut at 500 hostnames.</p>");
+            o.push_str(
+                "<p class=\"muted\">This list may be incomplete: it was cut at 500 hostnames, or the crt.sh answer was not read in full.</p>",
+            );
         }
     }
     o.push_str("</section>");
@@ -444,7 +457,7 @@ pub fn render_report(
         .map(|r| r.findings.as_slice())
         .unwrap_or(&[])
         .iter()
-        .filter(|f| f.state != "resolved")
+        .filter(|f| f.state != "resolved" && entry_on_engagement(eng, &f.entry))
         .collect();
     ext_open.sort_by_key(|f| std::cmp::Reverse(f.severity));
     let count_sev = |s: Severity| findings.iter().filter(|f| f.finding.severity == s).count();
@@ -581,7 +594,7 @@ Confirmed: {}, Likely: {}, Potential: {}.</p>",
             "<p class=\"muted\">No device assessment was run for this engagement.</p></section>",
         );
         if let Some(r) = ext {
-            external_section(&mut o, r, &ext_open);
+            external_section(&mut o, eng, r, &ext_open);
         }
         appendix(&mut o, eng, audit);
         return o;
@@ -636,7 +649,7 @@ against that inventory by netsec {} between {} and {}. Only checks permitted by 
         "potential",
     );
     if let Some(r) = ext {
-        external_section(&mut o, r, &ext_open);
+        external_section(&mut o, eng, r, &ext_open);
     }
     appendix(&mut o, eng, audit);
     o

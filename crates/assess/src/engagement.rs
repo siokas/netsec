@@ -63,6 +63,14 @@ pub const MAX_PUBLIC_ADDRESSES: usize = 32;
 /// Suffixes that name a local network, never a public domain.
 const LOCAL_SUFFIXES: [&str; 5] = ["local", "lan", "internal", "home.arpa", "localhost"];
 
+/// `name` is one of [`LOCAL_SUFFIXES`] or under one (a local network's name,
+/// never a public domain).
+pub fn local_name(name: &str) -> bool {
+    LOCAL_SUFFIXES
+        .iter()
+        .any(|s| name == *s || name.ends_with(&format!(".{s}")))
+}
+
 /// Syntax only: 1..=253 bytes, labels 1..=63 of `[a-z0-9-]` not starting or
 /// ending with `-`, at least two labels.
 pub fn valid_dns_name(name: &str) -> bool {
@@ -99,10 +107,7 @@ pub fn parse_domains(items: &[String]) -> Result<Vec<String>, String> {
                 "{d:?} is not a domain name (letters, digits and hyphens; IDNs in xn-- form)"
             ));
         }
-        if LOCAL_SUFFIXES
-            .iter()
-            .any(|s| d == *s || d.ends_with(&format!(".{s}")))
-        {
+        if local_name(&d) {
             return Err(format!("{d} is a local name, not a public domain"));
         }
         if !out.contains(&d) {

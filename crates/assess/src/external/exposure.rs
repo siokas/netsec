@@ -17,6 +17,8 @@ pub const INTERNETDB_MAX_BODY: usize = 64 * 1024;
 const MAX_PORTS: usize = 200;
 const MAX_STRINGS: usize = 100;
 const MAX_STRING_LEN: usize = 255;
+/// Most CVE ids kept (and looked up in the known-exploited list).
+const MAX_CVES: usize = 1_000;
 /// CVE ids listed in the evidence.
 const LISTED_CVES: usize = 30;
 
@@ -76,7 +78,14 @@ pub fn parse_internetdb(body: &[u8]) -> Result<InternetDb, String> {
         cpes: clean(raw.cpes),
         hostnames: clean(raw.hostnames),
         tags: clean(raw.tags),
-        vulns: clean(raw.vulns).into_iter().filter(|v| cve_id(v)).collect(),
+        // Exact CVE ids first, then the cap: every kept id is looked up in the
+        // known-exploited list; only the evidence lists fewer.
+        vulns: raw
+            .vulns
+            .into_iter()
+            .filter(|v| cve_id(v))
+            .take(MAX_CVES)
+            .collect(),
     })
 }
 
@@ -206,6 +215,27 @@ mod tests {
         assert_eq!(f[0].title, "Shodan associates 31 CVEs with 1.1.1.1");
         assert!(f[0].evidence.ends_with(" and 1 more"), "{}", f[0].evidence);
         assert!(!f[0].evidence.contains("CVE-2020-1030"));
+    }
+
+    #[test]
+    fn known_exploited_cve_past_the_listed_ones_counts() {
+        let mut ids: Vec<String> = (0..149)
+            .map(|i| format!("\"CVE-2020-{:04}\"", 1000 + i))
+            .collect();
+        ids.insert(0, "\"junk\"".into());
+        ids.push("\"CVE-2024-99999\"".into());
+        let body = format!(r#"{{"vulns":[{}]}}"#, ids.join(","));
+        let db = parse_internetdb(body.as_bytes()).unwrap();
+        assert_eq!(db.vulns.len(), 150);
+        let kev: BTreeSet<String> = ["CVE-2024-99999".to_string()].into();
+        let f = exposure_findings(A, &db, &kev);
+        assert_eq!(f[0].severity, High);
+        assert_eq!(f[0].title, "Shodan associates 150 CVEs with 1.1.1.1");
+        assert!(f[0].evidence.contains(" and 120 more"), "{}", f[0].evidence);
+        assert!(
+            f[0].evidence
+                .ends_with(" Listed as known exploited (CISA KEV): CVE-2024-99999.")
+        );
     }
 
     #[test]

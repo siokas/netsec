@@ -182,16 +182,21 @@ impl ExternalStore {
         }
     }
 
-    /// Atomic write (temp file + rename, mode 0600).
+    /// Atomic write (temp file + rename, mode 0600). A stale temp file is
+    /// removed first, so its mode never carries over.
     pub fn save(&self, path: &Path) -> Result<(), AssessError> {
         let body = serde_json::to_vec_pretty(self)
             .map_err(|e| AssessError::Parse(format!("external: {e}")))?;
         let tmp = path.with_extension("json.tmp");
+        match std::fs::remove_file(&tmp) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
         {
             let mut f = std::fs::OpenOptions::new()
                 .write(true)
-                .create(true)
-                .truncate(true)
+                .create_new(true)
                 .mode(0o600)
                 .open(&tmp)?;
             f.write_all(&body)?;
@@ -218,6 +223,17 @@ impl ExternalStore {
             None => self.records.push(r),
         }
     }
+}
+
+/// The finding's entry (the domain or public address it was raised for) is
+/// still on the engagement. Findings for entries taken off are dropped by the
+/// next run and never shown in the report.
+pub fn entry_on_engagement(eng: &crate::engagement::Engagement, entry: &str) -> bool {
+    eng.domains.iter().any(|d| d == entry)
+        || eng
+            .public_addresses
+            .iter()
+            .any(|a| entry.parse::<std::net::Ipv4Addr>() == Ok(*a))
 }
 
 /// `"<target>|<check_id>|<condition>"`.
@@ -361,6 +377,23 @@ mod tests {
         assert_eq!(loaded.get("e2"), None);
         let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn stale_temp_file_does_not_widen_the_mode() {
+        let path = tmp("stale");
+        let stale = path.with_extension("json.tmp");
+        std::fs::write(&stale, "old").unwrap();
+        std::fs::set_permissions(&stale, std::fs::Permissions::from_mode(0o644)).unwrap();
+        ExternalStore::default().save(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert!(!stale.exists());
+        assert_eq!(
+            ExternalStore::load(&path).unwrap(),
+            ExternalStore::default()
+        );
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 

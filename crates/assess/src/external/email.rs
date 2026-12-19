@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::dns::{Lookup, LookupError, Resolver};
 use super::{CHECK_DKIM, CHECK_DMARC, CHECK_SPF, CheckOutcome, DKIM_SELECTORS, ExternalFinding};
-use crate::engagement::valid_dns_name;
+use crate::engagement::{local_name, valid_dns_name};
 
 /// Longest part of an SPF record read.
 const MAX_SPF_BYTES: usize = 4096;
@@ -32,7 +32,8 @@ pub struct SpfPolicy {
     pub all: Option<char>,
     pub includes: Vec<String>,
     pub redirect: Option<String>,
-    /// include, a, mx, ptr, exists and redirect terms.
+    /// include, a, mx, ptr, exists and redirect terms (a redirect only when
+    /// there is no `all` term).
     pub dns_terms: u32,
     pub ptr: bool,
 }
@@ -80,9 +81,11 @@ fn qualified(term: &str) -> (char, &str) {
     }
 }
 
-/// Reads at most 4096 bytes and 128 terms.
+/// Reads at most 4096 bytes and 128 terms. A `redirect=` is ignored, neither
+/// followed nor counted, when the record has an `all` term (RFC 7208 §6.1).
 pub fn parse_spf(record: &str) -> SpfPolicy {
     let mut p = SpfPolicy::default();
+    let mut redirects = 0u32;
     for term in spf_terms(record) {
         let (q, rest) = qualified(term);
         let cut = rest.find([':', '/', '=']).unwrap_or(rest.len());
@@ -103,7 +106,7 @@ pub fn parse_spf(record: &str) -> SpfPolicy {
                 if p.redirect.is_none() {
                     p.redirect = Some(value.to_string());
                 }
-                p.dns_terms += 1;
+                redirects += 1;
             }
             ("a" | "mx" | "exists", _) => p.dns_terms += 1,
             ("ptr", _) => {
@@ -112,6 +115,11 @@ pub fn parse_spf(record: &str) -> SpfPolicy {
             }
             _ => {}
         }
+    }
+    if p.all.is_some() {
+        p.redirect = None;
+    } else {
+        p.dns_terms += redirects;
     }
     p
 }
@@ -125,48 +133,101 @@ fn all_term(record: &str) -> String {
 }
 
 /// How many DNS-querying terms the record needs, following include and redirect.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SpfLookups {
     pub terms: u32,
-    /// `"an include loop"`, `"depth over 10"` or `"more than 30 lookups"`.
+    /// `"an include loop"`, `"depth over 10"`, `"more than 30 lookups"` or
+    /// [`SPF_CANCELLED`].
     pub stopped: Option<&'static str>,
+    /// Include and redirect targets not looked up because they are local or
+    /// single-label names (at most [`MAX_SKIPPED`] kept).
+    pub skipped: Vec<String>,
 }
 
-/// A name the include walk may look up: a DNS name (underscores allowed, as
-/// in `_spf.example.net`), no macro.
-fn followable(name: &str) -> Option<String> {
+/// Why the walk stopped when the run was cancelled.
+pub const SPF_CANCELLED: &str = "cancelled";
+/// Local or single-label names kept for the evidence.
+const MAX_SKIPPED: usize = 5;
+
+/// What the walk does with an include or redirect target.
+enum Target {
+    /// A DNS name to look up (underscores allowed, as in `_spf.example.net`).
+    Follow(String),
+    /// A local or single-label name: never queried, noted in the evidence.
+    Local(String),
+    /// A macro or not a name: counted, not followed.
+    Ignore,
+}
+
+fn target(name: &str) -> Target {
     let n = name.trim_end_matches('.').to_ascii_lowercase();
-    (!n.contains('%') && valid_dns_name(&n.replace('_', "x"))).then_some(n)
+    if n.contains('%') {
+        return Target::Ignore;
+    }
+    let plain = n.replace('_', "x");
+    let single = !n.is_empty()
+        && !n.contains('.')
+        && plain
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+    if single || (valid_dns_name(&plain) && local_name(&n)) {
+        return Target::Local(n);
+    }
+    if valid_dns_name(&plain) {
+        Target::Follow(n)
+    } else {
+        Target::Ignore
+    }
 }
 
-fn targets(p: &SpfPolicy) -> Vec<String> {
-    p.includes
-        .iter()
-        .chain(&p.redirect)
-        .filter_map(|t| followable(t))
-        .collect()
+/// The names to follow; local and single-label ones go to `skipped`.
+fn targets(p: &SpfPolicy, skipped: &mut Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for t in p.includes.iter().chain(&p.redirect) {
+        match target(t) {
+            Target::Follow(n) => out.push(n),
+            Target::Local(n) => {
+                if skipped.len() < MAX_SKIPPED && !skipped.contains(&n) {
+                    skipped.push(n);
+                }
+            }
+            Target::Ignore => {}
+        }
+    }
+    out
 }
 
 /// Counts the record's DNS-querying terms, then follows `include:` and
 /// `redirect=` depth first (depth at most 10, at most 30 TXT lookups, loops
-/// detected along the path). Macros are counted, not followed.
+/// detected along the path). Macros are counted, not followed; local and
+/// single-label names are counted, never queried, and listed in `skipped`.
+/// Stops with [`SPF_CANCELLED`] when `cancel` fires.
 pub async fn count_spf_lookups(
     r: &dyn Resolver,
     domain: &str,
     policy: &SpfPolicy,
+    cancel: &CancellationToken,
 ) -> Result<SpfLookups, LookupError> {
     let mut terms = policy.dns_terms;
     let mut stopped: Option<&'static str> = None;
+    let mut skipped = Vec::new();
     let mut lookups = 0u32;
     let root = vec![domain.trim_end_matches('.').to_ascii_lowercase()];
     // (name, depth, path to it). The stack holds at most 30 lookups' worth of
     // children, each path at most 11 names.
-    let mut stack: Vec<(String, usize, Vec<String>)> = targets(policy)
+    let mut stack: Vec<(String, usize, Vec<String>)> = targets(policy, &mut skipped)
         .into_iter()
         .rev()
         .map(|t| (t, 1, root.clone()))
         .collect();
     while let Some((name, depth, path)) = stack.pop() {
+        if cancel.is_cancelled() {
+            return Ok(SpfLookups {
+                terms,
+                stopped: Some(SPF_CANCELLED),
+                skipped,
+            });
+        }
         if path.contains(&name) {
             stopped.get_or_insert("an include loop");
             continue;
@@ -191,11 +252,15 @@ pub async fn count_spf_lookups(
         terms = terms.saturating_add(p.dns_terms);
         let mut next = path.clone();
         next.push(name);
-        for t in targets(&p).into_iter().rev() {
+        for t in targets(&p, &mut skipped).into_iter().rev() {
             stack.push((t, depth + 1, next.clone()));
         }
     }
-    Ok(SpfLookups { terms, stopped })
+    Ok(SpfLookups {
+        terms,
+        stopped,
+        skipped,
+    })
 }
 
 fn mx_line(has_mx: Option<bool>) -> &'static str {
@@ -272,6 +337,16 @@ pub fn spf_findings(
     };
     let p = parse_spf(rec);
     let quoted = quote(&[rec]);
+    // Local or single-label targets were not looked up: every finding says so.
+    let skipped = lookups.map(|l| l.skipped.as_slice()).unwrap_or(&[]);
+    let mx = if skipped.is_empty() {
+        mx.to_string()
+    } else {
+        format!(
+            "Not looked up (local or single-label names are never queried): {}.\n{mx}",
+            skipped.join(", ")
+        )
+    };
     let mut out = Vec::new();
     if p.all == Some('+') {
         let term = all_term(rec);
@@ -350,10 +425,25 @@ pub fn parse_dmarc(record: &str) -> Dmarc {
     d
 }
 
+/// `v=DMARC1` at the start, with optional spaces or tabs around `=` (RFC 7489
+/// `dmarc-version`), then the end, `;` or whitespace; case-insensitive.
+fn dmarc_version(t: &str) -> bool {
+    let wsp: &[char] = &[' ', '\t'];
+    let Some(rest) = t.strip_prefix(['v', 'V']) else {
+        return false;
+    };
+    let Some(rest) = rest.trim_start_matches(wsp).strip_prefix('=') else {
+        return false;
+    };
+    tagged(rest.trim_start_matches(wsp), "dmarc1", |b| {
+        b == b';' || b.is_ascii_whitespace()
+    })
+}
+
 fn dmarc_records(txts: &[String]) -> Vec<&str> {
     txts.iter()
         .map(String::as_str)
-        .filter(|t| tagged(t, "v=dmarc1", |b| b == b';' || b.is_ascii_whitespace()))
+        .filter(|t| dmarc_version(t))
         .collect()
 }
 
@@ -592,7 +682,13 @@ fn records_of(l: Lookup) -> Vec<String> {
     }
 }
 
-pub async fn check_spf(r: &dyn Resolver, domain: &str, has_mx: Option<bool>) -> CheckOutcome {
+/// A cancelled include walk is the error `"cancelled"` and raises nothing.
+pub async fn check_spf(
+    r: &dyn Resolver,
+    domain: &str,
+    has_mx: Option<bool>,
+    cancel: &CancellationToken,
+) -> CheckOutcome {
     let txts = match r.txt(domain).await {
         Ok(l) => records_of(l),
         Err(e) => {
@@ -605,7 +701,13 @@ pub async fn check_spf(r: &dyn Resolver, domain: &str, has_mx: Option<bool>) -> 
     let mut error = None;
     let mut lookups = None;
     if let [one] = spf_records(&txts).as_slice() {
-        match count_spf_lookups(r, domain, &parse_spf(one)).await {
+        match count_spf_lookups(r, domain, &parse_spf(one), cancel).await {
+            Ok(l) if l.stopped == Some(SPF_CANCELLED) => {
+                return CheckOutcome {
+                    findings: Vec::new(),
+                    error: Some(SPF_CANCELLED.into()),
+                };
+            }
             Ok(l) => lookups = Some(l),
             Err(e) => error = Some(e.to_string()),
         }
@@ -709,8 +811,12 @@ mod tests {
     fn one(n: u32) -> SpfLookups {
         SpfLookups {
             terms: n,
-            stopped: None,
+            ..SpfLookups::default()
         }
+    }
+
+    fn never() -> CancellationToken {
+        CancellationToken::new()
     }
 
     #[test]
@@ -799,9 +905,13 @@ mod tests {
         );
         assert_eq!(p.all, Some('-'));
         assert_eq!(p.includes, ["x.example.net"]);
-        assert_eq!(p.redirect.as_deref(), Some("r.example.net"));
-        assert_eq!(p.dns_terms, 6);
+        // With an all term, redirect= is ignored: neither followed nor counted.
+        assert_eq!(p.redirect, None);
+        assert_eq!(p.dns_terms, 5);
         assert!(p.ptr);
+        let p = parse_spf("v=spf1 include:x.example.net redirect=r.example.net");
+        assert_eq!(p.redirect.as_deref(), Some("r.example.net"));
+        assert_eq!(p.dns_terms, 2);
         // Hostile: a huge record is read only up to its caps, without panic.
         let big = format!("v=spf1 {}", "a ".repeat(10_000));
         assert!(parse_spf(&big).dns_terms <= 128);
@@ -827,13 +937,81 @@ mod tests {
                 records(&[&format!("v=spf1 {} -all", b.join(" "))]),
             );
         let p = parse_spf("v=spf1 include:a.example.net include:b.example.net -all");
-        let l = count_spf_lookups(&r, D, &p).await.unwrap();
+        let l = count_spf_lookups(&r, D, &p, &never()).await.unwrap();
         assert_eq!(l.terms, 12);
         assert_eq!(l.stopped, None);
-        let out = check_spf(&r, D, Some(true)).await;
+        let out = check_spf(&r, D, Some(true), &never()).await;
         assert_eq!(out.error, None);
         assert_eq!(conds(&out.findings), [c("lookups", Low)]);
         assert!(out.findings[0].evidence.contains("12 DNS-querying terms"));
+    }
+
+    #[tokio::test]
+    async fn redirect_with_all_is_neither_followed_nor_counted() {
+        let incs: Vec<String> = (0..9)
+            .map(|i| format!("include:i{i}.example.net"))
+            .collect();
+        let rec = format!("v=spf1 {} redirect=x.example.net -all", incs.join(" "));
+        let r = CannedResolver::new()
+            .txt(D, records(&[&rec]))
+            .txt("x.example.net", records(&["v=spf1 a mx -all"]));
+        let out = check_spf(&r, D, Some(true), &never()).await;
+        assert_eq!(out.error, None);
+        assert!(out.findings.is_empty(), "{:?}", out.findings);
+        assert!(!r.asked().contains(&"x.example.net".to_string()));
+    }
+
+    #[tokio::test]
+    async fn local_and_single_label_targets_are_not_queried() {
+        let rec = "v=spf1 include:_spf.corp.local include:mail.lan include:intranet \
+include:x.internal include:a.home.arpa include:localhost include:b.example.net redirect=c.localhost";
+        let r = CannedResolver::new()
+            .txt(D, records(&[rec]))
+            .txt("b.example.net", records(&["v=spf1 -all"]));
+        let p = parse_spf(rec);
+        let l = count_spf_lookups(&r, D, &p, &never()).await.unwrap();
+        assert_eq!(r.asked(), ["b.example.net"]);
+        assert_eq!(l.terms, 8);
+        assert_eq!(
+            l.skipped,
+            [
+                "_spf.corp.local",
+                "mail.lan",
+                "intranet",
+                "x.internal",
+                "a.home.arpa"
+            ]
+        );
+        // The skip is noted in the evidence of what is raised.
+        let r = CannedResolver::new().txt(D, records(&["v=spf1 include:mail.lan ?all"]));
+        let out = check_spf(&r, D, Some(true), &never()).await;
+        assert_eq!(r.asked(), [D]);
+        assert_eq!(conds(&out.findings), [c("all_weak", Medium)]);
+        assert!(
+            out.findings[0].evidence.contains(
+                "Not looked up (local or single-label names are never queried): mail.lan."
+            ),
+            "{}",
+            out.findings[0].evidence
+        );
+        assert!(out.findings[0].evidence.ends_with("MX records: present."));
+    }
+
+    #[tokio::test]
+    async fn include_walk_stops_when_cancelled() {
+        let r = CannedResolver::new()
+            .txt(D, records(&["v=spf1 include:a.example.net -all"]))
+            .txt("a.example.net", records(&["v=spf1 -all"]));
+        let t = CancellationToken::new();
+        t.cancel();
+        let p = parse_spf("v=spf1 include:a.example.net -all");
+        let l = count_spf_lookups(&r, D, &p, &t).await.unwrap();
+        assert_eq!(l.stopped, Some(SPF_CANCELLED));
+        assert!(r.asked().is_empty());
+        let out = check_spf(&r, D, Some(true), &t).await;
+        assert_eq!(out.error.as_deref(), Some("cancelled"));
+        assert!(out.findings.is_empty());
+        assert_eq!(r.asked(), [D]);
     }
 
     #[tokio::test]
@@ -847,10 +1025,12 @@ mod tests {
                 "b.example.net",
                 records(&["v=spf1 include:a.example.net -all"]),
             );
-        let out = check_spf(&r, "a.example.net", Some(true)).await;
+        let out = check_spf(&r, "a.example.net", Some(true), &never()).await;
         assert_eq!(out.error, None);
         let p = parse_spf("v=spf1 include:b.example.net -all");
-        let l = count_spf_lookups(&r, "a.example.net", &p).await.unwrap();
+        let l = count_spf_lookups(&r, "a.example.net", &p, &never())
+            .await
+            .unwrap();
         assert_eq!(l.stopped, Some("an include loop"));
         let asked = r.asked();
         // check_spf: a, b; count_spf_lookups: b.
@@ -867,7 +1047,7 @@ mod tests {
             );
         }
         let p = parse_spf("v=spf1 include:n0.example.net -all");
-        let l = count_spf_lookups(&r, D, &p).await.unwrap();
+        let l = count_spf_lookups(&r, D, &p, &never()).await.unwrap();
         assert!(r.asked().len() <= 11, "{}", r.asked().len());
         assert_eq!(l.stopped, Some("depth over 10"));
 
@@ -876,14 +1056,14 @@ mod tests {
             .map(|i| format!("include:i{i}.example.net"))
             .collect();
         let p = parse_spf(&format!("v=spf1 {} -all", incs.join(" ")));
-        let l = count_spf_lookups(&r, D, &p).await.unwrap();
+        let l = count_spf_lookups(&r, D, &p, &never()).await.unwrap();
         assert!(r.asked().len() <= 30);
         assert_eq!(l.stopped, Some("more than 30 lookups"));
         assert_eq!(l.terms, 40);
         // Macros and bad names are counted, not followed.
         let r = CannedResolver::new();
         let p = parse_spf("v=spf1 include:%{d}.example.net include:bad_name! -all");
-        let l = count_spf_lookups(&r, D, &p).await.unwrap();
+        let l = count_spf_lookups(&r, D, &p, &never()).await.unwrap();
         assert!(r.asked().is_empty());
         assert_eq!(l.terms, 2);
     }
@@ -893,7 +1073,7 @@ mod tests {
         let r = CannedResolver::new()
             .txt(D, records(&["v=spf1 include:a.example.net -all"]))
             .txt("a.example.net", Err(LookupError::ServFail));
-        let out = check_spf(&r, D, Some(true)).await;
+        let out = check_spf(&r, D, Some(true), &never()).await;
         assert_eq!(
             out.error.as_deref(),
             Some("the DNS server answered SERVFAIL")
@@ -941,6 +1121,23 @@ mod tests {
         // Other TXT records at _dmarc are not DMARC records.
         let f = dmarc_findings(D, &v(&["something else"]), None);
         assert_eq!(conds(&f), [c("missing", Medium)]);
+        // Whitespace around = in the version tag is allowed (RFC 7489).
+        for rec in [
+            "v = DMARC1; p=reject",
+            "v\t=DMARC1;p=reject",
+            "V= dmarc1 ; p=reject",
+        ] {
+            let f = dmarc_findings(D, &v(&[rec]), None);
+            assert_eq!(conds(&f), [c("no_rua", Low)], "{rec}");
+        }
+        for rec in [
+            "v=DMARC10; p=reject",
+            "x v=DMARC1; p=reject",
+            "v == DMARC1; p=reject",
+        ] {
+            let f = dmarc_findings(D, &v(&[rec]), None);
+            assert_eq!(conds(&f), [c("missing", Medium)], "{rec}");
+        }
         let d = parse_dmarc("v=DMARC1; P=Reject; pct=200; rua=");
         assert_eq!(d.p.as_deref(), Some("reject"));
         assert_eq!(d.pct, None);
@@ -1043,7 +1240,7 @@ mod tests {
     #[tokio::test]
     async fn lookup_error_is_reported_not_raised() {
         let r = CannedResolver::new().txt(D, Err(LookupError::Timeout));
-        let out = check_spf(&r, D, Some(true)).await;
+        let out = check_spf(&r, D, Some(true), &never()).await;
         assert!(out.findings.is_empty());
         assert_eq!(out.error.as_deref(), Some("the DNS query timed out"));
         let r = CannedResolver::new().txt("_dmarc.example.com", Err(LookupError::Timeout));
@@ -1068,7 +1265,7 @@ mod tests {
     #[tokio::test]
     async fn no_resolver_is_an_error() {
         let r = CannedResolver::new().no_servers();
-        let out = check_spf(&r, D, None).await;
+        let out = check_spf(&r, D, None, &never()).await;
         assert_eq!(
             out.error.as_deref(),
             Some("no DNS resolver left (loopback addresses are not used)")

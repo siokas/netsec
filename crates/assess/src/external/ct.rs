@@ -1,8 +1,10 @@
 //! Certificate transparency through crt.sh: hostnames of a domain seen in
 //! public certificate logs, and certificates about to lapse.
 //!
-//! The answer is hostile input of up to 16 MiB: it is read entry by entry, a
-//! cut answer keeps its whole entries, and at most 500 names are kept.
+//! The answer is hostile input of up to 16 MiB: it is read entry by entry and
+//! filtered as it is read (only names of the domain are held, in a bounded
+//! map), a cut answer keeps its whole entries, names examined are capped per
+//! entry and in all, and at most 500 names are kept.
 
 use std::collections::BTreeMap;
 
@@ -18,26 +20,15 @@ use crate::report::date;
 pub const MAX_HOSTNAMES: usize = 500;
 /// Longest crt.sh answer read.
 pub const CRTSH_MAX_BODY: usize = 16 * 1024 * 1024;
+/// Most names of one certificate examined.
+pub const MAX_NAMES_PER_ENTRY: usize = 1_000;
+/// Most names examined in one answer.
+pub const MAX_NAMES_EXAMINED: usize = 200_000;
 /// Names listed in the `hostnames` evidence.
 const LISTED: usize = 50;
 /// Most `expiry` findings per domain.
 const MAX_EXPIRY: usize = 20;
 const DAY_MS: i64 = 86_400_000;
-
-/// One logged certificate.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CrtEntry {
-    pub names: Vec<String>,
-    pub not_before_ms: i64,
-    pub not_after_ms: i64,
-}
-
-/// The entries read; `complete` when the whole answer was read.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CrtAnswer {
-    pub entries: Vec<CrtEntry>,
-    pub complete: bool,
-}
 
 #[derive(Deserialize)]
 struct RawEntry {
@@ -58,83 +49,13 @@ fn skip_ws(b: &[u8], mut pos: usize) -> usize {
     pos
 }
 
-fn entry(raw: RawEntry) -> Option<CrtEntry> {
-    Some(CrtEntry {
-        not_before_ms: parse_ts_ms(raw.not_before.as_deref()?)?,
-        not_after_ms: parse_ts_ms(raw.not_after.as_deref()?)?,
-        names: raw
-            .name_value
-            .unwrap_or_default()
-            .split('\n')
-            .map(str::to_string)
-            .collect(),
-    })
-}
-
-/// A JSON array read entry by entry. A `cut` body yields the whole entries
-/// before the cut, `complete = false`; an unfinished body that was not cut is
-/// an error. Entries whose dates do not parse are skipped. The error text
-/// carries nothing from the body.
-pub fn parse_crtsh(body: &[u8], cut: bool) -> Result<CrtAnswer, String> {
-    let mut entries = Vec::new();
-    let partial = |entries: Vec<CrtEntry>| {
-        if cut {
-            Ok(CrtAnswer {
-                entries,
-                complete: false,
-            })
-        } else {
-            Err(NOT_A_LIST.to_string())
-        }
-    };
-    let mut pos = skip_ws(body, 0);
-    if body.get(pos) != Some(&b'[') {
-        return Err(NOT_A_LIST.into());
-    }
-    pos += 1;
-    let mut first = true;
-    loop {
-        pos = skip_ws(body, pos);
-        match body.get(pos) {
-            None => return partial(entries),
-            Some(b']') => {
-                if skip_ws(body, pos + 1) != body.len() {
-                    return Err(NOT_A_LIST.into());
-                }
-                return Ok(CrtAnswer {
-                    entries,
-                    complete: true,
-                });
-            }
-            Some(b',') if !first => {
-                pos = skip_ws(body, pos + 1);
-                if pos >= body.len() {
-                    return partial(entries);
-                }
-            }
-            Some(_) if first => {}
-            Some(_) => return Err(NOT_A_LIST.into()),
-        }
-        first = false;
-        let rest = body.get(pos..).unwrap_or(&[]);
-        let mut it = serde_json::Deserializer::from_slice(rest).into_iter::<RawEntry>();
-        match it.next() {
-            Some(Ok(raw)) => {
-                pos += it.byte_offset();
-                entries.extend(entry(raw));
-            }
-            Some(Err(e)) if e.is_eof() => return partial(entries),
-            _ => return Err(NOT_A_LIST.into()),
-        }
-    }
-}
-
 /// Hostnames of one domain: name -> (not_before, not_after) of its newest
 /// certificate (largest not_before).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Hostnames {
     pub names: BTreeMap<String, (i64, i64)>,
-    /// More than [`MAX_HOSTNAMES`] names were seen, or the answer was not complete.
+    /// More than [`MAX_HOSTNAMES`] names were seen, a cap on the names examined
+    /// was hit, or the answer was not read whole. A cut list resolves nothing.
     pub truncated: bool,
 }
 
@@ -151,35 +72,112 @@ fn keep_name(raw: &str, domain: &str) -> Option<String> {
     (valid_dns_name(bare) && under).then_some(n)
 }
 
-pub fn hostnames_for(domain: &str, answer: &CrtAnswer) -> Hostnames {
-    let mut names: BTreeMap<String, (i64, i64)> = BTreeMap::new();
-    let mut more = false;
-    for e in &answer.entries {
-        for raw in &e.names {
-            let Some(n) = keep_name(raw, domain) else {
-                continue;
-            };
-            let dates = (e.not_before_ms, e.not_after_ms);
-            let slot = names.entry(n).or_insert(dates);
-            if dates > *slot {
-                *slot = dates;
-            }
-            // Bounded memory: only the first names in sorted order can be
-            // kept, so the rest is dropped as it grows.
-            if names.len() > 4 * MAX_HOSTNAMES {
-                while names.len() > MAX_HOSTNAMES + 1 {
-                    names.pop_last();
-                }
+/// Names of one entry kept as they are read; the map never grows past
+/// `4 * MAX_HOSTNAMES + 1` names. False when a cap on names examined was hit.
+fn add_entry(
+    names: &mut BTreeMap<String, (i64, i64)>,
+    examined: &mut usize,
+    domain: &str,
+    raw: RawEntry,
+) -> bool {
+    let (Some(nb), Some(na)) = (
+        raw.not_before.as_deref().and_then(parse_ts_ms),
+        raw.not_after.as_deref().and_then(parse_ts_ms),
+    ) else {
+        return true;
+    };
+    let dates = (nb, na);
+    let value = raw.name_value.unwrap_or_default();
+    for (i, raw_name) in value.split('\n').enumerate() {
+        if i >= MAX_NAMES_PER_ENTRY || *examined >= MAX_NAMES_EXAMINED {
+            return false;
+        }
+        *examined += 1;
+        let Some(n) = keep_name(raw_name, domain) else {
+            continue;
+        };
+        let slot = names.entry(n).or_insert(dates);
+        if dates > *slot {
+            *slot = dates;
+        }
+        // Bounded memory: only the first names in sorted order can be
+        // kept, so the rest is dropped as it grows.
+        if names.len() > 4 * MAX_HOSTNAMES {
+            while names.len() > MAX_HOSTNAMES + 1 {
+                names.pop_last();
             }
         }
     }
-    while names.len() > MAX_HOSTNAMES {
-        names.pop_last();
-        more = true;
+    true
+}
+
+/// Reads a JSON array entry by entry and keeps only the hostnames of
+/// `domain` (see [`keep_name`]), each with its newest certificate's dates.
+/// A `cut` body yields the whole entries before the cut, marked truncated; an
+/// unfinished body that was not cut is an error. Entries whose dates do not
+/// parse are skipped. At most [`MAX_NAMES_PER_ENTRY`] names per entry and
+/// [`MAX_NAMES_EXAMINED`] in all are examined; past either cap reading stops
+/// and the list is marked truncated. The error text carries nothing from the body.
+pub fn parse_crtsh(body: &[u8], cut: bool, domain: &str) -> Result<Hostnames, String> {
+    let mut names: BTreeMap<String, (i64, i64)> = BTreeMap::new();
+    let mut examined = 0usize;
+    let finish = |mut names: BTreeMap<String, (i64, i64)>, complete: bool| {
+        let mut more = false;
+        while names.len() > MAX_HOSTNAMES {
+            names.pop_last();
+            more = true;
+        }
+        Hostnames {
+            names,
+            truncated: more || !complete,
+        }
+    };
+    let partial = |names| {
+        if cut {
+            Ok(finish(names, false))
+        } else {
+            Err(NOT_A_LIST.to_string())
+        }
+    };
+    let mut pos = skip_ws(body, 0);
+    if body.get(pos) != Some(&b'[') {
+        return Err(NOT_A_LIST.into());
     }
-    Hostnames {
-        names,
-        truncated: more || !answer.complete,
+    pos += 1;
+    let mut first = true;
+    loop {
+        pos = skip_ws(body, pos);
+        match body.get(pos) {
+            None => return partial(names),
+            Some(b']') => {
+                if skip_ws(body, pos + 1) != body.len() {
+                    return Err(NOT_A_LIST.into());
+                }
+                return Ok(finish(names, true));
+            }
+            Some(b',') if !first => {
+                pos = skip_ws(body, pos + 1);
+                if pos >= body.len() {
+                    return partial(names);
+                }
+            }
+            Some(_) if first => {}
+            Some(_) => return Err(NOT_A_LIST.into()),
+        }
+        first = false;
+        let rest = body.get(pos..).unwrap_or(&[]);
+        let mut it = serde_json::Deserializer::from_slice(rest).into_iter::<RawEntry>();
+        match it.next() {
+            Some(Ok(raw)) => {
+                pos += it.byte_offset();
+                if !add_entry(&mut names, &mut examined, domain, raw) {
+                    // A cap was hit: what was read so far, marked cut.
+                    return Ok(finish(names, false));
+                }
+            }
+            Some(Err(e)) if e.is_eof() => return partial(names),
+            _ => return Err(NOT_A_LIST.into()),
+        }
     }
 }
 
@@ -200,7 +198,7 @@ pub fn ct_findings(domain: &str, h: &Hostnames, now_ms: i64) -> Vec<ExternalFind
     evidence.push('.');
     if h.truncated {
         evidence.push_str(&format!(
-            "\nThe list was cut at {MAX_HOSTNAMES} hostnames or the crt.sh answer was incomplete."
+            "\nThe list may be incomplete: it was cut at {MAX_HOSTNAMES} hostnames, or the crt.sh answer was not read in full."
         ));
     }
     listed.clear();
@@ -266,8 +264,8 @@ mod tests {
         format!("[{}]", entries.join(",")).into_bytes()
     }
 
-    fn answer(entries: &[String]) -> CrtAnswer {
-        parse_crtsh(&body(entries), false).unwrap()
+    fn answer(entries: &[String]) -> Hostnames {
+        parse_crtsh(&body(entries), false, D).unwrap()
     }
 
     fn now() -> i64 {
@@ -281,7 +279,7 @@ mod tests {
             "2026-01-01T00:00:00",
             "2027-01-01T00:00:00",
         )]);
-        let h = hostnames_for(D, &a);
+        let h = a;
         assert_eq!(
             h.names.keys().collect::<Vec<_>>(),
             ["*.example.com", "example.com", "www.example.com"]
@@ -296,29 +294,29 @@ mod tests {
             .collect();
         let full = body(&e);
         let cut_at = full.len() - e[2].len() / 2;
-        let a = parse_crtsh(&full[..cut_at], true).unwrap();
-        assert_eq!(a.entries.len(), 2);
-        assert!(!a.complete);
-        let a = parse_crtsh(&full, false).unwrap();
-        assert_eq!(a.entries.len(), 3);
-        assert!(a.complete);
-        let a = parse_crtsh(b"[]", false).unwrap();
-        assert!(a.entries.is_empty());
-        assert!(a.complete);
-        let a = parse_crtsh(b"  [ ]  ", false).unwrap();
-        assert!(a.complete);
-        assert!(parse_crtsh(b"<html>", false).is_err());
-        assert!(parse_crtsh(b"<html>", true).is_err());
-        assert!(parse_crtsh(b"", false).is_err());
+        let a = parse_crtsh(&full[..cut_at], true, D).unwrap();
+        assert_eq!(a.names.len(), 2);
+        assert!(a.truncated);
+        let a = parse_crtsh(&full, false, D).unwrap();
+        assert_eq!(a.names.len(), 3);
+        assert!(!a.truncated);
+        let a = parse_crtsh(b"[]", false, D).unwrap();
+        assert!(a.names.is_empty());
+        assert!(!a.truncated);
+        let a = parse_crtsh(b"  [ ]  ", false, D).unwrap();
+        assert!(!a.truncated);
+        assert!(parse_crtsh(b"<html>", false, D).is_err());
+        assert!(parse_crtsh(b"<html>", true, D).is_err());
+        assert!(parse_crtsh(b"", false, D).is_err());
         // Not cut, yet unfinished: an error, not a short answer.
-        assert!(parse_crtsh(&full[..cut_at], false).is_err());
-        assert!(parse_crtsh(b"[{}, 5]", false).is_err());
-        assert!(parse_crtsh(b"[{}] trailing", false).is_err());
+        assert!(parse_crtsh(&full[..cut_at], false, D).is_err());
+        assert!(parse_crtsh(b"[{}, 5]", false, D).is_err());
+        assert!(parse_crtsh(b"[{}] trailing", false, D).is_err());
         // Deep nesting does not overflow the stack.
         let deep = format!("[{}{}]", "[".repeat(100_000), "]".repeat(100_000));
-        assert!(parse_crtsh(deep.as_bytes(), false).is_err());
+        assert!(parse_crtsh(deep.as_bytes(), false, D).is_err());
         // Error text carries nothing from the body.
-        let e = parse_crtsh(b"<script>x</script>", false).unwrap_err();
+        let e = parse_crtsh(b"<script>x</script>", false, D).unwrap_err();
         assert!(!e.contains("script"), "{e}");
     }
 
@@ -328,21 +326,18 @@ mod tests {
             entry("a.example.com", "yesterday", "2027-01-01"),
             entry("b.example.com", "2026-01-01", "2027-01-01"),
         ]);
-        let h = hostnames_for(D, &a);
-        assert_eq!(h.names.keys().collect::<Vec<_>>(), ["b.example.com"]);
+        assert_eq!(a.names.keys().collect::<Vec<_>>(), ["b.example.com"]);
     }
 
     #[test]
     fn more_than_500_names_are_cut() {
         let names: Vec<String> = (0..501).map(|i| format!("h{i:03}.example.com")).collect();
         let a = answer(&[entry(&names.join("\n"), "2026-01-01", "2027-01-01")]);
-        let h = hostnames_for(D, &a);
-        assert_eq!(h.names.len(), 500);
-        assert!(h.truncated);
+        assert_eq!(a.names.len(), 500);
+        assert!(a.truncated);
         // An incomplete answer is marked truncated too.
-        let mut a = answer(&[entry("x.example.com", "2026-01-01", "2027-01-01")]);
-        a.complete = false;
-        assert!(hostnames_for(D, &a).truncated);
+        let b = body(&[entry("x.example.com", "2026-01-01", "2027-01-01")]);
+        assert!(parse_crtsh(&b[..b.len() - 1], true, D).unwrap().truncated);
     }
 
     #[test]
@@ -355,13 +350,55 @@ mod tests {
             "2026-01-01",
             "2027-01-01",
         )]);
-        let h = hostnames_for(D, &a);
-        assert_eq!(h.names.keys().collect::<Vec<_>>(), ["ok.example.com"]);
+        assert_eq!(a.names.keys().collect::<Vec<_>>(), ["ok.example.com"]);
     }
 
     fn hosts(v: &[(&str, &str, &str)]) -> Hostnames {
         let entries: Vec<String> = v.iter().map(|(n, b, a)| entry(n, b, a)).collect();
-        hostnames_for(D, &answer(&entries))
+        answer(&entries)
+    }
+
+    #[test]
+    fn hostile_body_stays_bounded_and_is_cut() {
+        // One entry of millions of tiny names: only names of the domain are
+        // held, and the per-entry cap stops the read.
+        let tiny = "a\n".repeat(2_000_000);
+        let h = parse_crtsh(&body(&[entry(&tiny, "2026-01-01", "2027-01-01")]), false, D).unwrap();
+        assert!(h.names.is_empty());
+        assert!(h.truncated);
+        // Many entries under the per-entry cap: the total cap stops the read.
+        let per = "x.example.com\n".repeat(MAX_NAMES_PER_ENTRY - 1);
+        let e = entry(&per, "2026-01-01", "2027-01-01");
+        let n = MAX_NAMES_EXAMINED / (MAX_NAMES_PER_ENTRY - 1) + 2;
+        let h = parse_crtsh(&body(&vec![e; n]), false, D).unwrap();
+        assert_eq!(h.names.keys().collect::<Vec<_>>(), ["x.example.com"]);
+        assert!(h.truncated);
+        // Distinct names of the domain across entries: at most 500 kept.
+        let many: Vec<String> = (0..3000)
+            .map(|i| entry(&format!("h{i:04}.example.com"), "2026-01-01", "2027-01-01"))
+            .collect();
+        let h = parse_crtsh(&body(&many), false, D).unwrap();
+        assert_eq!(h.names.len(), MAX_HOSTNAMES);
+        assert!(h.truncated);
+        // Exactly at the per-entry cap is whole.
+        let names: Vec<String> = (0..MAX_NAMES_PER_ENTRY)
+            .map(|i| format!("h{i}.example.com"))
+            .collect();
+        let h = parse_crtsh(
+            &body(&[entry(&names.join("\n"), "2026-01-01", "2027-01-01")]),
+            false,
+            D,
+        )
+        .unwrap();
+        assert_eq!(h.names.len(), MAX_HOSTNAMES);
+        let few: Vec<String> = (0..10).map(|i| format!("h{i}.example.com")).collect();
+        let h = parse_crtsh(
+            &body(&[entry(&few.join("\n"), "2026-01-01", "2027-01-01")]),
+            false,
+            D,
+        )
+        .unwrap();
+        assert!(!h.truncated);
     }
 
     #[test]
