@@ -34,6 +34,8 @@ public final class NetworkStore {
     public let tlsi = TlsiModel()
     /// The Threat Intel page's lists and update.
     public let intel = IntelModel()
+    /// The Assessment page's External posture card.
+    public let external = ExternalModel()
     /// Bumped on every change so views can animate or throttle.
     public private(set) var revision: UInt64 = 0
     /// When paused, updates are buffered by the daemon-side snapshot instead.
@@ -74,6 +76,14 @@ public final class NetworkStore {
             }
             self.request(make, reply: reply)
         }
+        external.send = { [weak self] make, reply in
+            guard let self else { return }
+            guard self.client.state.isConnected else {
+                reply(.error(ErrorMsg(id: nil, code: ErrorCode.unavailable.rawValue, message: "Not connected to the daemon.")))
+                return
+            }
+            self.request(make, reply: reply)
+        }
     }
 
     public func start() { client.start() }
@@ -98,14 +108,20 @@ public final class NetworkStore {
         tlsi.supported = client.capabilities.contains("tlsi")
         intel.reset()
         intel.supported = client.capabilities.contains("intel")
+        // The card keeps showing the same engagement across a reconnect.
+        let externalEngagement = external.engagementID
+        external.reset()
+        external.supported = client.capabilities.contains("external")
         var topics: [Topic] = [.flows, .apps, .dns, .status, .findings, .rules, .devices]
         if assess.supported == true { topics.append(.assess) }
         if tlsi.supported == true { topics.append(.tlsi) }
         if intel.supported == true { topics.append(.intel) }
+        if external.supported == true { topics.append(.external) }
         client.send(.subscribe(id: client.makeID(), topics: topics))
         if tlsi.supported == true { tlsi.refresh() }
         if assess.supported == true { assess.refresh() }
         if intel.supported == true { intel.refresh() }
+        if external.supported == true, let id = externalEngagement { external.load(id) }
     }
 
     private func failPending(_ message: String) {
@@ -381,6 +397,8 @@ public final class NetworkStore {
             tlsi.apply(msg)
         case .intelStatus:
             intel.apply(msg)
+        case .externalPosture:
+            external.apply(msg)
         default:
             break
         }

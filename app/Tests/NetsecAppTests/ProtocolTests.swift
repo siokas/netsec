@@ -157,6 +157,51 @@ struct ProtocolTests {
         }
     }
 
+    @Test("External posture messages decode and encode like the Rust fixtures")
+    func externalMessages() throws {
+        func object(_ d: Data) throws -> NSDictionary {
+            try #require(JSONSerialization.jsonObject(with: d) as? NSDictionary)
+        }
+        guard case .externalPosture(let p) = try ServerMessage.decode(try fixture("server_external_posture.json")) else {
+            Issue.record("external_posture"); return
+        }
+        #expect(p.id == 72 && !p.running && p.state == "done")
+        #expect(p.steps.count == 3)
+        #expect(p.steps[1].state == .failed)
+        #expect(p.steps[2].message == "switched off in the daemon's config (external.internetdb = false)")
+        #expect(p.hostnames.first?.names == ["example.com", "www.example.com"])
+        #expect(p.findings[0].key == "example.com|ext.dmarc|p_none" && p.findings[0].severity == .medium)
+        #expect(p.crtsh && !p.internetdb)
+        #expect(ServerMessage.externalPosture(p).replyID == 72)
+
+        guard case .engagements(let e) = try ServerMessage.decode(try fixture("server_engagements.json")) else {
+            Issue.record("engagements"); return
+        }
+        #expect(e.items[0].domains == ["example.com"])
+        #expect(e.items[0].publicAddresses == ["203.0.113.10"])
+        // An engagement from an older daemon has neither key.
+        let old = Data(#"{"type":"engagements","items":[{"id":"e","client":"c","scope":["10.0.0.0/24"],"authorised_by":"a","starts_ms":0,"ends_ms":1}]}"#.utf8)
+        guard case .engagements(let o) = try ServerMessage.decode(old) else { Issue.record("old"); return }
+        #expect(o.items[0].domains.isEmpty && o.items[0].publicAddresses.isEmpty)
+
+        let eid = "0b9f3a52-6c1e-4f0e-9a39-2f4f5d6a7c11"
+        let draft = EngagementDraft(client: "Acme Ltd", scope: [], authorisedBy: "J. Papadopoulos, IT Manager",
+                                    note: "SOW-2026-014", startsMs: 1765800000000, endsMs: 1766400000000,
+                                    domains: ["example.com"], publicAddresses: ["203.0.113.10"])
+        let pairs: [(ClientMessage, String)] = [
+            (.createEngagement(id: 70, draft: draft), "client_create_engagement_external.json"),
+            (.updateExternalScope(id: 71, engagementId: eid, domains: ["example.com"], publicAddresses: ["203.0.113.10"]),
+             "client_update_engagement_external.json"),
+            (.startExternal(id: 72, engagementId: eid), "client_start_external.json"),
+            (.cancelExternal(id: 73), "client_cancel_external.json"),
+            (.getExternal(id: 74, engagementId: eid), "client_get_external.json"),
+        ]
+        for (msg, file) in pairs {
+            #expect(try object(msg.encoded()) == (try object(fixture(file))), "\(file)")
+        }
+        #expect(Topic.external.rawValue == "external")
+    }
+
     @Test("The NVD key is in the update request only, and never in a printed message")
     func nvdKeyNeverPrinted() throws {
         let with = ClientMessage.updateCveDb(id: 1, nvdApiKey: "SECRET-KEY-123")

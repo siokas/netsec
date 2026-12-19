@@ -15,7 +15,7 @@ public enum FlowState: String, Codable, Sendable { case active, closed }
 public enum NameSource: String, Codable, Sendable { case sni, dns, none }
 public enum SigningStatus: String, Codable, Sendable { case valid, adhoc, unsigned, invalid, unknown }
 public enum CaptureMode: String, Codable, Sendable { case pktap, bpf, replay }
-public enum Topic: String, Codable, Sendable { case flows, apps, dns, status, findings, rules, devices, assess, tlsi, intel }
+public enum Topic: String, Codable, Sendable { case flows, apps, dns, status, findings, rules, devices, assess, tlsi, intel, external }
 public enum Severity: String, Codable, Sendable, CaseIterable, Comparable, Hashable {
     case info, low, medium, high, critical
     /// A severity this app does not know (a newer daemon). Shown as a risk, never as clean.
@@ -865,6 +865,12 @@ public enum ClientMessage: Sendable {
     /// `abuseChKey` is optional and is sent in this one request only. Never log it.
     case updateIntel(id: UInt64, abuseChKey: String?)
     case cancelIntelUpdate(id: UInt64)
+    case startExternal(id: UInt64, engagementId: String)
+    case cancelExternal(id: UInt64)
+    case getExternal(id: UInt64, engagementId: String)
+    /// `update_engagement` with only `domains` and `public_addresses` (each replaces the stored list).
+    /// Send only to a daemon with the `external` capability.
+    case updateExternalScope(id: UInt64, engagementId: String, domains: [String], publicAddresses: [String])
 
     public static let protocolVersion: UInt32 = 1
 
@@ -962,6 +968,15 @@ public enum ClientMessage: Sendable {
             ["type": "update_intel", "id": id].merging(key.map { ["abuse_ch_key": $0] } ?? [:]) { a, _ in a }
         case .cancelIntelUpdate(let id):
             ["type": "cancel_intel_update", "id": id]
+        case .startExternal(let id, let eid):
+            ["type": "start_external", "id": id, "engagement_id": eid]
+        case .cancelExternal(let id):
+            ["type": "cancel_external", "id": id]
+        case .getExternal(let id, let eid):
+            ["type": "get_external", "id": id, "engagement_id": eid]
+        case .updateExternalScope(let id, let eid, let domains, let addresses):
+            ["type": "update_engagement", "id": id, "engagement_id": eid,
+             "domains": domains, "public_addresses": addresses]
         }
         return try JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys])
     }
@@ -1005,13 +1020,18 @@ public struct Engagement: Codable, Sendable, Hashable, Identifiable {
     public var intrusive: [String]
     public var createdMs: Int64
     public var state: EngagementState
+    /// Public DNS names for the external checks (empty from a daemon without `external`).
+    public var domains: [String]
+    /// Public IPv4 addresses for the external lookups (empty from a daemon without `external`).
+    public var publicAddresses: [String]
 
     public init(id: String, client: String, scope: [String], authorisedBy: String, authorisationNote: String? = nil,
                 startsMs: Int64, endsMs: Int64, intrusive: [String] = [], createdMs: Int64 = 0,
-                state: EngagementState = .active) {
+                state: EngagementState = .active, domains: [String] = [], publicAddresses: [String] = []) {
         self.id = id; self.client = client; self.scope = scope; self.authorisedBy = authorisedBy
         self.authorisationNote = authorisationNote; self.startsMs = startsMs; self.endsMs = endsMs
         self.intrusive = intrusive; self.createdMs = createdMs; self.state = state
+        self.domains = domains; self.publicAddresses = publicAddresses
     }
 
     public init(from decoder: Decoder) throws {
@@ -1026,6 +1046,8 @@ public struct Engagement: Codable, Sendable, Hashable, Identifiable {
         intrusive = try c.decodeIfPresent([String].self, forKey: .intrusive) ?? []
         createdMs = try c.decodeIfPresent(Int64.self, forKey: .createdMs) ?? 0
         state = try c.decodeIfPresent(EngagementState.self, forKey: .state) ?? .active
+        domains = try c.decodeIfPresent([String].self, forKey: .domains) ?? []
+        publicAddresses = try c.decodeIfPresent([String].self, forKey: .publicAddresses) ?? []
     }
 }
 
@@ -1038,11 +1060,17 @@ public struct EngagementDraft: Sendable, Hashable {
     public var startsMs: Int64
     public var endsMs: Int64
     public var intrusive: [String]
+    /// Sent only when not empty, so a daemon without `external` never sees the key.
+    public var domains: [String]
+    /// Sent only when not empty, so a daemon without `external` never sees the key.
+    public var publicAddresses: [String]
 
     public init(client: String, scope: [String], authorisedBy: String, note: String? = nil,
-                startsMs: Int64, endsMs: Int64, intrusive: [String] = []) {
+                startsMs: Int64, endsMs: Int64, intrusive: [String] = [],
+                domains: [String] = [], publicAddresses: [String] = []) {
         self.client = client; self.scope = scope; self.authorisedBy = authorisedBy; self.note = note
         self.startsMs = startsMs; self.endsMs = endsMs; self.intrusive = intrusive
+        self.domains = domains; self.publicAddresses = publicAddresses
     }
 
     var jsonObject: [String: Any] {
@@ -1051,6 +1079,8 @@ public struct EngagementDraft: Sendable, Hashable {
             "starts_ms": startsMs, "ends_ms": endsMs, "intrusive": intrusive,
         ]
         if let note, !note.isEmpty { o["note"] = note }
+        if !domains.isEmpty { o["domains"] = domains }
+        if !publicAddresses.isEmpty { o["public_addresses"] = publicAddresses }
         return o
     }
 }

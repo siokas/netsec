@@ -30,6 +30,8 @@ extension AssessConfidence {
 struct AssessView: View {
     @Environment(NetworkStore.self) private var store
     @State private var showEditor = false
+    /// The engagement whose external scope is being edited.
+    @State private var scopeEditing: Engagement?
     @State private var confirmClose = false
     @State private var selection: String?
     @SceneStorage("assess.inspector") private var showInspector = true
@@ -70,6 +72,7 @@ struct AssessView: View {
                     .inspectorColumnWidth(min: 260, ideal: 320, max: 460)
             }
             .sheet(isPresented: $showEditor) { EngagementEditor() }
+            .sheet(item: $scopeEditing) { e in ExternalScopeEditor(engagement: e) }
             .sheet(item: $report) { r in ReportSheet(html: r.html, client: r.client) }
             .alert("Assessment", isPresented: Binding(get: { model.actionError != nil }, set: { if !$0 { model.clearErrors() } })) {
                 Button("OK") {}
@@ -86,6 +89,16 @@ struct AssessView: View {
             .task(id: store.client.state.isConnected) {
                 if store.client.state.isConnected, model.supported == true { model.refresh() }
             }
+            .task(id: externalLoadKey) {
+                if store.client.state.isConnected, store.external.supported == true, let id = model.selectedEngagementID {
+                    store.external.load(id)
+                }
+            }
+    }
+
+    /// Changes when the external posture card must ask for the selected engagement's posture.
+    private var externalLoadKey: String {
+        "\(model.selectedEngagementID ?? "")|\(store.client.state.isConnected)|\(store.external.supported == true)"
     }
 
     private var selectedFinding: AssessFinding? {
@@ -146,6 +159,7 @@ struct AssessView: View {
                 cveSection
                 runSection(e)
                 findingsSections
+                ExternalPostureSection(engagement: e)
             }
             .formStyle(.grouped)
         } else {
@@ -159,7 +173,17 @@ struct AssessView: View {
     private func engagementSection(_ e: Engagement) -> some View {
         Section {
             LabeledContent("Client", value: e.client)
-            LabeledContent("Scope") { Text(e.scope.joined(separator: ", ")).monospaced().textSelection(.enabled) }
+            LabeledContent("Scope") {
+                Text(e.scope.isEmpty ? "None" : e.scope.joined(separator: ", ")).monospaced().textSelection(.enabled)
+            }
+            if !e.domains.isEmpty {
+                LabeledContent("Domains") { Text(e.domains.joined(separator: ", ")).monospaced().textSelection(.enabled) }
+            }
+            if !e.publicAddresses.isEmpty {
+                LabeledContent("Public addresses") {
+                    Text(e.publicAddresses.joined(separator: ", ")).monospaced().textSelection(.enabled)
+                }
+            }
             LabeledContent("Authorised by", value: e.authorisedBy)
             if let n = e.authorisationNote, !n.isEmpty { LabeledContent("Note", value: n) }
             LabeledContent("Window") {
@@ -169,6 +193,10 @@ struct AssessView: View {
                 IntrusiveChecksList(selected: Binding(
                     get: { Set(e.intrusive) },
                     set: { new in model.setIntrusive(e.id, checks: IntrusiveCheck.known.map(\.id).filter { new.contains($0) }) }))
+                if store.external.supported == true {
+                    Button("Edit External Scope…") { scopeEditing = e }
+                        .help("Change the domains and public addresses of this engagement")
+                }
                 Button("Close Engagement…", role: .destructive) { confirmClose = true }
                     .help("Ends the engagement: it can’t be assessed again")
             } else {
