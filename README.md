@@ -244,6 +244,50 @@ Includes templates from ProjectDiscovery nuclei-templates (MIT), see `crates/ass
 - Only IPv4 devices on a network this Mac is attached to can be assessed, as in Devices.
 - netsec does not read patch levels from inside a device (no SSH or WinRM), and it does not fix anything.
 
+### External posture
+
+An engagement can also list the client's public **domains** and **public addresses**. The External posture card on the Assessment page checks them, separately from the device assessment, when you click Run External Checks. Every check is a lookup at a third party; no packet is sent to the client's own hosts. An engagement may list no private ranges when it lists domains or public addresses; a device assessment of such an engagement is refused. In the app, the domain and address fields appear only when the daemon supports external checks. The checks answer three questions for the report:
+
+1. Can someone send email that pretends to come from the client's domain? (SPF, DMARC, DKIM)
+2. Which hostnames of the client appear in public certificate logs, and is a certificate about to lapse? (crt.sh)
+3. What does Shodan already list for the client's public addresses? (Shodan InternetDB, off by default)
+
+**What is checked.** Each finding carries numbered steps to fix it.
+
+| Check | Raises |
+|---|---|
+| SPF (`ext.spf`, TXT at the domain) | Medium: no SPF record, more than one, `?all`, or no `all` and no `redirect`. High: `+all` or a bare `all`. Low: more than 10 DNS-querying terms counted through `include` and `redirect` (followed to depth 10 and at most 30 lookups, loops detected), or the `ptr` mechanism. `~all` and `-all` raise nothing |
+| DMARC (`ext.dmarc`, TXT at `_dmarc.<domain>`) | Medium: no DMARC record, more than one, `p=none`, or no valid `p=`. Low: `pct` below 100 with `quarantine` or `reject`, `sp=none` while `p` is stricter, no `rua` address |
+| DKIM (`ext.dkim`, TXT at `<selector>._domainkey.<domain>`) | Tries 20 common selectors plus `external.dkim_selectors`. Info: no key found among them, with the note that a key under another selector cannot be ruled out. Medium: an RSA key shorter than 1024 bits. Low: a key of 1024 bits. The size is estimated from the length of `p=`; `ed25519` keys raise nothing and an empty `p=` (a revoked key) is ignored. When a lookup fails, DKIM stops there and claims nothing missing |
+| Certificate transparency (`ext.ct`, crt.sh) | Info per domain: how many hostnames appear in the logs (up to 500 stored, 50 listed in the evidence). Low per hostname (at most 20 per domain) whose newest logged certificate expired in the last 30 days or expires within 14 days; the wording says a renewal may not be logged yet |
+| Exposure (`ext.exposure`, Shodan InternetDB) | Info per address: the ports, hostnames, tags and software Shodan lists. One finding per address when Shodan lists CVEs (up to 30 named), worded "not verified by netsec": High when one of them is in the local CVE database's known-exploited (CISA KEV) list, otherwise Medium (also when there is no CVE database). A 404 answer is taken as "no data for this address" |
+
+Whether the domain has MX records goes into the evidence; no MX is not a finding. The domain entered is taken as the organisational domain: DMARC is not looked up at a parent domain. SPF `include` targets with underscores are followed.
+
+**What is sent, and to whom.**
+- TXT and MX queries for each domain to this Mac's DNS resolvers, or to `external.resolvers` when set. The resolvers are read when the run starts; when netsec's own DNS resolver is on, the run uses the servers it forwards to, never `127.0.0.1`. **When this Mac is on the client's network, its DNS resolver may be the client's own server.**
+- One HTTPS request per domain to crt.sh, with the domain name.
+- When switched on, one HTTPS request per public address to Shodan InternetDB, with the address.
+- At most one request per second to each HTTPS service. Nothing is sent to the client's systems, and addresses that hostnames resolve to are not looked up.
+
+The DNS client asks one question per query over UDP (3 s timeout, one retry, at the next resolver when there is one), switches to TCP when the answer is truncated, reads at most 64 KiB, and accepts a reply only when its id and question match. The HTTPS client uses https only, sends no `Referer`, follows a redirect only to the same host over https (at most 5), stops after 30 s and reads at most 16 MiB from crt.sh (a longer answer is read up to its last whole entry) and 64 KiB from InternetDB. Its errors are categories and never carry a URL.
+
+**When a run may start.** Assessment must be allowed (not replay mode, not `--no-assess`, `assess.enabled = true`), `external.enabled` must be true, the engagement must be active and the current time inside its window (checked once, when the run starts), and it must list at least one domain or public address. Only the domains and addresses on the engagement are looked up. Device assessments, CVE database updates and external runs share one job slot, so only one of them runs at a time. A run needs no network attachment, no device inventory and no CVE database; it reads the known-exploited list from the CVE database when the file is there. Each check of each target writes one audit entry (`ext.spf`, `ext.dmarc`, `ext.dkim`, `ext.ct`, `ext.exposure`) naming where it sent what, for example "14 DNS queries to 192.0.2.53" or "1 HTTPS request to crt.sh". If the audit log cannot be written, the run stops. Changing an engagement's ranges, domains or addresses also writes an audit entry.
+
+**Steps fail on their own.** The run has three steps, `email` (DNS), `ct` (crt.sh) and `exposure` (InternetDB). A step that cannot run is shown as not run with the reason (no domains, no addresses, switched off). A step whose lookups fail is shown as failed with the first error, and the other steps still run.
+
+**Stored results.** The last run of each engagement is kept in `/usr/local/etc/netsec/external.json` (root, 0600, written atomically): when it ran, how each step ended, the hostnames per domain and the findings. A finding from an earlier run that is not raised again becomes resolved only when its check finished for that domain or address in this run; a failed, skipped or cancelled check resolves nothing, and a hostname's certificate finding resolves only when the domain's crt.sh answer was read whole (not cut at 500 hostnames or 16 MiB). If `external.json` is damaged, external runs are refused with a message saying so, and the file is never overwritten; move it aside to start again. The report gains an External posture section with the sources, what was sent, the findings and the hostnames, and its executive summary counts the open external findings.
+
+**Shodan InternetDB is off by default.** Its terms (read on 2026-12-19) make it free for non-commercial use only: "If you're using the InternetDB API to make money then you need an enterprise license." Client work therefore needs a Shodan enterprise licence. Switch it on with `internetdb = true` only if you have one. Shodan says it refreshes this data weekly, so it may be out of date, and the CVEs it lists are not verified by netsec.
+
+**Configuration.** In `[external]` of `netsecd.toml`: `enabled` (default `true`), `path` (default `/usr/local/etc/netsec/external.json`), `crtsh` (default `true`), `crtsh_url` (an `https://` address with `{domain}` once), `internetdb` (default `false`), `internetdb_url` (an `https://` address with `{address}` once), `dkim_selectors` (at most 32, of `a-z 0-9 . _ -`) and `resolvers` (at most 8 IP addresses, no loopback; empty means this Mac's resolvers). Unknown keys are refused.
+
+**Not verified.**
+- How InternetDB answers for an address it has no data on (taken to be 404), its rate limits, and IPv6.
+- crt.sh's terms, rate limits and reliability. It is known to time out.
+- The crt.sh address form `?Identity=<domain>&deduplicate=Y&output=json` is not documented by crt.sh, so it is a config value.
+- No test contacts a live DNS server, crt.sh or InternetDB: the tests use canned DNS answers and canned HTTPS answers. Apart from two format checks made while designing this (2026-12-19), the feature has not been run against the live services.
+
 ## TLS inspection
 
 The TLS Inspection page shows the HTTPS requests and responses of apps you select. It is off until you create a local CA, trust it yourself and select at least one app. It is watch-only: nothing is modified, blocked or injected.
@@ -389,6 +433,7 @@ make status
 | Created by the daemon when you select apps for TLS inspection: selected apps and bypass list (root, 0600) | `/usr/local/etc/netsec/tlsi.json` |
 | Created by the daemon when you use Assessment: engagements (root, 0600) | `/usr/local/etc/netsec/engagements.json` |
 | Created by the daemon when you run an assessment: findings per engagement (root, 0600) | `/usr/local/etc/netsec/assessments.json` |
+| Created by the daemon when you run external checks: the last external result per engagement (root, 0600) | `/usr/local/etc/netsec/external.json` |
 | Created by the daemon when you update the threat-intel lists: the lists (root, 0600) | `/usr/local/etc/netsec/intel.json` |
 | Created by the daemon when you update the CVE database: the CVE store (root, 0600), with SQLite's `cve.db-wal` and `cve.db-shm` beside it while it is open | `/usr/local/etc/netsec/cve.db` |
 | Created by `install`: directory for the resolver marker and the assessment audit log (root:wheel, 0755). The daemon writes `resolver.marker` there while the resolver is on, and `assess-audit.log` (root, 0600) when an active check runs | `/usr/local/var/netsec/` |
@@ -433,9 +478,9 @@ make verify-removed
 1. Stops the daemon (`launchctl bootout system/com.netsec.daemon`). A daemon that stops normally removes its pf rules and releases its pf token itself.
 2. Flushes the pf anchor `com.apple/netsec`.
 3. Releases a leftover pf token from `/var/run/netsecd.pftoken`, if one exists (`pfctl -X <token>`, only when the file holds a plain number).
-4. Deletes every path in the install table above, including the configuration, your rules, the device inventory, the resolver choice, the engagements, findings, CVE database and threat-intel lists, `/usr/local/var/netsec` (with the audit log) and the logs. The DNS override itself needs no cleanup: it exists only in the memory of the running daemon's configd session.
+4. Deletes every path in the install table above, including the configuration, your rules, the device inventory, the resolver choice, the engagements, findings, external results, CVE database and threat-intel lists, `/usr/local/var/netsec` (with the audit log) and the logs. The DNS override itself needs no cleanup: it exists only in the memory of the running daemon's configd session.
 
-`verify-removed` checks each one (including `cve.db`, `intel.json` and `assess-audit.log` by name), checks that netsec's own DNS entry `State:/Network/Service/netsec/DNS` is gone (a failed `scutil` read counts as a failure, not as clean), and prints `netsec is fully removed.` when nothing is left.
+`verify-removed` checks each one (including `cve.db`, `intel.json`, `external.json` and `assess-audit.log` by name), checks that netsec's own DNS entry `State:/Network/Service/netsec/DNS` is gone (a failed `scutil` read counts as a failure, not as clean), and prints `netsec is fully removed.` when nothing is left.
 
 To check by hand:
 
@@ -447,6 +492,7 @@ ls /usr/local/libexec/netsecd /usr/local/etc/netsec /var/log/netsec \
    /var/run/netsecd.pftoken /Applications/Netsec.app   # "No such file or directory" for each
 ls /usr/local/var/netsec                         # "No such file or directory"
 ls /usr/local/etc/netsec/cve.db /usr/local/etc/netsec/intel.json \
+   /usr/local/etc/netsec/external.json \
    /usr/local/var/netsec/assess-audit.log         # "No such file or directory" for each
 echo "show State:/Network/Service/netsec/DNS" | scutil   # "No such key"
 sudo pfctl -a com.apple/netsec -s rules          # no output
@@ -513,6 +559,7 @@ One trace stays outside this list. macOS keeps a record of past background items
 - **Assessment: Nuclei templates are a subset.** About half of the upstream templates in the three folders are left out, most of them because they follow redirects. A device that redirects `/` to a login page is therefore missed by many panel templates. A template match is a lead to check by hand, not proof. A request that gets no reply counts as "no match", so a finding can be marked resolved by a run in which the device did not answer; it comes back on the next run that reaches it.
 - **Assessment: the CVE database is manual.** It is only as fresh as your last update, and an empty one blocks runs.
 - **Assessment: reports are one frame.** A very large report may need findings acknowledged or resolved, or the scope narrowed. A device inventory older than 24 hours still runs, with a warning.
+- **External posture: email records, certificate logs and Shodan only.** No DNSSEC, CAA, MTA-STS, TLS-RPT or BIMI checks. DKIM selectors cannot be listed, so "no key found" covers only the selectors tried. The domain entered is taken as the organisational domain. Public addresses are IPv4 only. There are no scheduled runs, and external findings cannot be acknowledged. See [External posture](#external-posture).
 - **Threat intel: exact hosts, public lists, this Mac only.** A subdomain of a listed host does not match, a match is not proof of infection, and the URLhaus and ThreatFox parsers have not been verified against a live keyed download. See [Threat intelligence](#threat-intelligence).
 - **TLS inspection: your Mac only, selected apps only.** It does not see apps that ignore the system proxy, QUIC or HTTP/3, or HTTP/2-only hosts. See [TLS inspection](#tls-inspection).
 - **Packets pf drops never reach capture**, so blocked connection attempts do not show up as flows.

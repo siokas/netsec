@@ -849,6 +849,27 @@ mod tests {
     }
 
     #[test]
+    fn example_config_has_external_section() {
+        let text = include_str!("../../../packaging/netsecd.toml.example");
+        assert!(text.contains("[external]"));
+        assert!(text.contains("enterprise licence"));
+        let cfg: Config = toml::from_str(text).unwrap();
+        cfg.validate().unwrap();
+        let d = ExternalConfig::default();
+        assert_eq!(
+            cfg.external.path,
+            PathBuf::from("/usr/local/etc/netsec/external.json")
+        );
+        assert!(!cfg.external.internetdb);
+        assert_eq!(cfg.external.enabled, d.enabled);
+        assert_eq!(cfg.external.crtsh, d.crtsh);
+        assert_eq!(cfg.external.crtsh_url, d.crtsh_url);
+        assert_eq!(cfg.external.internetdb_url, d.internetdb_url);
+        assert!(cfg.external.dkim_selectors.is_empty());
+        assert!(cfg.external.resolvers.is_empty());
+    }
+
+    #[test]
     fn devices_section_is_range_checked() {
         let cfg: Config = toml::from_str("").unwrap();
         assert!(cfg.devices.enabled);

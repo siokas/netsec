@@ -27,6 +27,7 @@ TLSI_PORT_SH = p=$$( [ -r $(CONF) ] && awk '/^[[:space:]]*\[/ { s = ($$0 ~ /^[[:
 TLSI_ENTRY_SH = grep -Eq '^[[:space:]]*(HTTP|HTTPS)Proxy[[:space:]]*:[[:space:]]*(127\.0\.0\.1|::1)[[:space:]]*$$' <<<"$$proxy" && grep -Eq '^[[:space:]]*(HTTP|HTTPS)Port[[:space:]]*:[[:space:]]*'"$$p"'[[:space:]]*$$' <<<"$$proxy"
 ASSESSMENTS := $(CONF_DIR)/assessments.json
 INTEL      := $(CONF_DIR)/intel.json
+EXTERNAL   := $(CONF_DIR)/external.json
 VAR_DIR    := /usr/local/var/netsec
 ASSESS_AUDIT := $(VAR_DIR)/assess-audit.log
 PLIST      := /Library/LaunchDaemons/$(LABEL).plist
@@ -173,7 +174,7 @@ verify-removed: ## Check that nothing netsec installed is left behind
 	@ok=1; \
 	for p in $(DAEMON_DST) $(PLIST) $(CONF_DIR) $(LOG_DIR) $(VAR_DIR) $(SOCKET) $(PF_TOKEN) $(APP_DST) \
 		$(CVE_DB) $(CVE_DB)-wal $(CVE_DB)-shm $(ENGAGEMENTS) $(ASSESSMENTS) $(ASSESS_AUDIT) \
-		$(TLSI_CA_KEY) $(TLSI_CA_PEM) $(TLSI_STATE) $(INTEL); do \
+		$(TLSI_CA_KEY) $(TLSI_CA_PEM) $(TLSI_STATE) $(INTEL) $(EXTERNAL); do \
 		if [ -e $$p ]; then echo "still present: $$p"; ok=0; fi; done; \
 	if launchctl print system/$(LABEL) >/dev/null 2>&1; then echo "still loaded: $(LABEL)"; ok=0; fi; \
 	if pgrep -x netsecd >/dev/null; then echo "still running: netsecd"; ok=0; fi; \
@@ -208,6 +209,9 @@ status: ## Show whether the daemon is loaded and running
 	@if [ -f $(INTEL) ]; then echo "intel: threat-intel lists present ($(INTEL))"; \
 	elif [ -d $(CONF_DIR) ] && [ ! -r $(CONF_DIR) ]; then echo "intel: cannot tell (config dir is root-only)"; \
 	else echo "intel: no threat-intel lists yet ($(INTEL))"; fi
+	@if [ -f $(EXTERNAL) ]; then echo "external: posture results present ($(EXTERNAL))"; \
+	elif [ -d $(CONF_DIR) ] && [ ! -r $(CONF_DIR) ]; then echo "external: cannot tell (config dir is root-only)"; \
+	else echo "external: no external run yet ($(EXTERNAL))"; fi
 	@if [ -f $(TLSI_CA_PEM) ] || [ -f $(TLSI_CA_KEY) ]; then echo "tlsi: CA present ($(TLSI_CA_PEM))"; \
 	elif [ -d $(CONF_DIR) ] && [ ! -r $(CONF_DIR) ]; then echo "tlsi: cannot tell (config dir is root-only)"; \
 	else echo "tlsi: no CA ($(TLSI_CA_PEM))"; fi

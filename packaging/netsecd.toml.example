@@ -110,6 +110,29 @@ nuclei_max_requests_per_port = 200
 # app's Assessment page (sent once, never stored). Leave unset to update without one.
 # nvd_api_key = ""
 
+[external]
+# Checks the engagement's domains (SPF, DMARC, DKIM, crt.sh) and public addresses
+# (Shodan InternetDB) through third-party lookups only; nothing is sent to the
+# client's systems. Runs only inside an active engagement's window, and not when
+# assessment is off (see [assess]).
+# false: external runs are refused.
+enabled = true
+# Stored results, written by the daemon (root-only, 0600).
+path = "/usr/local/etc/netsec/external.json"
+crtsh = true
+# Must be an https:// address with {domain} exactly once.
+crtsh_url = "https://crt.sh/?Identity={domain}&deduplicate=Y&output=json"
+# Shodan InternetDB is free for non-commercial use only; using it on client
+# work needs a Shodan enterprise licence. Off by default.
+internetdb = false
+# Must be an https:// address with {address} exactly once.
+internetdb_url = "https://internetdb.shodan.io/{address}"
+# DKIM selectors to try after the built-in list of 20 common ones
+# (at most 32, of a-z 0-9 . _ -).
+dkim_selectors = []
+# Empty: use this Mac's system resolvers.
+resolvers = []
+
 [tlsi]
 # TLS inspection: a watch-only HTTPS proxy on 127.0.0.1 and ::1 for the apps
 # you select in the app, using a local CA you trust yourself. It stays off

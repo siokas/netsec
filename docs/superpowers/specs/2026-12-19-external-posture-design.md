@@ -290,7 +290,7 @@ fixtures are regenerated.
 ```toml
 [external]
 enabled = true
-path = "/usr/local/var/netsec/external.json"
+path = "/usr/local/etc/netsec/external.json"
 crtsh = true
 crtsh_url = "https://crt.sh/?Identity={domain}&deduplicate=Y&output=json"
 # Shodan InternetDB is free for non-commercial use only; using it on client

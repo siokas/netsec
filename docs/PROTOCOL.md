@@ -25,7 +25,7 @@ Every message is a JSON object with a `type`. Requests may carry an `id`, which 
 
 | Client → daemon | Notes |
 |---|---|
-| `subscribe` / `unsubscribe` `{topics}` | topics: `flows`, `apps`, `dns`, `status`, `findings`, `rules`, `devices`, `assess`, `tlsi`, `intel`. Subscribing sends a snapshot first, then deltas |
+| `subscribe` / `unsubscribe` `{topics}` | topics: `flows`, `apps`, `dns`, `status`, `findings`, `rules`, `devices`, `assess`, `tlsi`, `intel`, `external`. Subscribing sends a snapshot first, then deltas |
 | `get_flows` `{limit 1..5000, filter?}` | filter: `text` (≤128 chars), `proto`, `active_only` |
 | `get_apps` `{window_secs 60..86400}` | the series covers at most the last hour |
 | `get_dns` `{limit 1..5000, since_ms?}` | |
@@ -109,8 +109,8 @@ Vulnerability assessment is additive: nothing in v1 changed. The capability stri
 | Client → daemon | Notes |
 |---|---|
 | `list_engagements` | replies `engagements` |
-| `create_engagement` `{client, scope, authorised_by, note?, starts_ms, ends_ms, intrusive}` | `scope` is 1..=64 private IPv4 CIDRs; `ends_ms` after `starts_ms`; `intrusive` lists opted-in check ids. Replies `engagements` (the full list) |
-| `update_engagement` `{engagement_id, client?, scope?, authorised_by?, note?, starts_ms?, ends_ms?}` | omitted fields stay; replies `engagements` |
+| `create_engagement` `{client, scope, authorised_by, note?, starts_ms, ends_ms, intrusive, domains?, public_addresses?}` | `scope` is 0..=64 private IPv4 CIDRs; at least one of `scope`, `domains` and `public_addresses` must be non-empty (`invalid_request` otherwise). `ends_ms` after `starts_ms`; `intrusive` lists opted-in check ids. `domains` and `public_addresses`: see External posture. Replies `engagements` (the full list) |
+| `update_engagement` `{engagement_id, client?, scope?, authorised_by?, note?, starts_ms?, ends_ms?, domains?, public_addresses?}` | omitted fields stay; a list given replaces the stored one (an empty list clears it). The resulting engagement must keep at least one range, domain or public address (`invalid_request` otherwise). `busy` while an assessment or an external run of that engagement is in progress. A change of the ranges, domains or public addresses writes an audit entry (`engagement.scope`). Replies `engagements` |
 | `close_engagement` `{engagement_id}` | replies `engagements` |
 | `set_intrusive` `{engagement_id, checks}` | replaces the opted-in intrusive check ids; replies `engagements` |
 | `start_assessment` `{engagement_id, devices?}` | `devices` are IPv4 addresses; empty means every device in scope. Replies `assessment_status`; progress is pushed on the `assess` topic |
@@ -124,7 +124,7 @@ Vulnerability assessment is additive: nothing in v1 changed. The capability stri
 
 | Daemon → client | When |
 |---|---|
-| `engagements` `{items}` | reply to the engagement requests. Each item: `id`, `client`, `scope`, `authorised_by`, `authorisation_note?`, `starts_ms`, `ends_ms`, `intrusive`, `created_ms`, `state` (`active` or `closed`) |
+| `engagements` `{items}` | reply to the engagement requests. Each item: `id`, `client`, `scope`, `authorised_by`, `authorisation_note?`, `starts_ms`, `ends_ms`, `intrusive`, `created_ms`, `state` (`active` or `closed`), `domains` and `public_addresses` (absent from a daemon without `external`) |
 | `assessment_status` `{engagement_id, state, device_done, device_total, finding_count}` | reply to `start_assessment` and pushed while it runs. `state` is `running`, `done` or `cancelled` |
 | `findings` `{engagement_id, items}` | reply to `get_assess_findings`. Each item: `check_id`, `port?`, `severity`, `title`, `evidence`, `remediation` (one step per line), `device_ip`, `device_mac`, `cve_id?`, `cvss?`, `kev`, `epss?` (0 to 1), `epss_percentile?` (0 to 1), `confidence` (`potential`, `likely`, `confirmed`), `state` (`open`, `acknowledged`, `resolved`), `first_seen_ms`, `last_seen_ms`, `sources` |
 | `cve_db_status` `{cves, kev, epss, nvd_last_ms?, kev_last_ms?, epss_last_ms?, epss_error?, updating, progress?}` | reply to the CVE requests; pushed during an update. `epss` is the number of CVEs with an EPSS score (`0` from an older daemon), `epss_last_ms` when the scores were fetched, `epss_error` why the last EPSS step failed (the update itself still succeeded). `progress` reads `EPSS` while that step runs |
@@ -135,6 +135,40 @@ Vulnerability assessment is additive: nothing in v1 changed. The capability stri
 **Secret.** `nvd_api_key` may appear in the `update_cve_db` request only. It is never returned in any reply, push, finding or report, and never logged.
 
 Error codes added with Assessment: `out_of_scope` (target outside the engagement scope), `not_authorised` (no active engagement covers the action, or it is outside its window), `no_inventory` (scan the network first), `needs_update` (the CVE database is empty or too old) and `network_changed` (the Mac left the network the assessment started on). `busy` and `unavailable` are reused.
+
+### External posture (still protocol 1)
+
+External posture is additive: nothing in v1 changed. It checks an engagement's public domains and addresses through third parties only (DNS resolvers, crt.sh and, when switched on, Shodan InternetDB); nothing is sent to the client's own hosts. The capability string is `external` and the topic is `external`; clients check `welcome.capabilities`. `external_posture` is pushed on the `external` topic only, never on `assess`, so a client that knows only `assess` never receives it. Subscribing to `external` sends the posture of a run in progress, if there is one.
+
+**Engagement fields.** `domains` (at most 16 DNS names: letters, digits and hyphens, at least two labels, IDNs in their `xn--` form; not an IP address and not under `.local`, `.lan`, `.internal`, `.home.arpa` or `.localhost`; lower-cased, one trailing dot dropped, duplicates dropped) and `public_addresses` (at most 32 single IPv4 addresses; private, loopback, link-local, CGNAT, multicast, reserved, benchmarking and documentation ranges are refused) on `create_engagement`, `update_engagement` and the `engagements` item. The protocol layer checks the syntax; the daemon checks the rest and answers `invalid_request` with the reason. A daemon without `external` rejects these fields (unknown fields are refused), so a client sends them only to a daemon that lists `external`, and omits them when empty.
+
+| Client → daemon | Notes |
+|---|---|
+| `start_external` `{engagement_id}` | starts a run of the engagement's domains and public addresses. Replies `external_posture` (`running: true`); progress and the end are pushed on the `external` topic |
+| `cancel_external` | replies `ok`, also when no run is in progress. The run stops between lookups |
+| `get_external` `{engagement_id}` | replies `external_posture`: the stored result of the engagement's last run, with `running` and `progress` when a run of it is in progress |
+
+| Daemon → client | When |
+|---|---|
+| `external_posture` `{engagement_id, running, progress?, started_ms?, finished_ms?, state?, steps, hostnames, findings, crtsh, internetdb}` | reply to `start_external` and `get_external`; pushed on the `external` topic when a run starts, at each lookup and when it ends (`running: false`). See the fields below |
+
+Fields of `external_posture`:
+- `progress`: while `running`, `starting`, `email: <domain>`, `ct: <domain>` or `exposure: <address>`.
+- `started_ms`, `finished_ms`, `state`: of the last run; absent before the first. `state` is `done`, `cancelled` or `failed` (the audit log could not be written, so the run stopped).
+- `steps`: one per step, in order `email` (SPF, DMARC and DKIM over DNS), `ct` (crt.sh) and `exposure` (Shodan InternetDB). Each is `{step, state, message?, at_ms}` with `state` `ok`, `failed` or `skipped`. A skipped step says why (`no domains on the engagement`, `no public addresses on the engagement`, `switched off in the daemon's config (external.crtsh = false)`, `switched off in the daemon's config (external.internetdb = false)`, `run cancelled`, `the audit log could not be written`). A failed step says how many lookups failed and the first error, for example `1 of 1 lookups failed; example.com: the request timed out`.
+- `hostnames`: per domain, `{domain, names, truncated}`: the names found in certificate logs (at most 500 stored). `truncated` is true when the list was cut, the crt.sh answer was incomplete, or the list was shortened to fit the frame.
+- `findings`: `{key, check_id, target, severity, title, evidence, remediation, state, first_seen_ms, last_seen_ms}`. `check_id` is `ext.spf`, `ext.dmarc`, `ext.dkim`, `ext.ct` or `ext.exposure`; `target` is a domain, a hostname or an address; `remediation` holds one step per line; `state` is `open` or `resolved`. `key` is `<target>|<check_id>|<condition>`. External findings cannot be acknowledged.
+- `crtsh`, `internetdb`: whether those sources are switched on in the daemon's config.
+
+A posture too large for one frame is shortened: evidence first, then each hostname list to 50 names (`truncated: true`), then resolved findings are left out, then the lowest-severity findings.
+
+**Errors.**
+- `start_external`: `unavailable` with `--no-assess`, in replay mode or with `assess.enabled = false` (message `assessment is off: <reason>`), with `external.enabled = false`, or when the stored `external.json` is damaged (the message says so; the file is never overwritten). `busy` while an assessment, another external run or a CVE update is in progress: device assessments, CVE updates and external runs share one job slot, and `start_assessment` and `update_cve_db` answer `busy` while an external run is in progress. `not_found` for an unknown engagement. `not_authorised` when the engagement is closed, when now is outside its window, or when it lists no domains or public addresses.
+- `get_external`: `not_found` for an unknown engagement, `unavailable` when `external.json` is damaged.
+- `close_engagement` cancels an external run of that engagement; `update_engagement` answers `busy` while one is in progress.
+- A run that ends with an internal error pushes the stored posture and an `error` `internal` on the `external` topic.
+
+The window is checked once, when the run starts; each target is checked against the engagement again inside the run. Each check of each target writes one audit entry (`ext.spf`, `ext.dmarc`, `ext.dkim`, `ext.ct` per domain, `ext.exposure` per address) with `intrusive: false` and the destination and amount sent, for example `14 DNS queries to 192.0.2.53` or `1 HTTPS request to crt.sh`. The `get_report` HTML gains an External posture section when the engagement has a stored external result, and `get_report` answers `not_found` only when neither a device assessment nor an external result exists. `get_tools` lists `assess.external`, enabled when assessment is allowed, `external.enabled` is true, `external.json` is not damaged and the daemon's HTTPS client could be set up.
 
 ### TLS inspection (Phase 5, still protocol 1)
 
