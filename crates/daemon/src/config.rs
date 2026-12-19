@@ -301,8 +301,9 @@ pub struct ExternalConfig {
     pub crtsh: bool,
     /// `{domain}` is replaced by the domain.
     pub crtsh_url: String,
-    /// Shodan InternetDB is free for non-commercial use only; client work
-    /// needs a Shodan enterprise licence. Off by default.
+    /// Shodan InternetDB is free for non-commercial use; Shodan says that if
+    /// you use the InternetDB API to make money you need an enterprise
+    /// licence. Off by default.
     pub internetdb: bool,
     /// `{address}` is replaced by the address.
     pub internetdb_url: String,

@@ -112,8 +112,10 @@ nuclei_max_requests_per_port = 200
 
 [external]
 # Checks the engagement's domains (SPF, DMARC, DKIM, crt.sh) and public addresses
-# (Shodan InternetDB) through third-party lookups only; nothing is sent to the
-# client's systems. Runs only inside an active engagement's window, and not when
+# (Shodan InternetDB) through third-party lookups only; no request goes to the
+# client's web, mail or other hosts. DNS caveats: this Mac's resolver may be the
+# client's own server, and lookups are answered by the domain's own name
+# servers, which the client may run. Runs only inside an active engagement's window, and not when
 # assessment is off (see [assess]).
 # false: external runs are refused.
 enabled = true
@@ -122,8 +124,8 @@ path = "/usr/local/etc/netsec/external.json"
 crtsh = true
 # Must be an https:// address with {domain} exactly once.
 crtsh_url = "https://crt.sh/?Identity={domain}&deduplicate=Y&output=json"
-# Shodan InternetDB is free for non-commercial use only; using it on client
-# work needs a Shodan enterprise licence. Off by default.
+# Shodan InternetDB is free for non-commercial use; Shodan says that if you use
+# the InternetDB API to make money you need an enterprise licence. Off by default.
 internetdb = false
 # Must be an https:// address with {address} exactly once.
 internetdb_url = "https://internetdb.shodan.io/{address}"

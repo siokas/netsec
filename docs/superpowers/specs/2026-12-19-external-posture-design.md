@@ -293,8 +293,8 @@ enabled = true
 path = "/usr/local/etc/netsec/external.json"
 crtsh = true
 crtsh_url = "https://crt.sh/?Identity={domain}&deduplicate=Y&output=json"
-# Shodan InternetDB is free for non-commercial use only; using it on client
-# work needs a Shodan enterprise licence. Off by default.
+# Shodan InternetDB is free for non-commercial use; Shodan says that if you use
+# the InternetDB API to make money you need an enterprise licence. Off by default.
 internetdb = false
 internetdb_url = "https://internetdb.shodan.io/{address}"
 dkim_selectors = []
@@ -341,7 +341,7 @@ config reference, known limitations, install/uninstall file lists for
 ## Not verified at design time
 
 - InternetDB's answer for an address with no data, its rate limits, and IPv6.
-- crt.sh's terms, rate limits and reliability; it is known to time out.
+- crt.sh states no terms or limits, and the query form used is not documented.
 - Nothing here has been run against a live service except the two format
   probes on 2026-12-19.
 
