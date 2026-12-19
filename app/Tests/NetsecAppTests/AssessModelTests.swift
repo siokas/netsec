@@ -159,6 +159,17 @@ struct AssessModelTests {
         #expect(m.runBlockedReason == nil)
         m.selectedEngagementID = "e2"
         #expect(m.runBlockedReason == "This engagement is closed.")
+        // External-only: no private ranges, so the device run is off with a reason.
+        var ext = engagement("e3")
+        ext.scope = []
+        ext.domains = ["example.com"]
+        m.apply(.engagements(EngagementsReply(id: nil, items: [engagement(), ext])))
+        m.selectedEngagementID = "e3"
+        #expect(m.runBlockedReason == AssessText.noRanges)
+        let before = h.sent.count
+        m.startAssessment()
+        #expect(m.runError == AssessText.noRanges && h.sent.count == before)
+        m.selectedEngagementID = "e2"
         m.supported = false
         #expect(m.runBlockedReason == AssessText.unsupported)
     }

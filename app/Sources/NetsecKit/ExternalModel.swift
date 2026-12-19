@@ -19,8 +19,8 @@ public struct SourceRow: Sendable, Hashable {
 /// Wording the card shows; pure, so it can be tested.
 public enum ExternalText {
     public static let unsupported = "This version of netsecd has no external checks."
-    public static let sentLine = "A run sends DNS queries (TXT and MX) to this Mac's DNS resolvers, each domain name to crt.sh and, when switched on, each public address to Shodan InternetDB. Nothing is sent to the client's systems; when this Mac is on the client's network, its DNS resolver may be the client's own server."
-    public static let internetdbOff = "Switched off in the daemon's config: Shodan InternetDB is free for non-commercial use only, and client work needs a Shodan enterprise licence."
+    public static let sentLine = "A run sends DNS queries (TXT and MX) to this Mac's DNS resolvers, each domain name to crt.sh and, when switched on, each public address to Shodan InternetDB. No request goes to the client's web, mail or other hosts, with two caveats: when this Mac is on the client's network, its DNS resolver may be the client's own server, and DNS lookups are answered by the domain's own name servers, which the client may run."
+    public static let internetdbOff = "Switched off in the daemon's config. Shodan InternetDB is free for non-commercial use; Shodan says that if you use the InternetDB API to make money you need an enterprise licence."
     public static let crtshOff = "Switched off in the daemon's config."
 
     /// The three sources in run order: the `email`, `ct` and `exposure` steps.
@@ -40,9 +40,12 @@ public enum ExternalText {
         let email = row("Email records (DNS)", "email")
         var ct = row("Certificate transparency (crt.sh)", "ct")
         var exposure = row("Shodan InternetDB", "exposure")
-        // Before any posture arrives the daemon's defaults apply: crt.sh on, InternetDB off.
-        if p?.crtsh == false { ct.state = "Switched off"; ct.detail = crtshOff }
-        if p?.internetdb != true { exposure.state = "Switched off"; exposure.detail = internetdbOff }
+        // Only a loaded posture says what the daemon's config switched off; before that the
+        // rows read "Not run yet".
+        if let p {
+            if !p.crtsh { ct.state = "Switched off"; ct.detail = crtshOff }
+            if !p.internetdb { exposure.state = "Switched off"; exposure.detail = internetdbOff }
+        }
         return [email, ct, exposure]
     }
 
@@ -99,7 +102,8 @@ public final class ExternalModel {
     public private(set) var posture: ExternalPosture?
     /// The engagement the card shows; pushes for other engagements are ignored.
     public private(set) var engagementID: String?
-    /// Why the last run start failed (the daemon's text); cleared on the next try.
+    /// Why the last run start failed (the daemon's text); cleared on the next try, and when a
+    /// posture or another successful reply arrives.
     public private(set) var runError: String?
     /// Why the last load or cancel failed.
     public private(set) var actionError: String?
@@ -144,6 +148,7 @@ public final class ExternalModel {
     public func apply(_ msg: ServerMessage) {
         guard case .externalPosture(let p) = msg, p.engagementId == engagementID else { return }
         posture = p
+        runError = nil
     }
 
     private func perform(_ make: @escaping (UInt64) -> ClientMessage,
@@ -158,6 +163,7 @@ public final class ExternalModel {
                 onError(RequestError(message: e.message, code: e.errorCode))
                 return
             }
+            self?.runError = nil
             self?.apply(reply)
             onReply(reply)
         }

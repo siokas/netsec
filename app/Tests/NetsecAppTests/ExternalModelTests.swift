@@ -132,10 +132,16 @@ struct ExternalModelTests {
     @Test func sourceRowsExplainInternetdbOff() {
         let none = ExternalText.sourceRows(nil)
         #expect(none.map(\.name) == ["Email records (DNS)", "Certificate transparency (crt.sh)", "Shodan InternetDB"])
-        #expect(none[0].state == "Not run yet" && none[1].state == "Not run yet")
-        #expect(none[2].state == "Switched off" && none[2].detail == ExternalText.internetdbOff)
-        #expect(ExternalText.internetdbOff.contains("non-commercial"))
-        #expect(ExternalText.internetdbOff.contains("enterprise licence"))
+        // Before a posture has loaded nothing is claimed switched off.
+        #expect(none.allSatisfy { $0.state == "Not run yet" && $0.detail == nil })
+        #expect(ExternalText.internetdbOff.contains("free for non-commercial use;"))
+        #expect(ExternalText.internetdbOff.contains(
+            "Shodan says that if you use the InternetDB API to make money you need an enterprise licence"))
+        #expect(!ExternalText.internetdbOff.contains("only") && !ExternalText.internetdbOff.contains("client work"))
+        // A loaded posture with InternetDB off says so.
+        let loaded = ExternalText.sourceRows(posture(running: false))
+        #expect(loaded[2].state == "Switched off" && loaded[2].detail == ExternalText.internetdbOff)
+        #expect(loaded[1].state == "Not run yet")
         let p = posture(running: false, steps: [
             ExternalStep(step: "email", state: .ok),
             ExternalStep(step: "ct", state: .failed, message: "1 of 1 lookups failed; example.com: the request timed out"),
@@ -152,6 +158,43 @@ struct ExternalModelTests {
         #expect(offRows[1].state == "Switched off" && offRows[1].detail == "Switched off in the daemon's config.")
         #expect(offRows[2].state == "Switched off" && offRows[2].detail == ExternalText.internetdbOff)
         #expect(ExternalText.sentLine.contains("client's own server"))
+        #expect(ExternalText.sentLine.contains("answered by the domain's own name servers, which the client may run"))
+        #expect(ExternalText.sentLine.contains("No request goes to the client's web, mail or other hosts"))
+    }
+
+    @Test func unknownStepStateDecodesAndReadsUnknown() throws {
+        let json = #"{"type":"external_posture","engagement_id":"e1","steps":[{"step":"email","state":"paused","at_ms":1}]}"#
+        guard case .externalPosture(let p) = try ServerMessage.decode(Data(json.utf8)) else {
+            Issue.record("not external_posture"); return
+        }
+        #expect(p.steps[0].state == .unknown)
+        #expect(ExternalText.sourceRows(p)[0].state == "Unknown")
+        // Missing switches decode as the daemon's defaults: crt.sh on, InternetDB off.
+        #expect(p.crtsh && !p.internetdb)
+        #expect(!p.running && p.findings.isEmpty && p.hostnames.isEmpty)
+    }
+
+    @Test func runErrorClearsOnAPostureOrASuccessfulReply() {
+        let h = Harness()
+        h.answer = { _ in err(.busy, "an assessment, an external run or a CVE update is already running") }
+        h.model.start(engagement())
+        #expect(h.model.runError != nil)
+        // A posture push for the engagement shown clears it.
+        h.model.apply(.externalPosture(posture(running: true)))
+        #expect(h.model.runError == nil)
+        h.model.start(engagement())
+        #expect(h.model.runError == "An external run is already running.")
+        // A successful action clears it too.
+        h.answer = { _ in .ok(Pong(id: nil)) }
+        h.model.cancel()
+        #expect(h.model.runError == nil)
+        // A push for another engagement does not.
+        h.answer = { _ in err(.busy, "busy") }
+        h.model.apply(.externalPosture(posture(running: false)))
+        h.model.start(engagement())
+        #expect(h.model.runError == "busy")
+        h.model.apply(.externalPosture(posture("e2", running: false)))
+        #expect(h.model.runError == "busy")
     }
 
     @Test func progressReadsPlainly() {

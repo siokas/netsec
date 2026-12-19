@@ -12,6 +12,7 @@ public enum AssessText {
     public static let unsupported = "This version of netsecd has no vulnerability assessment."
     public static let emptyDb = "The CVE database is empty. Update it first: without it an assessment would look clean when it is not."
     public static let noInventory = "There is no device inventory yet. Scan the network on the Devices page first."
+    public static let noRanges = "This engagement has no private ranges, so only its external checks can run."
 
     /// The daemon's own text, with a hint added for the cases the user can fix.
     public static func requestError(_ e: RequestError) -> String {
@@ -137,6 +138,7 @@ public final class AssessModel {
         if supported == false { return AssessText.unsupported }
         guard let e = selectedEngagement else { return "Choose an engagement to assess." }
         if e.state == .closed { return "This engagement is closed." }
+        if e.scope.isEmpty { return AssessText.noRanges }
         if isRunning { return "An assessment is already running." }
         if cveDb == nil { return "Waiting for the CVE database status." }
         if cveDb?.updating == true { return "The CVE database is updating." }
