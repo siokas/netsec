@@ -107,6 +107,8 @@ pub fn real_updater() -> Updater {
 pub type SystemResolvers = Arc<dyn Fn() -> std::io::Result<Vec<SocketAddr>> + Send + Sync>;
 /// Builds the DNS client an external run uses for the given servers.
 pub type MakeResolver = Arc<dyn Fn(Vec<SocketAddr>) -> Arc<dyn Resolver> + Send + Sync>;
+/// Builds the HTTPS client of one external run, inside that run's own runtime.
+pub type MakeFetch = Arc<dyn Fn() -> Arc<dyn Fetch> + Send + Sync>;
 
 /// Everything the actor touches outside itself, injectable for tests.
 pub struct Seams {
@@ -118,8 +120,9 @@ pub struct Seams {
     pub updater: Updater,
     /// Live attachment re-check period during a run.
     pub net_poll: Duration,
-    /// HTTPS for crt.sh and InternetDB.
-    pub fetch: Arc<dyn Fetch>,
+    /// HTTPS for crt.sh and InternetDB: a new client per external run, built
+    /// on the run's thread (a client is not shared across runtimes).
+    pub make_fetch: MakeFetch,
     pub system_resolvers: SystemResolvers,
     pub make_resolver: MakeResolver,
 }
@@ -234,13 +237,21 @@ pub fn start(
         cfg.rate_per_sec,
         Duration::from_millis(cfg.connect_timeout_ms),
     ));
-    let (fetch, fetch_ok): (Arc<dyn Fetch>, bool) = match HttpFetch::new() {
-        Ok(f) => (Arc::new(f), true),
+    // Checked once here so `get_tools` is truthful; each run builds its own client.
+    let fetch_ok = match HttpFetch::new() {
+        Ok(_) => true,
         Err(e) => {
             tracing::error!(error = %e, "cannot build the HTTPS client; external runs are off");
-            (Arc::new(NoFetch), false)
+            false
         }
     };
+    let make_fetch: MakeFetch = Arc::new(|| match HttpFetch::new() {
+        Ok(f) => Arc::new(f),
+        Err(e) => {
+            tracing::error!(error = %e, "cannot build the HTTPS client for this run");
+            Arc::new(NoFetch)
+        }
+    });
     let (mut handle, task) = start_with(
         cfg,
         ext,
@@ -253,7 +264,7 @@ pub fn start(
             now: Arc::new(now_ms),
             updater: real_updater(),
             net_poll: NET_POLL,
-            fetch,
+            make_fetch,
             system_resolvers: Arc::new(netsec_dns::sysdns::read_upstreams),
             make_resolver: Arc::new(|servers| {
                 let r: Arc<dyn Resolver> = Arc::new(DnsClient::new(servers, NetTransport));
@@ -521,7 +532,7 @@ struct ExtInput {
     existing: Option<ExternalRecord>,
     cve_path: PathBuf,
     audit: AuditLog,
-    fetch: Arc<dyn Fetch>,
+    make_fetch: MakeFetch,
     system_resolvers: SystemResolvers,
     make_resolver: MakeResolver,
     now: Clock,
@@ -534,13 +545,14 @@ struct ExtInput {
 async fn external_job(i: ExtInput) -> ExternalRecord {
     let servers = external_resolvers(&i.configured, &*i.system_resolvers);
     let resolver = (i.make_resolver)(servers);
+    let fetch = (i.make_fetch)();
     let tx = i.tx.clone();
     let progress = move |p: String| {
         let _ = tx.send(JobMsg::External(p));
     };
     let env = ExternalEnv {
         resolver: &*resolver,
-        fetch: &*i.fetch,
+        fetch: &*fetch,
         cve_path: &i.cve_path,
         audit: &i.audit,
         now: &*i.now,
@@ -1319,7 +1331,7 @@ impl Actor {
             return invalid("the window must end after it starts".into());
         }
         // The engagement as it would be: it must still name something, and a
-        // change of what it authorises is recorded before it takes effect.
+        // change of what it authorises is recorded once it is saved.
         let mut next = cur.clone();
         if let Some(s) = &scope {
             next.scope.clone_from(s);
@@ -1333,23 +1345,17 @@ impl Actor {
         if next.is_unscoped() {
             return invalid(UNSCOPED.into());
         }
-        if next.scope != cur.scope
+        let scope_entry = (next.scope != cur.scope
             || next.domains != cur.domains
-            || next.public_addresses != cur.public_addresses
-        {
-            let entry = AuditEntry {
+            || next.public_addresses != cur.public_addresses)
+            .then(|| AuditEntry {
                 ts_ms: (self.seams.now)(),
                 engagement_id: u.engagement_id.clone(),
                 target: next.scope_text(),
                 check_id: "engagement.scope".into(),
                 intrusive: false,
                 sent: "nothing".into(),
-            };
-            if let Err(e) = self.audit.append(&entry) {
-                tracing::error!(error = %e, "cannot write the audit log");
-                return error(id, ErrorCode::Internal, "cannot write the audit log");
-            }
-        }
+            });
         self.engs.update(&u.engagement_id, |e| {
             if let Some(c) = u.client {
                 e.client = c;
@@ -1375,6 +1381,16 @@ impl Actor {
         tracing::info!(engagement = %u.engagement_id, "engagement updated");
         if let Some(e) = self.save_engs(id) {
             return e;
+        }
+        if let Some(entry) = scope_entry
+            && let Err(e) = self.audit.append(&entry)
+        {
+            tracing::error!(error = %e, "scope saved, but cannot write the audit log");
+            return error(
+                id,
+                ErrorCode::Internal,
+                "the engagement was saved, but the scope change could not be written to the audit log",
+            );
         }
         self.engagements_reply(id)
     }
@@ -1871,7 +1887,7 @@ impl Actor {
             existing: self.external.get(eid).cloned(),
             cve_path: self.cve_path.clone(),
             audit: self.audit.clone(),
-            fetch: Arc::clone(&self.seams.fetch),
+            make_fetch: Arc::clone(&self.seams.make_fetch),
             system_resolvers: Arc::clone(&self.seams.system_resolvers),
             make_resolver: Arc::clone(&self.seams.make_resolver),
             now: Arc::clone(&self.seams.now),
@@ -2408,6 +2424,8 @@ mod tests {
         updates: Arc<AtomicUsize>,
         resolver: Arc<FakeResolver>,
         fetch: Arc<FakeFetch>,
+        /// How many HTTPS clients were built (one per external run).
+        fetch_builds: Arc<AtomicUsize>,
         /// The servers each external run's resolver was built with.
         servers: Arc<Mutex<Vec<Vec<SocketAddr>>>>,
     }
@@ -2523,6 +2541,7 @@ mod tests {
             hold: dns_hold,
         });
         let fetch = Arc::new(FakeFetch::default());
+        let fetch_builds = Arc::new(AtomicUsize::new(0));
         let servers = Arc::new(Mutex::new(Vec::new()));
         let make_resolver: MakeResolver = {
             let (resolver, servers) = (Arc::clone(&resolver), Arc::clone(&servers));
@@ -2539,7 +2558,14 @@ mod tests {
             now: Arc::new(|| NOW),
             updater,
             net_poll: Duration::from_millis(20),
-            fetch: fetch.clone(),
+            make_fetch: {
+                let (f, n) = (Arc::clone(&fetch), Arc::clone(&fetch_builds));
+                Arc::new(move || {
+                    n.fetch_add(1, Ordering::SeqCst);
+                    let f: Arc<dyn Fetch> = f.clone();
+                    f
+                })
+            },
             system_resolvers: Arc::new(|| {
                 Ok(vec![
                     "192.0.2.53:53".parse().unwrap(),
@@ -2560,6 +2586,7 @@ mod tests {
             updates,
             resolver,
             fetch,
+            fetch_builds,
             servers,
         }
     }
@@ -3214,7 +3241,7 @@ mod tests {
             now: Arc::new(|| NOW),
             updater: real_updater(),
             net_poll: NET_POLL,
-            fetch: Arc::new(NoFetch),
+            make_fetch: Arc::new(|| Arc::new(NoFetch)),
             system_resolvers: Arc::new(|| Ok(Vec::new())),
             make_resolver: Arc::new(|_| {
                 let r: Arc<dyn Resolver> = Arc::new(FakeResolver {
@@ -3493,6 +3520,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scope_change_is_audited_only_after_it_is_saved() {
+        let r = rig();
+        let eid = create(&r, "192.168.1.0/24", &[]).await;
+        // The save fails (a non-empty directory where the file goes): no audit entry.
+        let path = r.path("engagements.json");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("x"), b"x").unwrap();
+        let mut u = ext_update(&eid);
+        u.domains = Some(vec!["example.com".into()]);
+        let m = r.handle.call(ClientMessage::UpdateEngagement(u)).await;
+        assert_eq!(code(&m), ErrorCode::Internal);
+        assert!(
+            netsec_assess::audit::read_all(&r.path("audit.log"))
+                .unwrap_or_default()
+                .is_empty()
+        );
+        std::fs::remove_dir_all(&path).unwrap();
+        // Saved, but the audit log cannot be written: the error is reported.
+        std::fs::create_dir(r.path("audit.log")).unwrap();
+        let mut u = ext_update(&eid);
+        u.domains = Some(vec!["example.org".into()]);
+        let m = r.handle.call(ClientMessage::UpdateEngagement(u)).await;
+        let ServerMessage::Error(e) = &m else {
+            panic!("{m:?}")
+        };
+        assert_eq!(e.code, ErrorCode::Internal);
+        assert!(
+            e.message.contains("could not be written to the audit log"),
+            "{}",
+            e.message
+        );
+        let on_disk = Engagements::load(&path).unwrap();
+        assert_eq!(on_disk.get(&eid).unwrap().domains, ["example.org"]);
+    }
+
+    #[tokio::test]
     async fn update_cannot_leave_engagement_unscoped() {
         let r = rig();
         let ServerMessage::Engagements(e) = r
@@ -3646,10 +3710,13 @@ mod tests {
         std::fs::remove_file(r.path("cve.db")).unwrap();
         assert!(r.handle.external_enabled);
         let eid = create_ext(&r, &["example.com"], &[]).await;
+        assert_eq!(r.fetch_builds.load(Ordering::SeqCst), 0);
         let first = posture(&r.handle.call(start_ext(&eid)).await);
         assert!(first.running);
         assert_eq!(first.id, Some(72));
         let done = ext_done(&mut r.events).await;
+        // The run built its own HTTPS client.
+        assert_eq!(r.fetch_builds.load(Ordering::SeqCst), 1);
         assert_eq!(done.engagement_id, eid);
         assert_eq!(done.state.as_deref(), Some("done"));
         assert_eq!(done.steps[0].step, "email");
