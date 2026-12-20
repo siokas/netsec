@@ -3,3 +3,5 @@
 /app/.build
 *.xcuserstate
 .DS_Store
+# Claude Code worktrees (separate checkouts of this repository)
+/.claude/worktrees/
