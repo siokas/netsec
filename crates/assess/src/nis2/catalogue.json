@@ -1,0 +1,418 @@
+{
+ "version": "2026.1",
+ "status": "draft",
+ "measures": [
+  {
+   "id": "a",
+   "article": "21(2)(a)",
+   "title": "Risk analysis and information system security policies"
+  },
+  {
+   "id": "b",
+   "article": "21(2)(b)",
+   "title": "Incident handling"
+  },
+  {
+   "id": "c",
+   "article": "21(2)(c)",
+   "title": "Business continuity, such as backup management and disaster recovery, and crisis management"
+  },
+  {
+   "id": "d",
+   "article": "21(2)(d)",
+   "title": "Supply chain security"
+  },
+  {
+   "id": "e",
+   "article": "21(2)(e)",
+   "title": "Security in network and information systems acquisition, development and maintenance, including vulnerability handling and disclosure"
+  },
+  {
+   "id": "f",
+   "article": "21(2)(f)",
+   "title": "Policies and procedures to assess the effectiveness of cybersecurity risk-management measures"
+  },
+  {
+   "id": "g",
+   "article": "21(2)(g)",
+   "title": "Basic cyber hygiene practices and cybersecurity training"
+  },
+  {
+   "id": "h",
+   "article": "21(2)(h)",
+   "title": "Policies and procedures regarding the use of cryptography and, where appropriate, encryption"
+  },
+  {
+   "id": "i",
+   "article": "21(2)(i)",
+   "title": "Human resources security, access control policies and asset management"
+  },
+  {
+   "id": "j",
+   "article": "21(2)(j)",
+   "title": "Use of multi-factor authentication or continuous authentication solutions, secured voice, video and text communications and secured emergency communications"
+  }
+ ],
+ "controls": [
+  {
+   "id": "a.policy",
+   "measure": "a",
+   "kind": "manual",
+   "title": "Information security policy",
+   "question": "Does the organisation have a written information security policy, and when was it last reviewed?",
+   "guidance": "Ask for the policy document, its version and review date."
+  },
+  {
+   "id": "a.risk_assessment",
+   "measure": "a",
+   "kind": "manual",
+   "title": "Risk analysis",
+   "question": "Is a cybersecurity risk analysis carried out, and how often is it repeated?",
+   "guidance": "Ask for the latest risk assessment or risk register and the date it was done."
+  },
+  {
+   "id": "a.management_approval",
+   "measure": "a",
+   "kind": "manual",
+   "title": "Management approval",
+   "question": "Has senior management approved the security policy and the risk treatment decisions?",
+   "guidance": "Ask for minutes, sign-off records or other proof of approval by the management body."
+  },
+  {
+   "id": "a.roles",
+   "measure": "a",
+   "kind": "manual",
+   "title": "Security roles and responsibilities",
+   "question": "Is someone named as responsible for information security, with their duties written down?",
+   "guidance": "Ask for the organisation chart or role descriptions naming the security owner."
+  },
+  {
+   "id": "b.process",
+   "measure": "b",
+   "kind": "manual",
+   "title": "Incident handling process",
+   "question": "Is there a documented process for detecting, reporting and handling security incidents?",
+   "guidance": "Ask for the incident response procedure and a list of who is contacted and when."
+  },
+  {
+   "id": "b.detection",
+   "measure": "b",
+   "kind": "manual",
+   "title": "Detection and logging",
+   "question": "Can the organisation notice suspicious activity, for example through central logs or alerts?",
+   "guidance": "Ask which systems are logged, where logs are kept, how long, and who reads the alerts."
+  },
+  {
+   "id": "b.notification",
+   "measure": "b",
+   "kind": "manual",
+   "title": "Reporting to authorities",
+   "question": "Do staff know who decides whether an incident must be reported to the national authority, and how?",
+   "guidance": "Ask for the escalation path and the contact details of the competent authority or CSIRT."
+  },
+  {
+   "id": "b.exercise",
+   "measure": "b",
+   "kind": "manual",
+   "title": "Incident exercises and lessons learned",
+   "question": "Has the incident process been tested or used in the last year, and were the lessons written down?",
+   "guidance": "Ask for exercise reports or post-incident reviews."
+  },
+  {
+   "id": "c.continuity_plan",
+   "measure": "c",
+   "kind": "manual",
+   "title": "Business continuity plan",
+   "question": "Is there a business continuity plan that covers the loss of IT systems?",
+   "guidance": "Ask for the plan, the list of critical services and their recovery targets."
+  },
+  {
+   "id": "c.backups",
+   "measure": "c",
+   "kind": "manual",
+   "title": "Backups",
+   "question": "Are backups of critical data taken regularly and kept apart from the systems they protect?",
+   "guidance": "Ask for the backup schedule, the storage location and whether copies are offline or immutable."
+  },
+  {
+   "id": "c.restore_test",
+   "measure": "c",
+   "kind": "manual",
+   "title": "Restore tests",
+   "question": "When was a restore from backup last tested successfully?",
+   "guidance": "Ask for the date and result of the last restore test."
+  },
+  {
+   "id": "c.crisis",
+   "measure": "c",
+   "kind": "manual",
+   "title": "Crisis management",
+   "question": "Is it clear who leads and who communicates during a major incident, including out of hours?",
+   "guidance": "Ask for the crisis roles, contact list and the communication plan."
+  },
+  {
+   "id": "d.supplier_inventory",
+   "measure": "d",
+   "kind": "manual",
+   "title": "Supplier inventory",
+   "question": "Does the organisation keep a list of its ICT suppliers and service providers, with the ones that matter most marked?",
+   "guidance": "Ask for the supplier list and how criticality is decided."
+  },
+  {
+   "id": "d.contracts",
+   "measure": "d",
+   "kind": "manual",
+   "title": "Security terms in contracts",
+   "question": "Do contracts with important suppliers include security requirements and incident notification duties?",
+   "guidance": "Ask for sample contracts or the standard security clauses."
+  },
+  {
+   "id": "d.supplier_review",
+   "measure": "d",
+   "kind": "manual",
+   "title": "Supplier security review",
+   "question": "Are important suppliers checked for their security before they are chosen and then at regular intervals?",
+   "guidance": "Ask for questionnaires, certificates or audit reports collected from suppliers."
+  },
+  {
+   "id": "d.access",
+   "measure": "d",
+   "kind": "manual",
+   "title": "Supplier access",
+   "question": "Is supplier access to the organisation's systems limited, approved and removed when no longer needed?",
+   "guidance": "Ask for the list of supplier accounts and remote access methods."
+  },
+  {
+   "id": "e.sdlc",
+   "measure": "e",
+   "kind": "manual",
+   "title": "Security in acquisition and development",
+   "question": "Are security requirements considered when buying or building systems and software?",
+   "guidance": "Ask for procurement checklists or secure development guidelines."
+  },
+  {
+   "id": "e.patching",
+   "measure": "e",
+   "kind": "manual",
+   "title": "Patch management process",
+   "question": "Is there a defined process and timeline for applying security updates?",
+   "guidance": "Ask for the patching policy and recent examples of updates applied within the target time."
+  },
+  {
+   "id": "e.disclosure",
+   "measure": "e",
+   "kind": "manual",
+   "title": "Vulnerability disclosure",
+   "question": "Is there a way for others to report a vulnerability to the organisation, and a process to handle such reports?",
+   "guidance": "Ask for a contact address, a security.txt file or a disclosure policy."
+  },
+  {
+   "id": "e.kev",
+   "measure": "e",
+   "kind": "auto",
+   "rule": "vuln.kev",
+   "title": "Known exploited vulnerabilities",
+   "question": "Are there open vulnerabilities that are known to be exploited in the wild?",
+   "guidance": "Filled in from the stored assessment findings; no workshop answer needed."
+  },
+  {
+   "id": "e.high",
+   "measure": "e",
+   "kind": "auto",
+   "rule": "vuln.high",
+   "title": "Critical and high vulnerabilities",
+   "question": "Are there open critical or high severity vulnerabilities on the in-scope systems?",
+   "guidance": "Filled in from the stored assessment findings."
+  },
+  {
+   "id": "e.public_exposure",
+   "measure": "e",
+   "kind": "auto",
+   "rule": "exposure.public",
+   "title": "Public exposure",
+   "question": "Are services exposed to the internet that should not be?",
+   "guidance": "Filled in from the external scan results."
+  },
+  {
+   "id": "f.metrics",
+   "measure": "f",
+   "kind": "manual",
+   "title": "Measuring security",
+   "question": "Does the organisation measure whether its security measures work, for example through metrics or test results?",
+   "guidance": "Ask for reports, dashboards or KPIs reviewed by management."
+  },
+  {
+   "id": "f.internal_audit",
+   "measure": "f",
+   "kind": "manual",
+   "title": "Internal review or audit",
+   "question": "Are security measures reviewed or audited internally or by a third party on a schedule?",
+   "guidance": "Ask for audit reports and the audit plan."
+  },
+  {
+   "id": "f.testing",
+   "measure": "f",
+   "kind": "manual",
+   "title": "Technical testing",
+   "question": "Are vulnerability scans or penetration tests run regularly, and are findings followed up?",
+   "guidance": "Ask for the latest test reports and the list of remediation actions."
+  },
+  {
+   "id": "g.awareness",
+   "measure": "g",
+   "kind": "manual",
+   "title": "Security awareness training",
+   "question": "Do all staff receive security awareness training, including new joiners?",
+   "guidance": "Ask for the training programme, attendance records and dates."
+  },
+  {
+   "id": "g.management_training",
+   "measure": "g",
+   "kind": "manual",
+   "title": "Management training",
+   "question": "Have members of the management body received training on cybersecurity risks and their responsibilities?",
+   "guidance": "Ask for dates and content of the training given to management."
+  },
+  {
+   "id": "g.hygiene",
+   "measure": "g",
+   "kind": "manual",
+   "title": "Basic hygiene practices",
+   "question": "Are basic practices in place: updates, antivirus or endpoint protection, screen locking and safe use of email?",
+   "guidance": "Ask for the endpoint standard and how compliance is checked."
+  },
+  {
+   "id": "g.phishing",
+   "measure": "g",
+   "kind": "manual",
+   "title": "Phishing awareness",
+   "question": "Are staff taught to spot and report phishing, and is there a simple way to report it?",
+   "guidance": "Ask for the reporting channel and any phishing simulation results."
+  },
+  {
+   "id": "h.policy",
+   "measure": "h",
+   "kind": "manual",
+   "title": "Cryptography policy",
+   "question": "Is there a policy on when and how encryption is used, including key management?",
+   "guidance": "Ask for the policy and the approved algorithms and key lengths."
+  },
+  {
+   "id": "h.data_at_rest",
+   "measure": "h",
+   "kind": "manual",
+   "title": "Encryption of stored data",
+   "question": "Are laptops, servers and backups holding sensitive data encrypted?",
+   "guidance": "Ask which devices and storage use disk or database encryption."
+  },
+  {
+   "id": "h.data_in_transit",
+   "measure": "h",
+   "kind": "manual",
+   "title": "Encryption in transit",
+   "question": "Is data encrypted when it travels over networks, for example with TLS on web services and VPN for remote access?",
+   "guidance": "Ask for the list of services and the protocols they use."
+  },
+  {
+   "id": "h.certificates",
+   "measure": "h",
+   "kind": "auto",
+   "rule": "crypto.certs",
+   "title": "Certificates",
+   "question": "Are the organisation's public certificates and related records in order?",
+   "guidance": "Filled in from the external scan results."
+  },
+  {
+   "id": "i.hr_screening",
+   "measure": "i",
+   "kind": "manual",
+   "title": "Staff screening",
+   "question": "Are background checks done, where the law allows, before hiring people who will hold sensitive access?",
+   "guidance": "Ask for the HR procedure on screening."
+  },
+  {
+   "id": "i.joiners_leavers",
+   "measure": "i",
+   "kind": "manual",
+   "title": "Joiners, movers and leavers",
+   "question": "Is access granted, changed and removed in step with people joining, changing roles and leaving?",
+   "guidance": "Ask for the procedure and a sample of recent leaver account removals."
+  },
+  {
+   "id": "i.access_policy",
+   "measure": "i",
+   "kind": "manual",
+   "title": "Access control policy",
+   "question": "Is access to systems based on need, with reviews of who has access?",
+   "guidance": "Ask for the access control policy and the latest access review."
+  },
+  {
+   "id": "i.privileged",
+   "measure": "i",
+   "kind": "manual",
+   "title": "Privileged accounts",
+   "question": "Are administrator accounts limited, separate from daily accounts and monitored?",
+   "guidance": "Ask for the list of administrator accounts and how they are protected."
+  },
+  {
+   "id": "i.assets",
+   "measure": "i",
+   "kind": "auto",
+   "rule": "assets.inventory",
+   "title": "Asset inventory",
+   "question": "Does the organisation know which devices are on its networks?",
+   "guidance": "Filled in from recent device scans of the in-scope networks."
+  },
+  {
+   "id": "i.default_creds",
+   "measure": "i",
+   "kind": "auto",
+   "rule": "access.default_creds",
+   "title": "Default and weak credentials",
+   "question": "Do any systems still accept default or exposed credentials?",
+   "guidance": "Filled in from the stored assessment findings."
+  },
+  {
+   "id": "j.mfa",
+   "measure": "j",
+   "kind": "manual",
+   "title": "Multi-factor authentication",
+   "question": "Is multi-factor authentication required for remote access, administrator accounts and email?",
+   "guidance": "Ask for the systems where it is enforced and any exceptions."
+  },
+  {
+   "id": "j.insecure_protocols",
+   "measure": "j",
+   "kind": "auto",
+   "rule": "comms.insecure",
+   "title": "Insecure protocols",
+   "question": "Are insecure or unauthenticated network services in use, such as Telnet or SMB v1?",
+   "guidance": "Filled in from the device scan results."
+  },
+  {
+   "id": "j.email_spoofing",
+   "measure": "j",
+   "kind": "auto",
+   "rule": "email.spoofing",
+   "title": "Email spoofing protection",
+   "question": "Are the organisation's domains protected against spoofing with SPF, DKIM and DMARC?",
+   "guidance": "Filled in from the external scan results."
+  },
+  {
+   "id": "j.secure_communications",
+   "measure": "j",
+   "kind": "manual",
+   "title": "Secured voice, video and text",
+   "question": "Are voice, video and messaging tools used for business configured with encryption and access control?",
+   "guidance": "Ask which tools are approved and how they are configured."
+  },
+  {
+   "id": "j.emergency_communications",
+   "measure": "j",
+   "kind": "manual",
+   "title": "Emergency communications",
+   "question": "Is there a secured way to reach key people if normal systems are down?",
+   "guidance": "Ask for the emergency contact list and the fallback channel."
+  }
+ ]
+}
