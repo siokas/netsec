@@ -447,3 +447,23 @@ The design is in `docs/superpowers/specs/2026-12-17-tls-inspection-design.md`.
 - **Protocol.** Still protocol 1: every change is an addition. See `docs/PROTOCOL.md`.
 - **Install and removal.** `make uninstall` removes `tlsi-ca.key`, `tlsi-ca.pem` and `tlsi.json` with the configuration directory. The keychain certificate is removed by the user (`security delete-certificate`). `make verify-removed` checks the files and that no netsec proxy entry is set; `make status` shows whether the CA exists and whether a proxy entry is set. The README lists the steps.
 - **Known limits.** Apps that ignore the system proxy, QUIC and HTTP/3, and HTTP/2-only hosts are not inspected. Roots only in a login keychain are not seen by the daemon's upstream check.
+
+## 15. Planned: NIS2 compliance support (Phase 7, not built)
+
+Goal: help BACKLOG run NIS2 readiness work for clients. netsec collects technical evidence, maps it to the NIS2 measures, tracks the gaps and produces a report the client can act on. A tool cannot make a client compliant or certify compliance: most NIS2 obligations are organisational (governance, policies, training, supplier contracts), and the client's management body stays accountable (Article 20). The report must say this plainly.
+
+**Scope to confirm before design.**
+- The legal basis: Directive (EU) 2022/2555 (NIS2), Commission Implementing Regulation (EU) 2024/2690 for the digital-infrastructure and ICT-service entities it covers, and the Greek transposition law with the national authority's guidance. Which client types (essential or important entities, sectors, sizes) we target first.
+- Whether the checklist follows the Article 21(2) list directly or a framework clients already use (ISO/IEC 27001, CIS Controls) with a mapping to NIS2.
+
+**Planned parts.**
+- **Requirement catalogue.** The ten Article 21(2) measures (risk analysis and security policies; incident handling; business continuity, backups and crisis management; supply chain security; security in acquisition, development and maintenance, including vulnerability handling and disclosure; assessing the effectiveness of measures; cyber hygiene and training; cryptography and encryption; HR security, access control and asset management; MFA and secured communications), each split into checkable controls. Stored as versioned data, not code, so wording can follow the law and guidance without a rebuild.
+- **Evidence from existing phases.** Map what netsec already produces to controls: Devices inventory (asset management), Assessment CVE and KEV findings and default-credential exposure (vulnerability handling), External posture email, certificate and exposure findings (cryptography, secured communications, attack surface), TLS and JA4 data, alerts and scan detection (incident detection), rules and pf blocking. Each automatic result records its source run and date.
+- **Questionnaire for the rest.** Organisational controls (policies, training, backups tested, supplier review, management approval) answered by the consultant with the client, with an evidence note or file reference and an owner per answer.
+- **Gap register.** Per control: met, partly met, not met or not applicable, with a reason, a priority and a target date. Kept per engagement, so a later run shows progress.
+- **Incident reporting aid.** A checklist and timeline for the Article 23 stages (early warning within 24 hours, incident notification within 72 hours, final report within one month), with the facts each stage asks for. netsec does not submit anything to an authority.
+- **Report.** A BACKLOG-branded NIS2 readiness report on the same pipeline as the Phase 6 report: executive summary, status per measure, gap register with priorities, the evidence behind each automatic result, and the limits of the assessment.
+
+**Constraints.** Same as Phase 6: every active step stays inside an engagement, nothing new is sent to client hosts without the gate, and client answers and evidence stay local (root, 0600) and out of logs.
+
+**Open questions.** Legal review of the catalogue wording; whether CLIENTLOG or another BACKLOG product should hold the gap register and follow-up instead of netsec; how often catalogue updates ship.
