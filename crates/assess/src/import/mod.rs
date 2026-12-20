@@ -19,6 +19,7 @@ use crate::error::AssessError;
 
 pub const MAX_STAGED_HOSTS: usize = 4096;
 pub const MAX_STAGED_FINDINGS: usize = 5000;
+pub const MAX_STAGED_PORTS: usize = 65_536;
 pub const MAX_RECORDS: usize = 20;
 pub const MAX_HOST_PORTS: usize = 1024;
 pub const MAX_HOST_FINDINGS: usize = 2000;
@@ -46,7 +47,9 @@ pub fn printable(s: &str, max: usize) -> String {
 }
 
 fn printable_opt(s: &Option<String>, max: usize) -> Option<String> {
-    s.as_deref().map(|v| printable(v, max))
+    s.as_deref()
+        .map(|v| printable(v, max))
+        .filter(|v| !v.is_empty())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -510,5 +513,45 @@ mod tests {
     fn tool_serialises_snake_case() {
         assert_eq!(serde_json::to_string(&Tool::Nessus).unwrap(), "\"nessus\"");
         assert_eq!(Tool::Nmap.party(), "import.nmap");
+    }
+
+    #[test]
+    fn sanitised_applies_the_caps_and_drops_empty_options() {
+        use netsec_proto::v1::{Confidence as C, ImportFinding, ImportPort, ImportProto};
+        let p = ImportPort {
+            port: 1,
+            proto: ImportProto::Tcp,
+            service: "s".repeat(100),
+            product: Some("\u{1b}".into()),
+            version: Some("v".repeat(500)),
+            cpes: (0..20).map(|i| format!("cpe{i}")).collect(),
+            banner: Some("b".repeat(5000)),
+            http_server: None,
+            http_title: Some("t".repeat(999)),
+        };
+        let q = ImportedPort::sanitised(&p);
+        assert_eq!(q.service.len(), MAX_SERVICE);
+        assert_eq!(q.product, None);
+        assert_eq!(q.version.unwrap().len(), MAX_PRODUCT);
+        assert_eq!(q.cpes.len(), MAX_CPES);
+        assert_eq!(q.banner.unwrap().len(), MAX_TEXT);
+        assert_eq!(q.http_title.unwrap().len(), MAX_HTTP);
+        let f = ImportFinding {
+            port: None,
+            proto: None,
+            reference: "1".into(),
+            title: "t".repeat(999),
+            severity: Severity::Low,
+            confidence: C::Likely,
+            cvss: None,
+            cves: (0..300).map(|i| format!("CVE-2020-{i}")).collect(),
+            synopsis: Some("s".repeat(5000)),
+            solution: Some(String::new()),
+        };
+        let g = ImportedFinding::sanitised(&f);
+        assert_eq!(g.title.len(), MAX_TITLE);
+        assert_eq!(g.cves.len(), MAX_CVES);
+        assert_eq!(g.synopsis.unwrap().len(), MAX_TEXT);
+        assert_eq!(g.solution, None);
     }
 }

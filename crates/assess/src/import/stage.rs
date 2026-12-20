@@ -7,7 +7,7 @@ use netsec_proto::v1::{ImportHost, Severity};
 
 use super::{
     Counts, FileLabel, ImportedFinding, ImportedHost, ImportedPort, MAX_CPES, MAX_HOST_FINDINGS,
-    MAX_HOST_PORTS, MAX_NAMES, MAX_STAGED_FINDINGS, MAX_STAGED_HOSTS,
+    MAX_HOST_PORTS, MAX_NAMES, MAX_STAGED_FINDINGS, MAX_STAGED_HOSTS, MAX_STAGED_PORTS,
 };
 use crate::engagement::Engagement;
 use crate::gate::import_in_scope;
@@ -18,6 +18,7 @@ const MAX_DROPPED_SAMPLE: usize = 20;
 pub enum StageError {
     TooManyHosts,
     TooManyFindings,
+    TooManyPorts,
 }
 
 pub struct Staging {
@@ -29,6 +30,7 @@ pub struct Staging {
     below_min: u32,
     ipv6: u32,
     kept_findings: usize,
+    kept_ports: usize,
     dropped: Vec<String>,
     finished: bool,
 }
@@ -54,6 +56,7 @@ impl Staging {
             below_min: 0,
             ipv6: 0,
             kept_findings: 0,
+            kept_ports: 0,
             dropped: Vec::new(),
             finished: false,
         }
@@ -68,8 +71,9 @@ impl Staging {
             };
             if !import_in_scope(eng, ip) {
                 self.out_of_scope = self.out_of_scope.saturating_add(1);
-                if self.dropped.len() < MAX_DROPPED_SAMPLE {
-                    self.dropped.push(ip.to_string());
+                let shown = ip.to_string();
+                if self.dropped.len() < MAX_DROPPED_SAMPLE && !self.dropped.contains(&shown) {
+                    self.dropped.push(shown);
                 }
                 continue;
             }
@@ -109,7 +113,18 @@ impl Staging {
                 }
                 let mut p = ImportedPort::sanitised(p);
                 p.cpes.truncate(MAX_CPES);
+                if host
+                    .ports
+                    .iter()
+                    .any(|x| x.port == p.port && x.proto == p.proto)
+                {
+                    continue;
+                }
+                if self.kept_ports >= MAX_STAGED_PORTS {
+                    return Err(StageError::TooManyPorts);
+                }
                 host.ports.push(p);
+                self.kept_ports += 1;
             }
             for f in &h.findings {
                 if f.severity < self.min_severity {
@@ -398,8 +413,59 @@ mod tests {
         let mut h = host("10.0.0.5", vec![]);
         h.ports = (0..1000).map(port).collect();
         s.push(&e, vec![h.clone()]).unwrap();
-        s.push(&e, vec![h]).unwrap();
+        let mut h2 = h.clone();
+        h2.ports = (500..1500).map(port).collect();
+        s.push(&e, vec![h2]).unwrap();
         assert_eq!(s.counts().hosts_kept, 1);
         assert_eq!(s.counts().ports, 1024);
+    }
+
+    #[test]
+    fn host_seen_twice_keeps_at_most_2000_findings() {
+        let e = eng();
+        let mut s = staging(Severity::Info);
+        for _ in 0..2 {
+            let fs = (0..1500).map(|_| finding(Severity::Low, "x")).collect();
+            s.push(&e, vec![host("10.0.0.5", fs)]).unwrap();
+        }
+        assert_eq!(s.counts().findings_kept, 2000);
+    }
+
+    #[test]
+    fn repeated_port_is_not_appended_again() {
+        let e = eng();
+        let mut s = staging(Severity::Info);
+        let mut h = host("10.0.0.5", vec![]);
+        h.ports = vec![port(80), port(443)];
+        s.push(&e, vec![h.clone()]).unwrap();
+        s.push(&e, vec![h]).unwrap();
+        assert_eq!(s.counts().ports, 2);
+    }
+
+    #[test]
+    fn staged_ports_are_capped_across_the_session() {
+        let e = eng();
+        let mut s = staging(Severity::Info);
+        for i in 0..64 {
+            let mut h = host(&format!("10.0.0.{}", i + 1), vec![]);
+            h.ports = (0..1024).map(port).collect();
+            s.push(&e, vec![h]).unwrap();
+        }
+        assert_eq!(s.counts().ports, 65_536);
+        let mut h = host("10.0.0.200", vec![]);
+        h.ports = vec![port(1)];
+        assert_eq!(s.push(&e, vec![h]), Err(StageError::TooManyPorts));
+    }
+
+    #[test]
+    fn dropped_sample_has_no_duplicates() {
+        let e = eng();
+        let mut s = staging(Severity::Info);
+        s.push(
+            &e,
+            vec![host("172.16.0.1", vec![]), host("172.16.0.1", vec![])],
+        )
+        .unwrap();
+        assert_eq!(s.dropped_sample(), ["172.16.0.1"]);
     }
 }
