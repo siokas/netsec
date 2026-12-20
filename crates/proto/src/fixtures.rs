@@ -1402,6 +1402,7 @@ pub fn server_messages() -> Vec<(&'static str, ServerMessage)> {
                 updated: 3,
                 resolved: 1,
                 removed: 0,
+                warnings: vec![],
             }),
         ),
         (

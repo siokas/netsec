@@ -3817,6 +3817,13 @@
           "type": "integer",
           "format": "uint32",
           "minimum": 0
+        },
+        "warnings": {
+          "description": "What the user should know about this result (at most 8, each at most 256 bytes),\ne.g. that known-vulnerability matching was skipped.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       },
       "required": [

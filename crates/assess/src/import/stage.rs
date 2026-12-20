@@ -168,6 +168,11 @@ impl Staging {
         out
     }
 
+    /// The staged hosts as kept so far (scope as it was when each batch arrived).
+    pub fn hosts(&self) -> &[ImportedHost] {
+        &self.hosts
+    }
+
     /// At most 20 dropped addresses, memory only.
     pub fn dropped_sample(&self) -> &[String] {
         &self.dropped

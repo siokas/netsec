@@ -1511,6 +1511,10 @@ pub struct ImportResult {
     pub updated: u32,
     pub resolved: u32,
     pub removed: u32,
+    /// What the user should know about this result (at most 8, each at most 256 bytes),
+    /// e.g. that known-vulnerability matching was skipped.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// One stored import, as the list shows it.

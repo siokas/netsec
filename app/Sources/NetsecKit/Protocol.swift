@@ -1628,6 +1628,8 @@ public struct ImportResult: Codable, Sendable, Hashable {
     public var updated: UInt32
     public var resolved: UInt32
     public var removed: UInt32
+    /// Absent when there is nothing to say (older daemons never send it).
+    public var warnings: [String]?
 }
 
 public struct ImportRecordInfo: Codable, Sendable, Hashable {

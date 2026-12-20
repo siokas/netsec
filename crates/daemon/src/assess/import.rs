@@ -13,6 +13,7 @@
 use super::{Actor, BUSY_ANY, db_counts, error, to_u32};
 use crate::convert;
 use netsec_assess::cvedb::CveStore;
+use netsec_assess::gate::import_in_scope;
 use netsec_assess::import::apply::{Outcome, apply_import, rematch, remove_tool};
 use netsec_assess::import::stage::{StageError, Staging};
 use netsec_assess::import::{
@@ -21,6 +22,8 @@ use netsec_assess::import::{
 };
 use netsec_assess::{Assessment, AuditEntry, EngagementState};
 use netsec_proto::v1::{self as p, ClientMessage, ErrorCode, ServerMessage};
+use std::collections::HashSet;
+use std::net::Ipv4Addr;
 use std::path::Path;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -336,13 +339,10 @@ impl Actor {
         if !s.staging.finished() {
             return error(id, ErrorCode::InvalidRequest, "finish the import first");
         }
+        let eid = s.staging.engagement_id.clone();
         if self.busy() {
             return error(id, ErrorCode::Busy, BUSY_ANY);
         }
-        let Some(s) = self.imp.take() else {
-            return error(id, ErrorCode::NotFound, NO_SESSION);
-        };
-        let eid = s.staging.engagement_id.clone();
         // The scope is read again now: a host that left it is dropped.
         let Some(eng) = self
             .engs
@@ -350,24 +350,21 @@ impl Actor {
             .filter(|e| e.state == EngagementState::Active)
             .cloned()
         else {
+            self.imp = None;
             return error(id, ErrorCode::NotAuthorised, "the engagement is closed");
+        };
+        // Checked before the session is consumed: after removing the earlier import the
+        // same session can be committed again.
+        if self.over_stored_cap(&eng) {
+            return error(id, ErrorCode::InvalidRequest, TOO_MANY_STORED);
+        }
+        let Some(s) = self.imp.take() else {
+            return error(id, ErrorCode::NotFound, NO_SESSION);
         };
         let label = s.staging.label.clone();
         let min = s.staging.min_severity;
         let tool = label.tool;
         let (hosts, counts) = s.staging.take(&eng);
-        let stored = self
-            .imports
-            .get(&eid)
-            .map(|e| e.hosts(tool))
-            .unwrap_or_default();
-        let new = hosts
-            .iter()
-            .filter(|h| !stored.iter().any(|x| x.ip == h.ip))
-            .count();
-        if stored.len().saturating_add(new) > MAX_STAGED_HOSTS {
-            return error(id, ErrorCode::InvalidRequest, TOO_MANY_STORED);
-        }
         let now = (self.seams.now)();
         let entry = AuditEntry {
             ts_ms: now,
@@ -425,21 +422,16 @@ impl Actor {
         let stored = self.store_both(id, Some(imports), Some(assessment));
         netsec_assess::recog::release();
         if let Some(e) = stored {
+            self.audit_not_stored(&entry, "nothing (the import was not stored)");
             return e;
         }
+        let mut warnings = Vec::new();
         if match_failed {
-            // `import_result` has no place for a warning: it is logged.
             tracing::warn!(engagement = %eid, "{MATCH_SKIPPED}");
+            warnings.push(MATCH_SKIPPED.to_string());
         }
         tracing::info!(engagement = %eid, tool = tool.label(), hosts = counts.hosts_kept, added, updated, resolved, removed, "import committed");
-        self.publish(&ServerMessage::AssessmentStatus(p::AssessmentStatus {
-            id: None,
-            engagement_id: eid.clone(),
-            state: "done".into(),
-            device_done: 0,
-            device_total: 0,
-            finding_count,
-        }));
+        self.publish_done(&eid, finding_count);
         ServerMessage::ImportResult(p::ImportResult {
             id,
             engagement_id: eid,
@@ -448,7 +440,50 @@ impl Actor {
             updated,
             resolved,
             removed,
+            warnings,
         })
+    }
+
+    /// Committing the open session would leave more than 4,096 stored hosts of its tool.
+    fn over_stored_cap(&self, eng: &netsec_assess::Engagement) -> bool {
+        let Some(s) = &self.imp else { return false };
+        let tool = s.staging.label.tool;
+        let stored: HashSet<Ipv4Addr> = self
+            .imports
+            .get(&eng.id)
+            .map(|e| e.hosts(tool).iter().map(|h| h.ip).collect())
+            .unwrap_or_default();
+        let new = s
+            .staging
+            .hosts()
+            .iter()
+            .filter(|h| import_in_scope(eng, h.ip) && !stored.contains(&h.ip))
+            .count();
+        stored.len().saturating_add(new) > MAX_STAGED_HOSTS
+    }
+
+    /// After a failed store the audit log says so (best effort: the first entry was written).
+    fn audit_not_stored(&self, first: &AuditEntry, sent: &str) {
+        let entry = AuditEntry {
+            ts_ms: (self.seams.now)(),
+            sent: sent.into(),
+            ..first.clone()
+        };
+        if let Err(e) = self.audit.append(&entry) {
+            tracing::warn!(error = %e, "cannot write the audit entry for a failed store");
+        }
+    }
+
+    /// The `assessment_status` push after imported results changed the findings.
+    fn publish_done(&self, eid: &str, finding_count: u32) {
+        self.publish(&ServerMessage::AssessmentStatus(p::AssessmentStatus {
+            id: None,
+            engagement_id: eid.into(),
+            state: "done".into(),
+            device_done: 0,
+            device_total: 0,
+            finding_count,
+        }));
     }
 
     fn rematch_imports(&mut self, id: Option<u64>, eid: &str) -> ServerMessage {
@@ -481,15 +516,17 @@ impl Actor {
                 let imports = self.imports.get(eid).unwrap_or(&none);
                 rematch(existing, imports, &store, (self.seams.now)())
             };
+            let finding_count = open_findings(&out.assessment);
             let stored = self.store_both(id, None, Some(out.assessment));
             netsec_assess::recog::release();
             if let Some(e) = stored {
                 return e;
             }
             if out.match_failed {
-                // `imports` has no place for a warning: it is logged.
+                // The `imports` reply has no place for a warning: it is logged.
                 tracing::warn!(engagement = %eid, "{MATCH_SKIPPED}");
             }
+            self.publish_done(eid, finding_count);
             tracing::info!(engagement = %eid, added = out.added, updated = out.updated, resolved = out.resolved, "imported results matched again");
         }
         self.imports_reply(id, eid)
@@ -525,10 +562,15 @@ impl Actor {
         let (updated, resolved, removed) = out
             .as_ref()
             .map_or((0, 0, 0), |o| (o.updated, o.resolved, o.removed));
+        let finding_count = out.as_ref().map(|o| open_findings(&o.assessment));
         if let Some(e) = self.store_both(id, imports, out.map(|o| o.assessment)) {
+            self.audit_not_stored(&entry, "nothing (the removal was not stored)");
             return e;
         }
         tracing::info!(engagement = %eid, tool = tool.label(), removed, "imported results removed");
+        if let Some(n) = finding_count {
+            self.publish_done(eid, n);
+        }
         ServerMessage::ImportResult(p::ImportResult {
             id,
             engagement_id: eid.into(),
@@ -537,6 +579,7 @@ impl Actor {
             updated,
             resolved,
             removed,
+            warnings: Vec::new(),
         })
     }
 
@@ -784,6 +827,7 @@ mod tests {
         assert_eq!(res.engagement_id, eid);
         assert_eq!(res.added, 1);
         assert_eq!(res.counts.hosts_kept, 1);
+        assert!(res.warnings.is_empty());
         let status = push(&mut r.events, |m| match m {
             ServerMessage::AssessmentStatus(s) => Some(s.clone()),
             _ => None,
@@ -1197,7 +1241,7 @@ mod tests {
 
     #[tokio::test]
     async fn remove_import_deletes_findings_and_hosts() {
-        let r = rig();
+        let mut r = rig();
         let eid = create(&r, SCOPE, &[]).await;
         let m = import(
             &r,
@@ -1218,6 +1262,17 @@ mod tests {
         assert_eq!(findings(r.handle.call(get_findings(&eid)).await).len(), 2);
         let res = result(r.handle.call(remove(&eid, p::ImportTool::Nessus)).await);
         assert_eq!((res.engagement_id.as_str(), res.removed), (eid.as_str(), 2));
+        assert!(res.warnings.is_empty());
+        // Open views learn of the change like after a commit.
+        let status = push(&mut r.events, |m| match m {
+            ServerMessage::AssessmentStatus(s) if s.finding_count == 0 => Some(s.clone()),
+            _ => None,
+        })
+        .await;
+        assert_eq!(
+            (status.engagement_id.as_str(), status.state.as_str()),
+            (eid.as_str(), "done")
+        );
         assert!(findings(r.handle.call(get_findings(&eid)).await).is_empty());
         let list = imports(r.handle.call(ClientMessage::GetImports(eref(&eid))).await);
         assert!(list.records.is_empty());
@@ -1320,11 +1375,15 @@ mod tests {
         };
         let res = result(import(&r, &eid, hosts(0, 4096)).await);
         assert_eq!(res.counts.hosts_kept, 4096);
-        let before = read(&r, "imports.json");
         // The same hosts again stay within the cap; one more host does not.
         result(import(&r, &eid, hosts(0, 10)).await);
         let before_audit = netsec_assess::audit::read_all(&r.path("audit.log")).unwrap();
-        let m = import(&r, &eid, hosts(4096, 1)).await;
+        let before = read(&r, "imports.json");
+        let h = &r.handle;
+        let id = session(h.call_from(1, begin(&eid, p::ImportTool::Nessus)).await);
+        assert!(is_ok(&h.call_from(1, batch(id, hosts(4096, 1))).await));
+        preview(h.call_from(1, finish(id)).await);
+        let m = h.call_from(1, commit(id)).await;
         assert_eq!(code(&m), ErrorCode::InvalidRequest);
         assert!(format!("{m:?}").contains(
             "this would store more than 4,096 hosts for this tool; remove the earlier import first"
@@ -1333,8 +1392,79 @@ mod tests {
             netsec_assess::audit::read_all(&r.path("audit.log")).unwrap(),
             before_audit
         );
-        assert!(read(&r, "imports.json").len() >= before.len());
-        assert!(!read(&r, "imports.json").contains("10.0.16.0"));
+        assert_eq!(read(&r, "imports.json"), before);
+        // The session is kept: remove the earlier import, then commit the same session.
+        result(h.call(remove(&eid, p::ImportTool::Nessus)).await);
+        let res = result(h.call_from(1, commit(id)).await);
+        assert_eq!(res.counts.hosts_kept, 1);
+        let list = imports(h.call(ClientMessage::GetImports(eref(&eid))).await);
+        assert_eq!((list.nessus_hosts, list.records.len()), (1, 1));
+        assert!(read(&r, "imports.json").contains("10.0.16.0"));
+    }
+
+    #[tokio::test]
+    async fn failed_store_is_audited_and_put_back() {
+        use std::os::unix::fs::PermissionsExt;
+        // assessments.json cannot be written (its directory is read-only); it loads empty.
+        let r = rig_files(|d, a, _| {
+            let ro = d.join("ro");
+            std::fs::create_dir(&ro).unwrap();
+            std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+            a.assessments_path = ro.join("assessments.json");
+        });
+        let eid = create(&r, SCOPE, &[]).await;
+        let m = import(
+            &r,
+            &eid,
+            vec![host("10.0.0.5", vec![finding("10001", Severity::High)])],
+        )
+        .await;
+        assert_eq!(code(&m), ErrorCode::Internal);
+        // imports.json was written, then put back to what it was (an empty store).
+        assert!(!read(&r, "imports.json").contains("10.0.0.5"));
+        let list = imports(r.handle.call(ClientMessage::GetImports(eref(&eid))).await);
+        assert!(list.records.is_empty());
+        assert_eq!(list.nessus_hosts, 0);
+        assert!(findings(r.handle.call(get_findings(&eid)).await).is_empty());
+        let audit = netsec_assess::audit::read_all(&r.path("audit.log")).unwrap();
+        assert_eq!(audit.len(), 2, "{audit:?}");
+        assert_eq!(audit[1].check_id, audit[0].check_id);
+        assert_eq!(audit[1].target, audit[0].target);
+        assert_eq!(audit[1].sent, "nothing (the import was not stored)");
+        std::fs::set_permissions(r.path("ro"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn commit_warns_when_the_cve_store_cannot_be_read() {
+        // A directory where the database should be: it exists but cannot be opened.
+        let r = rig_files(|d, a, _| {
+            let db = d.join("cve-dir");
+            std::fs::create_dir(&db).unwrap();
+            a.cve_db_path = db;
+        });
+        let eid = create(&r, SCOPE, &[]).await;
+        let h = &r.handle;
+        let id = session(h.call_from(1, begin(&eid, p::ImportTool::Nmap)).await);
+        let mut web = host("10.0.0.5", vec![]);
+        web.ports.push(p::ImportPort {
+            port: 80,
+            proto: p::ImportProto::Tcp,
+            service: "http".into(),
+            product: Some("Apache httpd".into()),
+            version: Some("2.4.49".into()),
+            cpes: vec![],
+            banner: None,
+            http_server: None,
+            http_title: None,
+        });
+        assert!(is_ok(&h.call_from(1, batch(id, vec![web])).await));
+        preview(h.call_from(1, finish(id)).await);
+        let res = result(h.call_from(1, commit(id)).await);
+        assert_eq!(res.counts.hosts_kept, 1);
+        assert_eq!(
+            res.warnings,
+            vec!["The vulnerability database could not be read, so known-vulnerability matching was skipped. Use Match Again later.".to_string()]
+        );
     }
 
     #[tokio::test]
