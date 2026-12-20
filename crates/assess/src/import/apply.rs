@@ -86,6 +86,8 @@ pub fn apply_import(
             findings: sorted(findings),
             epss_info: None,
             import_only: true,
+            network_keys: vec![],
+            devices_assessed: None,
         },
     };
     outcome(assessment, counts, match_failed)
@@ -352,6 +354,8 @@ fn with_findings(a: &Assessment, findings: BTreeMap<String, StoredFinding>) -> A
         findings: sorted(findings),
         epss_info: a.epss_info.clone(),
         import_only: a.import_only,
+        network_keys: a.network_keys.clone(),
+        devices_assessed: a.devices_assessed,
     }
 }
 
@@ -491,6 +495,8 @@ mod tests {
             findings: vec![],
             epss_info: Some("epss".into()),
             import_only: false,
+            network_keys: vec![],
+            devices_assessed: None,
         }
     }
 

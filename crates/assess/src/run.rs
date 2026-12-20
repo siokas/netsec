@@ -141,6 +141,22 @@ pub struct Assessment {
     /// Created by an import; no device run yet. Cleared by `merge`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub import_only: bool,
+    /// Devices inventory networks (their keys) netsec assessment runs of this engagement
+    /// used. NIS2 evidence reads only these networks. Empty in files written before.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub network_keys: Vec<String>,
+    /// Devices the last netsec run was asked to assess; `None` before it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub devices_assessed: Option<u32>,
+}
+
+impl Assessment {
+    /// Adds an inventory network key once.
+    pub fn link_network(&mut self, key: &str) {
+        if !key.is_empty() && !self.network_keys.iter().any(|k| k == key) {
+            self.network_keys.push(key.to_string());
+        }
+    }
 }
 
 fn is_false(b: &bool) -> bool {
@@ -191,6 +207,12 @@ impl Assessments {
     pub fn get(&self, engagement_id: &str) -> Option<&Assessment> {
         self.assessments
             .iter()
+            .find(|a| a.engagement_id == engagement_id)
+    }
+
+    pub fn get_mut(&mut self, engagement_id: &str) -> Option<&mut Assessment> {
+        self.assessments
+            .iter_mut()
             .find(|a| a.engagement_id == engagement_id)
     }
 
@@ -415,6 +437,8 @@ pub fn merge(
         findings,
         epss_info: None,
         import_only: false,
+        network_keys: existing.map(|a| a.network_keys.clone()).unwrap_or_default(),
+        devices_assessed: existing.and_then(|a| a.devices_assessed),
     }
 }
 
@@ -550,6 +574,14 @@ pub async fn run_assessment_detailed(
         .meta_get(crate::cvedb::epss::META_EPSS_INFO)
         .ok()
         .flatten();
+    a.link_network(inv_key);
+    // Devices inside the scope: the gate skips every check on the others.
+    let in_scope = devices
+        .iter()
+        .filter_map(|d| d.summary.ip.parse::<Ipv4Addr>().ok())
+        .filter(|ip| eng.scope.iter().any(|n| n.contains(*ip)))
+        .count();
+    a.devices_assessed = Some(u32::try_from(in_scope).unwrap_or(u32::MAX));
     if cancelled {
         a.state = "cancelled".into();
     }
@@ -637,6 +669,8 @@ mod tests {
             findings,
             epss_info: None,
             import_only: false,
+            network_keys: vec![],
+            devices_assessed: None,
         }
     }
 
@@ -1736,6 +1770,26 @@ mod tests {
         let mut n = f("cred.exposure", 0, None, Confidence::Likely);
         n.sources = vec![];
         assert_eq!(derive(&[part(PARTY_NETSEC, n)]).sources, ["cred.exposure"]);
+    }
+
+    #[test]
+    fn old_assessment_loads_without_network_keys_and_merge_keeps_them() {
+        let a: Assessment = serde_json::from_value(serde_json::json!({
+            "engagement_id": "e1", "started_ms": 1, "finished_ms": 2,
+            "state": "done", "findings": []
+        }))
+        .unwrap();
+        assert!(a.network_keys.is_empty() && a.devices_assessed.is_none());
+        let v = serde_json::to_value(&a).unwrap();
+        assert!(v.get("network_keys").is_none() && v.get("devices_assessed").is_none());
+        let mut old = prior(vec![]);
+        old.link_network("k1");
+        old.link_network("k1");
+        old.devices_assessed = Some(3);
+        assert_eq!(old.network_keys, ["k1"]);
+        let a = merge("e1", Some(&old), vec![], &RanSet::new(), 5, 6);
+        assert_eq!(a.network_keys, ["k1"]);
+        assert_eq!(a.devices_assessed, Some(3));
     }
 
     #[test]

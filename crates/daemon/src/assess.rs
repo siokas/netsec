@@ -1142,13 +1142,17 @@ impl Actor {
         })
     }
 
-    fn cve_status(&self, id: Option<u64>) -> p::CveDbStatus {
-        // A running update does not re-count the database on every page.
-        let c = if self.upd.is_some() {
+    /// The CVE database counts: a running update does not re-count on every request.
+    fn cve_counts(&self) -> CveInfo {
+        if self.upd.is_some() {
             self.counts
         } else {
             db_counts(&self.cve_path)
-        };
+        }
+    }
+
+    fn cve_status(&self, id: Option<u64>) -> p::CveDbStatus {
+        let c = self.cve_counts();
         p::CveDbStatus {
             id,
             cves: c.cves,
@@ -1910,7 +1914,7 @@ impl Actor {
             eng: eng.clone(),
             devices,
             live,
-            inv_key: key,
+            inv_key: key.clone(),
             existing: self.assessments.get(&eng.id).cloned(),
             cve_path: self.cve_path.clone(),
             nuclei_max_requests: self.nuclei_max_requests,
@@ -1922,6 +1926,7 @@ impl Actor {
             cancel: cancel.clone(),
             tx: self.jobs_tx.clone(),
         };
+        let input_key = key;
         let tx = self.jobs_tx.clone();
         let spawned = spawn_local_job("assess-run", move || async move {
             let mut guard = CrashGuard {
@@ -1938,6 +1943,15 @@ impl Actor {
             return error(id, ErrorCode::Internal, "cannot start the assessment");
         }
         self.inventory_ms.insert(eng.id.clone(), scanned);
+        // The network now belongs to the engagement's evidence (NIS2), also if the run is
+        // cancelled or fails. A first run's record gets it from the run itself.
+        if let Some(a) = self.assessments.get_mut(&eng.id) {
+            let before = a.network_keys.len();
+            a.link_network(&input_key);
+            if a.network_keys.len() != before {
+                self.save_assessments();
+            }
+        }
         self.run = Some(RunJob {
             engagement_id: eng.id.clone(),
             cancel,
@@ -4741,18 +4755,19 @@ mod tests {
         ));
     }
 
-    /// `two_networks`, except that the in-scope network's `GetDevices` fails (`fail_list`) or
-    /// its one device's `GetDevice` fails.
-    fn failing_devices(fail_list: bool) -> DeviceSource {
+    /// `two_networks`, except that once `armed`, the in-scope network's `GetDevices` fails
+    /// (`fail_list`) or its one device's `GetDevice` fails.
+    fn failing_devices(fail_list: bool, armed: Arc<AtomicBool>) -> DeviceSource {
         let inner = two_networks(Arc::new(Mutex::new(Vec::new())));
         Arc::new(move |m| {
-            let fail = match &m {
-                ClientMessage::GetDevices(g) => fail_list && g.network == KEY,
-                ClientMessage::GetDevice(d) => {
-                    !fail_list && d.network == KEY && !d.mac.starts_with("ip:")
-                }
-                _ => false,
-            };
+            let fail = armed.load(Ordering::SeqCst)
+                && match &m {
+                    ClientMessage::GetDevices(g) => fail_list && g.network == KEY,
+                    ClientMessage::GetDevice(d) => {
+                        !fail_list && d.network == KEY && !d.mac.starts_with("ip:")
+                    }
+                    _ => false,
+                };
             if fail {
                 Box::pin(async { error(None, ErrorCode::Unavailable, "devices busy") })
             } else {
@@ -4761,11 +4776,24 @@ mod tests {
         })
     }
 
+    /// Runs an assessment of `eid` on the rig's network, linking that network to it.
+    async fn link_by_run(r: &mut Rig, eid: &str) {
+        let started = r.handle.call(start_msg(eid, &[])).await;
+        assert!(!matches!(started, ServerMessage::Error(_)), "{started:?}");
+        assert_eq!(wait_done(&mut r.events).await.state, "done");
+    }
+
     #[tokio::test]
     async fn failed_device_reads_are_never_met() {
         for fail_list in [true, false] {
-            let r = rig_nis2(Some(failing_devices(fail_list)), |_, _| {});
+            let armed = Arc::new(AtomicBool::new(false));
+            let mut r = rig_nis2(
+                Some(failing_devices(fail_list, Arc::clone(&armed))),
+                |_, _| {},
+            );
             let eid = create(&r, NET, &[]).await;
+            link_by_run(&mut r, &eid).await;
+            armed.store(true, Ordering::SeqCst);
             let s = nis2_snap(r.handle.call(nis2_get(&eid)).await);
             let auto = nis2_control(&s, "j.insecure_protocols")
                 .auto
@@ -4777,17 +4805,24 @@ mod tests {
             );
             assert!(auto.evidence[0].contains(NET), "{auto:?}");
             assert!(auto.evidence[0].contains("could not be read in full"));
-            // The scan itself still counts for the inventory.
+            // A device list that could not be read gives no inventory either; a list read
+            // with a failed detail still counts its devices.
             let inv = nis2_control(&s, "i.assets").auto.clone().unwrap();
-            assert_ne!(inv.status, "not_assessed");
+            if fail_list {
+                assert_eq!(inv.status, "not_assessed", "{inv:?}");
+            } else {
+                assert_eq!(inv.status, "met", "{inv:?}");
+            }
         }
     }
 
     #[tokio::test]
     async fn snapshot_reads_risks_from_in_scope_network_only() {
         let asked = Arc::new(Mutex::new(Vec::new()));
-        let r = rig_nis2(Some(two_networks(Arc::clone(&asked))), |_, _| {});
+        let mut r = rig_nis2(Some(two_networks(Arc::clone(&asked))), |_, _| {});
         let eid = create(&r, NET, &[]).await;
+        link_by_run(&mut r, &eid).await;
+        asked.lock().unwrap().clear();
         let s = nis2_snap(r.handle.call(nis2_get(&eid)).await);
         let c = nis2_control(&s, "j.insecure_protocols");
         let auto = c.auto.as_ref().unwrap();
@@ -4811,5 +4846,155 @@ mod tests {
                 format!("device {KEY} aa:aa:aa:aa:aa:05")
             ]
         );
+    }
+
+    /// Two Devices networks with the same CIDR (`NET`) behind different gateways: `KEY`, the
+    /// one the Mac is on, and another site's. `KEY` holds 192.168.77.5 (SMB v1, in scope),
+    /// 192.168.77.50 (Telnet, outside a /28 scope) and this Mac; the other holds
+    /// 192.168.77.9 (Redis without auth). Device versions match no CVE.
+    fn same_cidr_networks(asked: Arc<Mutex<Vec<String>>>) -> DeviceSource {
+        const OTHER: &str = "192.168.77.0/24@bb:bb:bb:bb:bb:01";
+        Arc::new(move |m| {
+            let asked = Arc::clone(&asked);
+            Box::pin(async move {
+                match m {
+                    ClientMessage::GetNetworks(_) => {
+                        ServerMessage::NetworksSnapshot(p::NetworksSnapshot {
+                            id: None,
+                            networks: vec![
+                                scan_network(OTHER, NET, Some(NOW - 30_000)),
+                                scan_network(KEY, NET, Some(NOW - 60_000)),
+                            ],
+                            active_scan: None,
+                        })
+                    }
+                    ClientMessage::GetDevices(g) => {
+                        asked.lock().unwrap().push(format!("devices {}", g.network));
+                        let mut me = summary("192.168.77.20", "ip:192.168.77.20");
+                        me.is_self = true;
+                        let devices = if g.network == KEY {
+                            vec![
+                                summary(IN_SCOPE, "aa:aa:aa:aa:aa:05"),
+                                summary(OUT_OF_SCOPE, "aa:aa:aa:aa:aa:32"),
+                                me,
+                            ]
+                        } else {
+                            vec![summary("192.168.77.9", "cc:cc:cc:cc:cc:09"), me]
+                        };
+                        ServerMessage::DevicesSnapshot(p::DevicesSnapshot {
+                            id: None,
+                            network: g.network,
+                            devices,
+                        })
+                    }
+                    ClientMessage::GetDevice(d) => {
+                        asked
+                            .lock()
+                            .unwrap()
+                            .push(format!("device {} {}", d.network, d.mac));
+                        let (ip, risk) = match d.mac.as_str() {
+                            "aa:aa:aa:aa:aa:05" => (IN_SCOPE, ("smb.v1", "SMB version 1 enabled")),
+                            "aa:aa:aa:aa:aa:32" => (OUT_OF_SCOPE, ("telnet.open", "Telnet")),
+                            "cc:cc:cc:cc:cc:09" => ("192.168.77.9", ("redis.no_auth", "Redis")),
+                            _ => ("192.168.77.20", ("telnet.open", "Telnet on this Mac")),
+                        };
+                        let mut dev = detail(ip, &d.mac);
+                        dev.ports[0].version = Some("nginx 1.25.3".into());
+                        if let Some(h) = dev.ports[0].http.as_mut() {
+                            h.server = Some("nginx/1.25.3".into());
+                        }
+                        dev.risks = vec![device_risk(risk.0, risk.1)];
+                        ServerMessage::Device(p::DeviceReply {
+                            id: None,
+                            network: d.network,
+                            device: dev,
+                        })
+                    }
+                    _ => error(None, ErrorCode::Internal, "unexpected"),
+                }
+            })
+        })
+    }
+
+    #[tokio::test]
+    async fn nis2_reads_only_networks_linked_by_a_run() {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let mut r = rig_nis2(Some(same_cidr_networks(Arc::clone(&asked))), |_, _| {});
+        let eid = create(&r, "192.168.77.0/28", &[]).await;
+        // No run yet: no network belongs to the engagement, whatever its CIDR.
+        let s = nis2_snap(r.handle.call(nis2_get(&eid)).await);
+        for id in ["i.assets", "j.insecure_protocols"] {
+            let auto = nis2_control(&s, id).auto.clone().unwrap();
+            assert_eq!(auto.status, "not_assessed", "{id}");
+            assert_eq!(
+                auto.evidence,
+                ["No device scan is linked to this engagement: run a device assessment for it"]
+            );
+        }
+        assert!(
+            asked.lock().unwrap().is_empty(),
+            "{:?}",
+            asked.lock().unwrap()
+        );
+        // A run on the Mac's network links that network (its key) to the engagement.
+        let started = r.handle.call(start_msg(&eid, &[])).await;
+        assert!(!matches!(started, ServerMessage::Error(_)), "{started:?}");
+        assert_eq!(wait_done(&mut r.events).await.state, "done");
+        let stored = Assessments::load(&r.path("assessments.json")).unwrap();
+        assert_eq!(stored.get(&eid).unwrap().network_keys, [KEY]);
+        asked.lock().unwrap().clear();
+        let s = nis2_snap(r.handle.call(nis2_get(&eid)).await);
+        let c = nis2_control(&s, "j.insecure_protocols")
+            .auto
+            .clone()
+            .unwrap();
+        assert_eq!(c.status, "not_met");
+        // Only the in-scope device of the linked network: not the other site's Redis, not the
+        // Telnet on an address outside the scope, not this Mac.
+        assert_eq!(c.evidence.len(), 1, "{:?}", c.evidence);
+        assert!(c.evidence[0].contains("smb.v1"), "{:?}", c.evidence);
+        assert!(
+            c.evidence[0].ends_with(&format!("on {IN_SCOPE}")),
+            "{:?}",
+            c.evidence
+        );
+        let inv = nis2_control(&s, "i.assets").auto.clone().unwrap();
+        assert_eq!(inv.status, "met");
+        assert_eq!(inv.evidence.len(), 1, "{:?}", inv.evidence);
+        assert!(inv.evidence[0].contains(": 1 devices in scope"), "{inv:?}");
+        let asked = asked.lock().unwrap().clone();
+        assert!(asked.iter().all(|a| a.contains(KEY)), "{asked:?}");
+        // The clean vulnerability results state their coverage.
+        let kev = nis2_control(&s, "e.kev").auto.clone().unwrap();
+        assert_eq!(kev.status, "met", "{kev:?}");
+        assert!(
+            kev.evidence[0].ends_with("; 1 of 1 devices assessed"),
+            "{kev:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn nis2_without_cve_data_has_no_clean_vulnerability_result() {
+        let mut r = rig_nis2(
+            Some(same_cidr_networks(Arc::new(Mutex::new(Vec::new())))),
+            |_, _| {},
+        );
+        let eid = create(&r, "192.168.77.0/28", &[]).await;
+        r.handle.call(start_msg(&eid, &[])).await;
+        assert_eq!(wait_done(&mut r.events).await.state, "done");
+        let s = nis2_snap(r.handle.call(nis2_get(&eid)).await);
+        assert_eq!(nis2_control(&s, "e.kev").effective, "met");
+        // The CVE database goes away: "no vulnerability found" is no longer known.
+        std::fs::remove_file(r.path("cve.db")).unwrap();
+        let s = nis2_snap(r.handle.call(nis2_get(&eid)).await);
+        for id in ["e.kev", "e.high"] {
+            let a = nis2_control(&s, id).auto.clone().unwrap();
+            assert_eq!(a.status, "not_assessed", "{id}: {a:?}");
+            assert!(
+                a.evidence[0].contains("no vulnerability data was loaded"),
+                "{a:?}"
+            );
+        }
+        assert_eq!(nis2_control(&s, "i.default_creds").effective, "met");
     }
 }

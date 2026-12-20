@@ -69,6 +69,8 @@ fn asm(findings: Vec<StoredFinding>) -> Assessment {
         findings,
         epss_info: None,
         import_only: false,
+        network_keys: vec![],
+        devices_assessed: None,
     }
 }
 

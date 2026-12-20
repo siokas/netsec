@@ -5,16 +5,17 @@
 //! write nothing to the audit log. Answer text (note, owner, override reason) is never logged.
 //! A damaged `nis2.json` refuses every request and is never overwritten.
 
-use super::{Actor, error, overlaps_scope};
+use super::{Actor, error};
 use crate::convert;
 use crate::frames::{FRAME_BUDGET, encoded_len};
 use netsec_assess::nis2::answers::{Nis2Store, validate};
 use netsec_assess::nis2::catalogue::catalogue;
-use netsec_assess::nis2::evidence::{ScannedNetwork, Snapshot};
+use netsec_assess::nis2::evidence::{HostRisk, ScannedNetwork, Snapshot};
 use netsec_assess::nis2::view::{Nis2View, build_view};
 use netsec_assess::render_nis2_report;
 use netsec_assess::{AssessError, Engagement};
 use netsec_proto::v1::{self as p, ClientMessage, ErrorCode, ServerMessage};
+use std::net::Ipv4Addr;
 use std::path::Path;
 
 /// Devices read per network for their risks. The Devices actor's `max_hosts` is not known
@@ -79,9 +80,17 @@ impl Actor {
             .map(|m| error(id, ErrorCode::Unavailable, m.clone()))
     }
 
-    /// The engagement's scanned networks with their devices' risks: networks overlapping the
-    /// scope that have a finished or running scan; this Mac is skipped.
+    /// The engagement's networks: the Devices inventory networks whose key a netsec run of
+    /// this engagement recorded (never chosen by CIDR, so another site's same-CIDR network is
+    /// not read). Only devices whose address is inside the scope count; this Mac is skipped.
     pub(super) async fn nis2_snapshot(&self, eng: &Engagement) -> Vec<ScannedNetwork> {
+        let keys: &[String] = self
+            .assessments
+            .get(&eng.id)
+            .map_or(&[], |a| a.network_keys.as_slice());
+        if keys.is_empty() {
+            return Vec::new();
+        }
         let devices = &self.seams.devices;
         let ServerMessage::NetworksSnapshot(nets) =
             devices(ClientMessage::GetNetworks(p::Simple { id: None })).await
@@ -89,14 +98,19 @@ impl Actor {
             tracing::warn!(engagement = %eng.id, "device inventory unavailable for NIS2");
             return Vec::new();
         };
+        let in_scope = |ip: &str| {
+            ip.parse::<Ipv4Addr>()
+                .is_ok_and(|ip| eng.scope.iter().any(|n| n.contains(ip)))
+        };
         let mut out = Vec::new();
         for n in nets.networks {
-            let Some(last) = &n.last_scan else { continue };
-            if !overlaps_scope(eng, &n.cidr) {
+            if !keys.contains(&n.key) {
                 continue;
             }
+            let Some(last) = &n.last_scan else { continue };
             let scanned_ms = last.finished_ms.unwrap_or(last.started_ms);
             let mut risks = Vec::new();
+            let mut count = 0;
             // Any read that fails, or a cut list, leaves the network's risks incomplete.
             let mut complete = false;
             match devices(ClientMessage::GetDevices(p::GetDevices {
@@ -106,7 +120,12 @@ impl Actor {
             .await
             {
                 ServerMessage::DevicesSnapshot(d) => {
-                    let wanted: Vec<_> = d.devices.iter().filter(|d| !d.is_self).collect();
+                    let wanted: Vec<_> = d
+                        .devices
+                        .iter()
+                        .filter(|d| !d.is_self && in_scope(&d.ip))
+                        .collect();
+                    count = wanted.len();
                     complete = wanted.len() <= MAX_DEVICES_PER_NETWORK;
                     if !complete {
                         tracing::warn!(
@@ -124,7 +143,12 @@ impl Actor {
                         }))
                         .await
                         {
-                            ServerMessage::Device(r) => risks.extend(r.device.risks),
+                            ServerMessage::Device(r) => {
+                                risks.extend(r.device.risks.into_iter().map(|risk| HostRisk {
+                                    ip: dev.ip.clone(),
+                                    risk,
+                                }));
+                            }
                             _ => {
                                 complete = false;
                                 tracing::warn!(device = %dev.ip, "device detail unavailable; skipped")
@@ -137,7 +161,8 @@ impl Actor {
             out.push(ScannedNetwork {
                 cidr: n.cidr,
                 scanned_ms,
-                devices: n.devices,
+                scan_status: last.status.clone(),
+                devices: u32::try_from(count).unwrap_or(u32::MAX),
                 risks,
                 risks_complete: complete,
             });
@@ -148,18 +173,20 @@ impl Actor {
     /// The catalogue merged with what is stored for the engagement and its answers.
     async fn nis2_view(&self, eng: &Engagement) -> Nis2View {
         let networks = self.nis2_snapshot(eng).await;
-        let asm = self.assessments.get(&eng.id);
+        // The same counts the CVE status reports: CVE and KEV data both loaded.
+        let cve = self.cve_counts();
         let snap = Snapshot {
             now_ms: (self.seams.now)(),
             networks,
-            // An import-only record holds findings but no netsec run.
-            assessment_ms: asm
-                .filter(|a| !a.import_only)
-                .map(|a| a.finished_ms.unwrap_or(a.started_ms)),
-            findings: asm.map_or(&[], |a| a.findings.as_slice()),
+            assessment: self.assessments.get(&eng.id),
+            cve_data: cve.cves > 0 && cve.kev > 0,
             has_domains: !eng.domains.is_empty(),
             has_public_addresses: !eng.public_addresses.is_empty(),
             external: self.external.get(&eng.id),
+            imports: self
+                .imports
+                .get(&eng.id)
+                .map_or(&[], |i| i.records.as_slice()),
         };
         build_view(&snap, self.nis2.answers(&eng.id))
     }

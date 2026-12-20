@@ -8,7 +8,7 @@ use serde::Serialize;
 use super::Status;
 use super::answers::{Answer, Priority};
 use super::catalogue::{Control, ControlKind, Measure, catalogue};
-use super::evidence::{AutoResult, Snapshot, evaluate};
+use super::evidence::{AutoResult, Snapshot, evaluate, sources};
 
 /// One control with everything known about it.
 #[derive(Debug, Clone, Serialize)]
@@ -28,6 +28,8 @@ pub struct Nis2View {
     pub draft: bool,
     pub measures: Vec<Measure>,
     pub controls: Vec<ControlView>,
+    /// The runs and imports the automatic results were read from, one line each.
+    pub sources: Vec<String>,
 }
 
 /// Merge the catalogue, automatic results and answers. Controls stay in catalogue order;
@@ -61,6 +63,7 @@ pub fn build_view(snapshot: &Snapshot, answers: Option<&BTreeMap<String, Answer>
         draft: cat.is_draft(),
         measures: cat.measures.clone(),
         controls,
+        sources: sources(snapshot),
     }
 }
 
@@ -70,6 +73,24 @@ fn priority_rank(p: Option<Priority>) -> u8 {
         Some(Priority::Medium) => 1,
         Some(Priority::Low) => 2,
         None => 3,
+    }
+}
+
+impl ControlView {
+    /// The priority the gap register uses, and whether it was defaulted: an answer's own
+    /// priority; for an unanswered automatic control, its computed status (not met: High,
+    /// partly met: Medium, not assessed: Low); none for an unanswered manual control.
+    pub fn effective_priority(&self) -> Option<(Priority, bool)> {
+        if let Some(a) = &self.answer {
+            return Some((a.priority, false));
+        }
+        let p = match self.auto.as_ref()?.status {
+            Status::NotMet => Priority::High,
+            Status::PartlyMet => Priority::Medium,
+            Status::NotAssessed => Priority::Low,
+            _ => return None,
+        };
+        Some((p, true))
     }
 }
 
@@ -83,8 +104,9 @@ impl Nis2View {
         m
     }
 
-    /// Controls that need work, most urgent first: priority (High, Medium, Low, none), then
-    /// target date ascending (none last), then catalogue order.
+    /// Controls that need work, most urgent first: effective priority (High, Medium, Low,
+    /// none; see [`ControlView::effective_priority`]), then target date ascending (none
+    /// last), then catalogue order.
     pub fn gaps(&self) -> Vec<&ControlView> {
         let mut gaps: Vec<&ControlView> = self
             .controls
@@ -100,7 +122,11 @@ impl Nis2View {
         gaps.sort_by_key(|c| {
             let ans = c.answer.as_ref();
             let date = ans.and_then(|x| x.target_date.clone());
-            (priority_rank(ans.map(|x| x.priority)), date.is_none(), date)
+            (
+                priority_rank(c.effective_priority().map(|(p, _)| p)),
+                date.is_none(),
+                date,
+            )
         });
         gaps
     }
@@ -114,11 +140,12 @@ mod tests {
         Snapshot {
             now_ms: 1_800_000_000_000,
             networks: vec![],
-            assessment_ms: None,
-            findings: &[],
+            assessment: None,
+            cve_data: true,
             has_domains: false,
             has_public_addresses: false,
             external: None,
+            imports: &[],
         }
     }
 
@@ -214,9 +241,93 @@ mod tests {
             &g[..4],
             ["a.roles", "a.policy", "a.risk_assessment", "b.process"]
         );
-        // Unanswered and not-assessed controls follow, in catalogue order.
-        assert_eq!(g[4], "a.management_approval");
+        // Then the unanswered automatic controls (not assessed: Low by default), then the
+        // unanswered manual controls, each in catalogue order.
+        let auto_ids: Vec<&str> = v
+            .controls
+            .iter()
+            .filter(|c| c.auto.is_some())
+            .map(|c| c.control.id.as_str())
+            .collect();
+        assert_eq!(&g[4..4 + auto_ids.len()], auto_ids.as_slice());
+        assert_eq!(g[4 + auto_ids.len()], "a.management_approval");
         assert_eq!(g.len(), v.controls.len());
+    }
+
+    #[test]
+    fn unanswered_auto_gaps_rank_by_computed_status() {
+        // R-I5: an open KEV ranks with the High answers, ahead of every Low manual gap.
+        use crate::checks::AssessFinding;
+        use crate::cvedb::r#match::Confidence;
+        use crate::run::{Assessment, Part, StoredFinding};
+        let finding = AssessFinding {
+            check_id: "cve.match".into(),
+            port: None,
+            severity: netsec_proto::v1::Severity::Critical,
+            title: "KEV".into(),
+            evidence: String::new(),
+            remediation: String::new(),
+            device_ip: "10.0.0.5".into(),
+            device_mac: "aa:bb:cc:dd:ee:ff".into(),
+            cve_id: None,
+            cvss: None,
+            kev: true,
+            confidence: Confidence::Likely,
+            sources: vec![],
+            epss: None,
+            epss_percentile: None,
+            cves: vec![],
+        };
+        let a = Assessment {
+            engagement_id: "e".into(),
+            started_ms: 1_800_000_000_000,
+            finished_ms: Some(1_800_000_000_000),
+            state: "done".into(),
+            findings: vec![StoredFinding {
+                parts: vec![Part {
+                    party: "netsec".into(),
+                    finding: finding.clone(),
+                }],
+                finding,
+                state: "open".into(),
+                first_seen_ms: 0,
+                last_seen_ms: 0,
+            }],
+            epss_info: None,
+            import_only: false,
+            network_keys: vec![],
+            devices_assessed: Some(1),
+        };
+        let s = Snapshot {
+            assessment: Some(&a),
+            ..snap()
+        };
+        let mut m = BTreeMap::new();
+        m.insert("a.policy".into(), ans(Status::NotMet, Priority::Low, None));
+        m.insert(
+            "a.roles".into(),
+            ans(Status::NotMet, Priority::High, Some("2027-01-01")),
+        );
+        let v = build_view(&s, Some(&m));
+        assert_eq!(find(&v, "e.kev").effective, Status::NotMet);
+        assert_eq!(
+            find(&v, "e.kev").effective_priority(),
+            Some((Priority::High, true))
+        );
+        assert_eq!(
+            find(&v, "a.policy").effective_priority(),
+            Some((Priority::Low, false))
+        );
+        assert_eq!(find(&v, "a.risk_assessment").effective_priority(), None);
+        let g: Vec<&str> = v.gaps().iter().map(|c| c.control.id.as_str()).collect();
+        let pos = |id: &str| g.iter().position(|x| *x == id).unwrap();
+        // High with a date first, then the defaulted Highs (the critical KEV finding makes
+        // both e.kev and e.high not met), and only then the Low manual answer.
+        assert_eq!(g[0], "a.roles");
+        assert!(pos("e.kev") < pos("a.policy"));
+        assert!(pos("e.high") < pos("a.policy"));
+        // A not-assessed automatic control (Low) still ranks before unset manual gaps.
+        assert!(pos("i.assets") < pos("a.risk_assessment"));
     }
 
     #[test]

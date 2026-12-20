@@ -40,13 +40,24 @@ fn badge(s: Status) -> String {
     format!("<span class=\"badge b-{}\">{}</span>", key(s), label(s))
 }
 
-fn priority_label(c: &ControlView) -> &'static str {
+/// Evidence lines printed per control; the rest is counted.
+pub const EVIDENCE_LINES_MAX: usize = 25;
+
+/// The gap register's priority: the answer's, or the one defaulted from the computed status.
+fn priority_label(c: &ControlView) -> String {
     use super::answers::Priority::*;
-    match c.answer.as_ref().map(|a| a.priority) {
-        Some(High) => "High",
-        Some(Medium) => "Medium",
-        Some(Low) => "Low",
-        None => "-",
+    let Some((p, defaulted)) = c.effective_priority() else {
+        return "-".into();
+    };
+    let name = match p {
+        High => "High",
+        Medium => "Medium",
+        Low => "Low",
+    };
+    if defaulted {
+        format!("{name} (default)")
+    } else {
+        name.into()
     }
 }
 
@@ -72,7 +83,7 @@ pub fn render_nis2_report(
     let _ = write!(
         o,
         "<header><div class=\"wordmark\">BACKLOG</div><h1>NIS2 readiness assessment</h1>\
-<p><strong>Client:</strong> {}<br><strong>Report date:</strong> {}<br><strong>Catalogue:</strong> Catalogue {}",
+<p><strong>Client:</strong> {}<br><strong>Report date:</strong> {}<br><strong>Catalogue:</strong> {}",
         esc(&eng.client),
         date(now_ms),
         esc(&view.catalogue_version)
@@ -195,7 +206,10 @@ pub fn render_nis2_report(
                 esc(&g.control.title),
                 badge(g.effective),
                 priority_label(g),
-                esc(a.map(|a| a.owner.as_str()).unwrap_or("")),
+                esc(a
+                    .map(|a| a.owner.as_str())
+                    .filter(|o| !o.trim().is_empty())
+                    .unwrap_or("-")),
                 esc(a.and_then(|a| a.target_date.as_deref()).unwrap_or("-"))
             );
         }
@@ -228,8 +242,15 @@ pub fn render_nis2_report(
                 );
                 if !auto.evidence.is_empty() {
                     o.push_str("<ul>");
-                    for e in &auto.evidence {
+                    for e in auto.evidence.iter().take(EVIDENCE_LINES_MAX) {
                         let _ = write!(o, "<li>{}</li>", esc(e));
+                    }
+                    let more = auto.evidence.len().saturating_sub(EVIDENCE_LINES_MAX);
+                    if more > 0 {
+                        let _ = write!(
+                            o,
+                            "<li class=\"muted\">{more} more lines; see the assessment report</li>"
+                        );
                     }
                     o.push_str("</ul>");
                 }
@@ -259,21 +280,14 @@ pub fn render_nis2_report(
     }
     o.push_str("</section>");
 
-    // Evidence sources: the distinct evidence lines of all automatic controls.
+    // Evidence sources: the linked device scans, the netsec assessment, the external run and
+    // the imports the automatic results were read from.
     o.push_str("<section><h2>Evidence sources</h2>");
-    let mut lines: Vec<&str> = view
-        .controls
-        .iter()
-        .filter_map(|c| c.auto.as_ref())
-        .flat_map(|a| a.evidence.iter().map(String::as_str))
-        .collect();
-    lines.sort_unstable();
-    lines.dedup();
-    if lines.is_empty() {
-        o.push_str("<p class=\"empty\">No automatic evidence was available.</p>");
+    if view.sources.is_empty() {
+        o.push_str("<p class=\"empty\">No netsec run or import was available.</p>");
     } else {
         o.push_str("<ul>");
-        for l in lines {
+        for l in &view.sources {
             let _ = write!(o, "<li>{}</li>", esc(l));
         }
         o.push_str("</ul>");
@@ -312,11 +326,12 @@ mod tests {
         Snapshot {
             now_ms: 1_800_000_000_000,
             networks: vec![],
-            assessment_ms: None,
-            findings: &[],
+            assessment: None,
+            cve_data: true,
             has_domains: false,
             has_public_addresses: false,
             external: None,
+            imports: &[],
         }
     }
 
@@ -423,5 +438,66 @@ mod tests {
             assert_eq!(c.effective, Status::NotAssessed);
         }
         assert!(h.contains("Not assessed"));
+    }
+
+    #[test]
+    fn evidence_lines_are_capped_and_the_report_stays_bounded() {
+        // R-I3: 5000 evidence lines on every automatic control still fit in one frame.
+        const ONE_MIB: usize = 1024 * 1024;
+        let mut v = build_view(&snap(), None);
+        for c in v.controls.iter_mut().filter(|c| c.auto.is_some()) {
+            c.auto.as_mut().unwrap().evidence = (0..5000)
+                .map(|i| format!("Assessment 2026-12-18: finding {i} on 10.0.0.{}", i % 250))
+                .collect();
+        }
+        let h = render(&v, "Acme");
+        assert!(h.len() < ONE_MIB, "{} bytes", h.len());
+        assert!(h.contains("4975 more lines; see the assessment report"));
+        assert!(h.contains("finding 24 on"));
+        assert!(!h.contains("finding 25 on"));
+    }
+
+    #[test]
+    fn evidence_sources_list_sources_not_finding_lines() {
+        let mut v = build_view(&snap(), None);
+        v.controls[0].auto = Some(crate::nis2::evidence::AutoResult {
+            status: Status::NotMet,
+            evidence: vec!["Assessment 2026-12-18: Telnet (telnet.open) on 10.0.0.5".into()],
+            as_of_ms: None,
+        });
+        v.sources = vec![
+            "Devices scan of 10.0.0.0/24 on 2026-12-18: 23 devices in scope".into(),
+            "Nessus import of <scan>.nessus on 2026-12-17".into(),
+        ];
+        let h = render(&v, "Acme");
+        let start = h.find("<h2>Evidence sources</h2>").unwrap();
+        let sec = &h[start..];
+        assert!(sec.contains("Devices scan of 10.0.0.0/24 on 2026-12-18: 23 devices in scope"));
+        assert!(sec.contains("Nessus import of &lt;scan&gt;.nessus"));
+        assert!(!sec.contains("telnet.open"));
+        v.sources.clear();
+        assert!(render(&v, "Acme").contains("No netsec run or import was available."));
+    }
+
+    #[test]
+    fn header_and_register_details() {
+        let mut m = BTreeMap::new();
+        m.insert(
+            "a.policy".to_string(),
+            ans(Status::NotMet, Priority::Low, None, "", "  "),
+        );
+        let v = build_view(&snap(), Some(&m));
+        let h = render(&v, "Acme");
+        assert!(h.contains("<strong>Catalogue:</strong> 2026.1"));
+        assert!(!h.contains("Catalogue 2026.1"));
+        let start = h.find("<h2>Gap register</h2>").unwrap();
+        let reg = &h[start..];
+        let row = &reg[reg.find("<td>a.policy ").unwrap()..];
+        let row = &row[..row.find("</tr>").unwrap()];
+        // Blank owner shows a dash.
+        assert!(row.ends_with("<td>Low</td><td>-</td><td>-</td>"), "{row}");
+        // An unanswered automatic control shows its defaulted priority.
+        let row = &reg[reg.find("<td>e.kev ").unwrap()..];
+        assert!(row.contains("<td>Low (default)</td>"), "{row}");
     }
 }
