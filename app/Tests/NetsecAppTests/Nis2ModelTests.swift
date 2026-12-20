@@ -211,9 +211,10 @@ struct Nis2ModelTests {
         h.answerWith = { _ in .error(ErrorMsg(id: 1, code: "unavailable", message: "NIS2 is off.")) }
         var failure: String?
         h.model.load("e1")
+        h.model.clearError()
         h.model.report { if case .failure(let e) = $0 { failure = e.message } }
         #expect(failure == "NIS2 is off.")
-        #expect(h.model.actionError == "NIS2 is off.")
+        #expect(h.model.actionError == nil)
     }
 
     @Test func reportNeedsAnEngagement() {
@@ -222,6 +223,25 @@ struct Nis2ModelTests {
         h.model.report { if case .failure(let e) = $0 { failure = e.message } }
         #expect(failure == "Choose an engagement.")
         #expect(h.sent.isEmpty)
+    }
+
+    @Test func clearErrorForgetsTheError() {
+        let h = Harness()
+        h.answerWith = { _ in .error(ErrorMsg(id: 1, code: "invalid_request", message: "bad")) }
+        h.model.load("e1")
+        #expect(h.model.actionError == "bad")
+        h.model.clearError()
+        #expect(h.model.actionError == nil)
+    }
+
+    @Test func errorForAnEngagementNoLongerShownIsDropped() {
+        let h = Harness()
+        var late: (@MainActor (ServerMessage) -> Void)?
+        h.model.send = { make, reply in _ = make(1); if late == nil { late = reply } }
+        h.model.load("e1")
+        h.model.load("e2")
+        late?(.error(ErrorMsg(id: 1, code: "invalid_request", message: "old")))
+        #expect(h.model.actionError == nil)
     }
 
     @Test func statusLabels() {

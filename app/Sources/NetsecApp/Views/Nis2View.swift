@@ -34,6 +34,7 @@ struct Nis2View: View {
     @SceneStorage("nis2.inspector") private var showInspector = true
     @State private var report: ReportContent?
     @State private var fetchingReport = false
+    @State private var reportError: String?
 
     private var model: Nis2Model { store.nis2 }
 
@@ -89,7 +90,14 @@ struct Nis2View: View {
             .onChange(of: store.assess.engagements) { _, list in
                 if engagementID == nil { engagementID = store.assess.selectedEngagementID ?? list.first?.id }
             }
-            .onChange(of: engagementID) { selection = nil }
+            .onChange(of: engagementID) { selection = nil; model.clearError() }
+            .onChange(of: selection) { model.clearError() }
+            .alert("Couldn’t create the NIS2 report",
+                   isPresented: Binding(get: { reportError != nil }, set: { if !$0 { reportError = nil } })) {
+                Button("OK") {}
+            } message: {
+                Text(reportError ?? "")
+            }
     }
 
     @ViewBuilder private var content: some View {
@@ -174,7 +182,10 @@ struct Nis2View: View {
         fetchingReport = true
         model.report { result in
             fetchingReport = false
-            if case .success(let html) = result { report = ReportContent(html: html, client: e.client) }
+            switch result {
+            case .success(let html): report = ReportContent(html: html, client: e.client)
+            case .failure(let err): reportError = err.message
+            }
         }
     }
 }

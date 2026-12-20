@@ -184,14 +184,19 @@ public final class Nis2Model {
             actionError = "Not connected to the daemon."
             return
         }
+        let asked = engagementID
         send(make) { [weak self] reply in
             if case .error(let e) = reply {
-                self?.actionError = e.message
+                // An error for an engagement no longer shown is dropped.
+                if self?.engagementID == asked { self?.actionError = e.message }
                 return
             }
             self?.apply(reply)
         }
     }
+
+    /// Forgets the last error (the page calls it when the selection changes).
+    public func clearError() { actionError = nil }
 
     /// Shows `engagementID` and asks for its readiness.
     public func load(_ engagementID: String) {
@@ -212,24 +217,21 @@ public final class Nis2Model {
     }
 
     /// Fetches the report HTML for the engagement shown. The app saves it; the daemon writes no file.
+    /// A failure goes to the completion only, not to `actionError`, which belongs to the answer form.
     public func report(_ completion: @escaping @MainActor (Result<String, RequestError>) -> Void) {
-        actionError = nil
         guard let engagementID else {
-            actionError = "Choose an engagement."
             completion(.failure(RequestError(message: "Choose an engagement.")))
             return
         }
         guard let send else {
-            actionError = "Not connected to the daemon."
             completion(.failure(RequestError(message: "Not connected to the daemon.")))
             return
         }
-        send({ .getNis2Report(id: $0, engagementID: engagementID) }) { [weak self] reply in
+        send({ .getNis2Report(id: $0, engagementID: engagementID) }) { reply in
             switch reply {
             case .nis2Report(let r):
                 completion(.success(r.html))
             case .error(let e):
-                self?.actionError = e.message
                 completion(.failure(RequestError(message: e.message, code: ErrorCode(rawValue: e.code))))
             default:
                 completion(.failure(RequestError(message: "Unexpected reply from the daemon.")))
