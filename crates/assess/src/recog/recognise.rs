@@ -59,7 +59,7 @@ pub(crate) fn cpe_vendor_product(cpe: &str) -> Option<(String, String)> {
 }
 
 /// The leading digits-and-dots part of `v` (`8.9p1` gives `8.9`), without trailing dots.
-fn digits_and_dots(v: &str) -> Option<String> {
+pub(crate) fn digits_and_dots(v: &str) -> Option<String> {
     let cut: String = v
         .chars()
         .take_while(|c| c.is_ascii_digit() || *c == '.')

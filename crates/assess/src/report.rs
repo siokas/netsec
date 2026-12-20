@@ -76,7 +76,7 @@ pub(crate) fn date(ms: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
-fn datetime(ms: i64) -> String {
+pub(crate) fn datetime(ms: i64) -> String {
     let s = ms.div_euclid(1000).rem_euclid(86_400);
     format!(
         "{} {:02}:{:02}:{:02} UTC",

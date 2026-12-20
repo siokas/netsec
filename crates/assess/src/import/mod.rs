@@ -4,6 +4,7 @@
 //! Only hosts inside the engagement's scope are ever kept. Findings are
 //! staged in memory and never written here.
 
+pub mod convert;
 pub mod stage;
 
 use std::io::Write;
