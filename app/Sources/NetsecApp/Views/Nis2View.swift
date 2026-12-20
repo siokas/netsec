@@ -220,12 +220,19 @@ struct Nis2Row: View {
 struct Nis2Inspector: View {
     let control: Nis2Control?
 
+    private static let gapStatuses: Set<String> = ["not_met", "partly_met", "not_answered", "not_assessed"]
+
     var body: some View {
         if let control {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     Text(control.title).font(.headline)
                     Nis2StatusBadge(status: control.effective)
+                    if Self.gapStatuses.contains(control.effective) {
+                        Text("Gap priority: \(Nis2Text.priorityLabel(control))")
+                            .font(.callout).foregroundStyle(.secondary)
+                            .help("The gap register is ordered by this priority. Unanswered automatic controls take it from their computed status.")
+                    }
                     if control.kind == "auto" {
                         VStack(alignment: .leading, spacing: 6) {
                             Text("Checked automatically").font(.subheadline).fontWeight(.semibold)
@@ -235,7 +242,8 @@ struct Nis2Inspector: View {
                                 Nis2StatusBadge(status: control.auto?.status ?? "not_assessed")
                             }
                             if let auto = control.auto, !auto.evidence.isEmpty {
-                                ForEach(auto.evidence, id: \.self) { line in
+                                // Lines can repeat (two findings with the same text): identified by position.
+                                ForEach(Array(auto.evidence.enumerated()), id: \.offset) { _, line in
                                     Text("• \(line)").font(.callout).textSelection(.enabled)
                                 }
                             } else {

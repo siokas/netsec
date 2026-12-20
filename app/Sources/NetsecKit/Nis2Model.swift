@@ -101,8 +101,54 @@ public struct Nis2Snapshot: Codable, Sendable, Hashable {
     }
 }
 
+/// The daemon's limits for answer text, in Unicode scalars (as it counts them).
+public enum Nis2Limits {
+    public static let note = 2000
+    public static let owner = 120
+    public static let reason = 500
+}
+
+/// The priority a gap is ranked by, and whether it was defaulted from the computed status.
+public struct Nis2Priority: Equatable, Sendable {
+    public var priority: String
+    public var defaulted: Bool
+
+    public init(priority: String, defaulted: Bool) {
+        self.priority = priority; self.defaulted = defaulted
+    }
+}
+
 /// Wording the page shows; pure, so it can be tested.
 public enum Nis2Text {
+    /// Line breaks as `\n` (`\r\n` and `\r` become `\n`); other control characters except tab
+    /// are dropped, as the daemon refuses them.
+    public static func normalise(_ text: String) -> String {
+        let unified = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        var out = String.UnicodeScalarView()
+        for u in unified.unicodeScalars
+        where u.properties.generalCategory != .control || u == "\n" || u == "\t" {
+            out.append(u)
+        }
+        return String(out)
+    }
+
+    /// Characters left before `limit`, counted as the daemon counts them; negative when over.
+    public static func remaining(_ text: String, limit: Int) -> Int {
+        limit - text.unicodeScalars.count
+    }
+
+    /// The gap register's priority: "High", "Low (default)", or "-" when there is none.
+    public static func priorityLabel(_ c: Nis2Control) -> String {
+        guard let p = Nis2Model.effectivePriority(c) else { return "-" }
+        let name = switch p.priority {
+        case "high": "High"
+        case "medium": "Medium"
+        case "low": "Low"
+        default: p.priority
+        }
+        return p.defaulted ? "\(name) (default)" : name
+    }
+
     public static func statusLabel(_ status: String) -> String {
         switch status {
         case "met": "Met"
@@ -126,6 +172,14 @@ public final class Nis2Model {
     public private(set) var snapshot: Nis2Snapshot?
     /// Why the last request failed (the daemon's text); cleared on the next request.
     public private(set) var actionError: String?
+    /// Requests sent and not answered yet (tokens).
+    private var inFlight: Set<Int> = []
+    private var nextToken = 0
+    /// The report request waiting for its reply.
+    @ObservationIgnored
+    private var pendingReport: (@MainActor (Result<String, RequestError>) -> Void)?
+    /// A request is waiting for the daemon.
+    public var isBusy: Bool { !inFlight.isEmpty || pendingReport != nil }
 
     /// Sends a request and delivers its reply (the store sets it; tests fake it).
     @ObservationIgnored
@@ -136,6 +190,23 @@ public final class Nis2Model {
 
     public func reset() {
         engagementID = nil; snapshot = nil; actionError = nil
+        inFlight = []
+        pendingReport = nil
+    }
+
+    /// An error the daemon could not tie to a request (a frame it refused before reading its
+    /// id, or rate limiting). If a NIS2 request is waiting, it is the one refused: nothing
+    /// stays pending and the page says so.
+    public func unmatchedError(_ e: ErrorMsg) {
+        guard isBusy else { return }
+        let message = "The daemon refused the request: \(e.message)"
+        inFlight = []
+        if let report = pendingReport {
+            pendingReport = nil
+            report(.failure(RequestError(message: message, code: ErrorCode(rawValue: e.code))))
+        } else {
+            actionError = message
+        }
     }
 
     public func controls(in measureID: String) -> [Nis2Control] {
@@ -147,12 +218,27 @@ public final class Nis2Model {
         (snapshot?.controls ?? []).reduce(into: [:]) { $0[$1.effective, default: 0] += 1 }
     }
 
-    /// Controls that are not met, partly met, not answered or not assessed: by answer priority
-    /// (high, medium, low, then unanswered), then target date (none last), then catalogue order.
+    /// The priority a gap ranks by: the answer's; for an unanswered automatic control its
+    /// computed status (not met: high, partly met: medium, not assessed: low); none for an
+    /// unanswered manual control. Mirrors the daemon's `ControlView::effective_priority`.
+    public nonisolated static func effectivePriority(_ c: Nis2Control) -> Nis2Priority? {
+        if let a = c.answer { return Nis2Priority(priority: a.priority, defaulted: false) }
+        let p: String
+        switch c.auto?.status {
+        case "not_met": p = "high"
+        case "partly_met": p = "medium"
+        case "not_assessed": p = "low"
+        default: return nil
+        }
+        return Nis2Priority(priority: p, defaulted: true)
+    }
+
+    /// Controls that are not met, partly met, not answered or not assessed: by effective
+    /// priority (high, medium, low, then none), then target date (none last), then catalogue order.
     public var gaps: [Nis2Control] {
         let open: Set<String> = ["not_met", "partly_met", "not_answered", "not_assessed"]
         func rank(_ c: Nis2Control) -> Int {
-            switch c.answer?.priority {
+            switch Self.effectivePriority(c)?.priority {
             case "high": 0
             case "medium": 1
             case "low": 2
@@ -185,7 +271,11 @@ public final class Nis2Model {
             return
         }
         let asked = engagementID
+        nextToken += 1
+        let token = nextToken
+        inFlight.insert(token)
         send(make) { [weak self] reply in
+            self?.inFlight.remove(token)
             if case .error(let e) = reply {
                 // An error for an engagement no longer shown is dropped.
                 if self?.engagementID == asked { self?.actionError = e.message }
@@ -227,7 +317,11 @@ public final class Nis2Model {
             completion(.failure(RequestError(message: "Not connected to the daemon.")))
             return
         }
-        send({ .getNis2Report(id: $0, engagementID: engagementID) }) { reply in
+        pendingReport = completion
+        send({ .getNis2Report(id: $0, engagementID: engagementID) }) { [weak self] reply in
+            // Already failed by an unmatched error: the late reply is dropped.
+            guard let self, self.pendingReport != nil else { return }
+            self.pendingReport = nil
             switch reply {
             case .nis2Report(let r):
                 completion(.success(r.html))

@@ -434,6 +434,7 @@ public final class NetworkStore {
             // No id: the daemon could not say which request this answers (`rate_limited`, a frame
             // it could not read). An import waiting for a reply must not wait forever.
             imports.unmatchedError(e)
+            nis2.unmatchedError(e)
         case .tlsiStatus:
             tlsi.apply(msg)
         case .intelStatus:

@@ -39,7 +39,30 @@ struct Nis2AnswerForm: View {
     }
 
     private var isAuto: Bool { control.kind == "auto" }
-    private var reasonMissing: Bool { isAuto && reason.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    private var reasonMissing: Bool { isAuto && clean(reason).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    /// A field is over the daemon's limit (counted after normalising, as it is sent).
+    private var overLimit: Bool {
+        Nis2Text.remaining(clean(note), limit: Nis2Limits.note) < 0
+            || Nis2Text.remaining(clean(owner), limit: Nis2Limits.owner) < 0
+            || (isAuto && Nis2Text.remaining(clean(reason), limit: Nis2Limits.reason) < 0)
+    }
+    private var saveHelp: String {
+        if reasonMissing { return "An override needs a reason" }
+        if overLimit { return "Shorten the text marked in red" }
+        if store.nis2.isBusy { return "Waiting for the daemon" }
+        return "Save the answer"
+    }
+
+    private func clean(_ text: String) -> String { Nis2Text.normalise(text) }
+
+    /// Characters left for a field; red once over the limit.
+    private func counter(_ text: String, limit: Int) -> some View {
+        let left = Nis2Text.remaining(clean(text), limit: limit)
+        return Text(left >= 0 ? "\(left) characters left" : "\(-left) characters over the limit")
+            .font(.caption2)
+            .monospacedDigit()
+            .foregroundStyle(left >= 0 ? AnyShapeStyle(.secondary) : AnyShapeStyle(.red))
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -53,6 +76,7 @@ struct Nis2AnswerForm: View {
                     TextField("Why the computed status does not apply", text: $reason, axis: .vertical)
                         .lineLimit(2...4)
                         .textFieldStyle(.roundedBorder)
+                    counter(reason, limit: Nis2Limits.reason)
                 }
             }
             VStack(alignment: .leading, spacing: 2) {
@@ -61,8 +85,12 @@ struct Nis2AnswerForm: View {
                     .lineLimit(3...8)
                     .textFieldStyle(.roundedBorder)
                     .labelsHidden()
+                counter(note, limit: Nis2Limits.note)
             }
-            TextField("Owner", text: $owner)
+            VStack(alignment: .leading, spacing: 2) {
+                TextField("Owner", text: $owner)
+                counter(owner, limit: Nis2Limits.owner)
+            }
             Picker("Priority", selection: $priority) {
                 Text("High").tag("high")
                 Text("Medium").tag("medium")
@@ -85,16 +113,17 @@ struct Nis2AnswerForm: View {
                 Spacer()
                 Button("Save") { save() }
                     .keyboardShortcut(.defaultAction)
-                    .disabled(reasonMissing)
-                    .help(reasonMissing ? "An override needs a reason" : "Save the answer")
+                    .disabled(reasonMissing || overLimit || store.nis2.isBusy)
+                    .help(saveHelp)
             }
         }
     }
 
     private func save() {
-        let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !overLimit else { return }
+        let trimmed = clean(reason).trimmingCharacters(in: .whitespacesAndNewlines)
         let answer = Nis2Answer(
-            status: status, note: note, owner: owner, priority: priority,
+            status: status, note: clean(note), owner: clean(owner), priority: priority,
             targetDate: hasTarget ? Self.dateFormatter.string(from: target) : nil,
             overrideReason: isAuto ? trimmed : nil)
         store.nis2.save(controlID: control.id, answer: answer)

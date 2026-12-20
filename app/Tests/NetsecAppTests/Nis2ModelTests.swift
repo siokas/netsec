@@ -195,6 +195,75 @@ struct Nis2ModelTests {
                                       "low", "unans1", "unans2"])
     }
 
+    @Test func unansweredAutoGapsRankByComputedStatus() {
+        // R-I5: an unanswered automatic control ranks by its computed status, ahead of Low.
+        func auto(_ id: String, _ status: String, answer: Nis2Answer? = nil) -> Nis2Control {
+            Nis2Control(id: id, measure: "a", kind: "auto", title: id, question: "q",
+                        effective: answer?.status ?? status, auto: Nis2Auto(status: status), answer: answer)
+        }
+        let m = Nis2Model()
+        m.load("e1")
+        m.apply(.nis2(snapshot(controls: [
+            control("manual-low", effective: "not_met", answer: answer(priority: "low")),
+            control("manual-unanswered", effective: "not_answered"),
+            auto("auto-na", "not_assessed"),
+            auto("auto-partly", "partly_met"),
+            auto("auto-notmet", "not_met"),
+            auto("auto-override-low", "not_met", answer: answer("partly_met", priority: "low")),
+            control("manual-high", effective: "not_met", answer: answer(priority: "high")),
+        ])))
+        #expect(m.gaps.map(\.id) == ["auto-notmet", "manual-high", "auto-partly", "manual-low", "auto-na",
+                                      "auto-override-low", "manual-unanswered"])
+        let byID = Dictionary(uniqueKeysWithValues: m.gaps.map { ($0.id, $0) })
+        #expect(Nis2Model.effectivePriority(byID["auto-notmet"]!) == .init(priority: "high", defaulted: true))
+        #expect(Nis2Model.effectivePriority(byID["manual-low"]!) == .init(priority: "low", defaulted: false))
+        #expect(Nis2Model.effectivePriority(byID["manual-unanswered"]!) == nil)
+        #expect(Nis2Text.priorityLabel(byID["auto-na"]!) == "Low (default)")
+        #expect(Nis2Text.priorityLabel(byID["manual-high"]!) == "High")
+        #expect(Nis2Text.priorityLabel(byID["manual-unanswered"]!) == "-")
+    }
+
+    @Test func unmatchedErrorEndsAPendingSaveWithAMessage() {
+        // R-I4: the daemon refuses a frame it cannot validate with no id: the save must not vanish.
+        let h = Harness()
+        h.model.load("e1")
+        #expect(h.model.isBusy)
+        h.model.unmatchedError(ErrorMsg(id: nil, code: ErrorCode.invalidRequest.rawValue,
+                                        message: "note: too long or not printable"))
+        #expect(!h.model.isBusy)
+        #expect(h.model.actionError == "The daemon refused the request: note: too long or not printable")
+        // Nothing pending: an unmatched error is not ours.
+        h.model.clearError()
+        h.model.unmatchedError(ErrorMsg(id: nil, code: ErrorCode.rateLimited.rawValue, message: "slow down"))
+        #expect(h.model.actionError == nil)
+    }
+
+    @Test func unmatchedErrorFailsAPendingReport() {
+        let h = Harness()
+        h.answerWith = { msg in
+            if case .getNis2 = msg { return .nis2(snapshot("e1", controls: [])) }
+            return nil
+        }
+        h.model.load("e1")
+        #expect(!h.model.isBusy)
+        var failure: String?
+        h.model.report { if case .failure(let e) = $0 { failure = e.message } }
+        #expect(h.model.isBusy)
+        h.model.unmatchedError(ErrorMsg(id: nil, code: ErrorCode.rateLimited.rawValue, message: "slow down"))
+        #expect(failure == "The daemon refused the request: slow down")
+        #expect(!h.model.isBusy)
+    }
+
+    @Test func formTextIsNormalisedAndCounted() {
+        #expect(Nis2Text.normalise("a\r\nb\rc\nd") == "a\nb\nc\nd")
+        #expect(Nis2Text.normalise("tab\tok\u{7}bell") == "tab\tokbell")
+        #expect(Nis2Limits.note == 2000 && Nis2Limits.owner == 120 && Nis2Limits.reason == 500)
+        #expect(Nis2Text.remaining("abc", limit: 5) == 2)
+        #expect(Nis2Text.remaining(String(repeating: "x", count: 121), limit: Nis2Limits.owner) == -1)
+        // Counted as the daemon counts: Unicode scalars, not grapheme clusters.
+        #expect(Nis2Text.remaining("e\u{301}", limit: 2) == 0)
+    }
+
     @Test func reportReturnsTheHTML() {
         let h = Harness()
         h.answerWith = { _ in .nis2Report(ReportReply(id: 1, html: "<html>NIS2</html>")) }
