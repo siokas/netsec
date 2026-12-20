@@ -428,7 +428,7 @@ which the client may run.</p>",
     o.push_str("</section>");
 }
 
-const CSS: &str = "\
+pub(crate) const CSS: &str = "\
 :root{--navy:#0b1730;--card:#132243;--line:#233559;--text:#e8edf7;--muted:#a9b6d1;--accent:#4da3ff;--badge:#2a3b63;--pre:#0b1730}\
 *{box-sizing:border-box}\
 body{margin:0;background:var(--navy);color:var(--text);font-family:Inter,-apple-system,'Segoe UI',Roboto,sans-serif;line-height:1.55}\

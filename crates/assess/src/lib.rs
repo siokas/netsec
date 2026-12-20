@@ -23,6 +23,7 @@ pub use engagement::{Engagement, EngagementState, Engagements};
 pub use error::AssessError;
 pub use external::{ExternalFinding, ExternalRecord, ExternalSettings, ExternalStore, StepState};
 pub use gate::{DenyReason, ExternalTarget, GateDecision, NetworkContext, external_gate, gate};
+pub use nis2::report::render_nis2_report;
 pub use report::render_report;
 pub use run::{
     Assessment, Assessments, RanSet, RunProgress, RunSummary, StoredFinding, finding_key, merge,
