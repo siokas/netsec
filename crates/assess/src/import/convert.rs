@@ -112,8 +112,14 @@ pub fn match_port(
         .take(MAX_CPES)
         .filter_map(|c| {
             let (vendor, product, version) = app_cpe(c)?;
+            let display = p
+                .product
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map_or_else(|| product.replace('_', " "), str::to_string);
             Some(Recognised {
-                display: product.clone(),
+                display,
                 vendor,
                 product,
                 version,
@@ -133,7 +139,13 @@ pub fn match_port(
             continue;
         };
         for m in matches {
-            if out.iter().any(|f| f.cve_id.as_deref() == Some(&m.cve_id)) {
+            if let Some(kept) = out
+                .iter_mut()
+                .find(|f| f.cve_id.as_deref() == Some(&m.cve_id))
+            {
+                if r.fingerprint.is_some() && !kept.sources.iter().any(|x| x == "recog") {
+                    kept.sources.push("recog".into());
+                }
                 continue;
             }
             let mut f = cve_finding("cve.match", &ip, &host.mac, &detail, r, m);
@@ -151,14 +163,17 @@ pub fn match_port(
     out
 }
 
-/// kev, and the EPSS of the id with the highest score, over `cves`.
-fn store_facts(store: &CveStore, cves: &[String]) -> (bool, Option<f32>, Option<f32>) {
+/// kev, and the EPSS of the id with the highest score, over `cves`. `None` when a lookup
+/// fails or when the store has none of the ids: facts change only from ids the store has.
+fn store_facts(store: &CveStore, cves: &[String]) -> Option<(bool, Option<f32>, Option<f32>)> {
     let mut kev = false;
+    let mut found = false;
     let mut best: Option<(f32, Option<f32>)> = None;
     for id in cves {
-        let Ok(Some(row)) = store.get(id) else {
+        let Some(row) = store.get(id).ok()? else {
             continue;
         };
+        found = true;
         kev |= row.kev;
         if let Some(e) = row.epss
             && best.is_none_or(|(b, _)| e > b)
@@ -166,7 +181,7 @@ fn store_facts(store: &CveStore, cves: &[String]) -> (bool, Option<f32>, Option<
             best = Some((e, row.epss_percentile));
         }
     }
-    (kev, best.map(|b| b.0), best.and_then(|b| b.1))
+    found.then(|| (kev, best.map(|b| b.0), best.and_then(|b| b.1)))
 }
 
 /// A Nessus item or an Nmap script result as a finding. `store` adds kev and EPSS.
@@ -178,10 +193,9 @@ pub fn imported_finding(
 ) -> AssessFinding {
     let tool = file.tool;
     let date = scan_date(file);
-    let (kev, epss, epss_percentile) = match store {
-        Some(s) => store_facts(s, &f.cves),
-        None => (false, None, None),
-    };
+    let (kev, epss, epss_percentile) = store
+        .and_then(|s| store_facts(s, &f.cves))
+        .unwrap_or((false, None, None));
     let tail = cve_tail(&f.cves);
     let (prefix, evidence, remediation, severity) = match tool {
         Tool::Nessus => {
@@ -245,7 +259,9 @@ pub fn refresh_from_store(f: &mut AssessFinding, store: &CveStore) -> bool {
     if f.cves.is_empty() {
         return false;
     }
-    let (kev, epss, pct) = store_facts(store, &f.cves);
+    let Some((kev, epss, pct)) = store_facts(store, &f.cves) else {
+        return false;
+    };
     let mut changed = f.kev != kev || f.epss != epss || f.epss_percentile != pct;
     f.kev = kev;
     f.epss = epss;
@@ -404,14 +420,137 @@ mod tests {
 
     #[test]
     fn same_cve_by_cpe_and_recognition_is_one_finding() {
+        let mut store = CveStore::open_in_memory().unwrap();
+        store
+            .upsert(
+                &[row("CVE-2099-0001", false)],
+                &[CpeRange {
+                    cve_id: "CVE-2099-0001".into(),
+                    vendor: "tildeslash".into(),
+                    product: "monit".into(),
+                    version_start: None,
+                    version_end: Some("5.7".into()),
+                    start_incl: true,
+                    end_incl: false,
+                }],
+            )
+            .unwrap();
+        let mut p = port(&["cpe:/a:tildeslash:monit:5.6"], Some("Monit"), Some("5.6"));
+        p.http_server = Some("monit 5.6".into());
+        let f = match_port(&store, &host(), &p, &file(Tool::Nmap));
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].sources, ["import.nmap", "recog"]);
+    }
+
+    #[test]
+    fn cpe_display_is_the_product_text_or_the_cpe_product() {
         let store = seeded();
+        let c = ["cpe:/a:apache:http_server:2.4.49"];
+        let f = match_port(
+            &store,
+            &host(),
+            &port(&c, Some("Apache httpd"), None),
+            &file(Tool::Nmap),
+        );
+        assert_eq!(
+            f[0].title,
+            "Apache httpd 2.4.49 is affected by CVE-2021-41773"
+        );
+        let f = match_port(&store, &host(), &port(&c, None, None), &file(Tool::Nmap));
+        assert_eq!(
+            f[0].title,
+            "http server 2.4.49 is affected by CVE-2021-41773"
+        );
+    }
+
+    #[test]
+    fn evidence_texts_are_pinned() {
         let p = port(
             &["cpe:/a:apache:http_server:2.4.49"],
             Some("Apache httpd"),
-            Some("2.4.49"),
+            None,
         );
-        let f = match_port(&store, &host(), &p, &file(Tool::Nmap));
-        assert_eq!(f.len(), 1);
+        let f = match_port(&seeded(), &host(), &p, &file(Tool::Nmap));
+        assert_eq!(
+            f[0].evidence,
+            "Nmap reported Apache httpd 2.4.49 on port 80/tcp (scan.xml, scanned 2023-11-14 22:13:20 UTC). Matched by netsec against the local CVE store by version only; not confirmed."
+        );
+        let n = imported_finding(
+            &host(),
+            &finding("19506", ids(2)),
+            &file(Tool::Nessus),
+            None,
+        );
+        assert_eq!(
+            n.evidence,
+            "Reported by Nessus plugin 19506 (scan.xml, scanned 2023-11-14 22:13:20 UTC); not verified by netsec. The host is exposed. CVEs: CVE-2099-0000, CVE-2099-0001"
+        );
+        let s = imported_finding(
+            &host(),
+            &finding("http-vuln-x", ids(1)),
+            &file(Tool::Nmap),
+            None,
+        );
+        assert_eq!(
+            s.evidence,
+            "Reported by the Nmap script http-vuln-x (scan.xml, scanned 2023-11-14 22:13:20 UTC); not verified by netsec. CVEs: CVE-2099-0000"
+        );
+    }
+
+    #[test]
+    fn cve_tail_boundaries() {
+        assert_eq!(cve_tail(&[]), "");
+        assert_eq!(cve_tail(&ids(1)), " CVEs: CVE-2099-0000");
+        let t30 = cve_tail(&ids(30));
+        assert!(t30.ends_with("CVE-2099-0029") && !t30.contains("more"));
+        let t31 = cve_tail(&ids(31));
+        assert!(t31.ends_with(" and 1 more") && !t31.contains("CVE-2099-0030"));
+    }
+
+    #[test]
+    fn refresh_keeps_facts_when_no_id_is_in_the_store() {
+        let store = CveStore::open_in_memory().unwrap();
+        let mut f = imported_finding(
+            &host(),
+            &finding("s", vec!["CVE-2099-0001".into()]),
+            &file(Tool::Nmap),
+            None,
+        );
+        f.kev = true;
+        f.severity = Severity::High;
+        f.epss = Some(0.5);
+        let before = f.clone();
+        assert!(!refresh_from_store(&mut f, &store));
+        assert_eq!(f, before);
+        let g = imported_finding(
+            &host(),
+            &finding("s", vec!["CVE-2099-0001".into()]),
+            &file(Tool::Nmap),
+            Some(&store),
+        );
+        assert!(!g.kev);
+        assert_eq!(g.severity, Severity::Medium);
+    }
+
+    #[test]
+    fn refresh_keeps_facts_when_the_store_fails() {
+        let path = std::env::temp_dir().join(format!("netsec-convert-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut store = CveStore::open(&path).unwrap();
+        store.upsert(&[row("CVE-2099-0001", true)], &[]).unwrap();
+        let mut f = imported_finding(
+            &host(),
+            &finding("s", vec!["CVE-2099-0001".into()]),
+            &file(Tool::Nmap),
+            Some(&store),
+        );
+        assert_eq!(f.severity, Severity::High);
+        let raw = rusqlite::Connection::open(&path).unwrap();
+        raw.execute("DROP TABLE cve", []).unwrap();
+        let before = f.clone();
+        assert!(!refresh_from_store(&mut f, &store));
+        assert_eq!(f, before);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
