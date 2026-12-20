@@ -17,6 +17,7 @@ use crate::external::{
     ExternalFinding, ExternalRecord, STEP_CT, STEP_EMAIL, STEP_EXPOSURE, StepState,
     entry_on_engagement,
 };
+use crate::import::{EngagementImports, Tool};
 use crate::remediation;
 use crate::run::{Assessment, StoredFinding};
 
@@ -255,6 +256,26 @@ fn card(o: &mut String, sf: &StoredFinding) {
             let _ = write!(o, "<dt>CVE</dt><dd>{}</dd>", esc(id));
         }
     }
+    if f.cve_id.is_none() && !f.cves.is_empty() {
+        // Imported plugin findings list their CVE ids; they come from a file, so every one is escaped.
+        let ids: Vec<String> = f
+            .cves
+            .iter()
+            .map(|id| {
+                let safe =
+                    !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+                if safe {
+                    format!(
+                        "<a href=\"https://nvd.nist.gov/vuln/detail/{0}\">{0}</a>",
+                        esc(id)
+                    )
+                } else {
+                    esc(id)
+                }
+            })
+            .collect();
+        let _ = write!(o, "<dt>CVE</dt><dd>{}</dd>", ids.join(", "));
+    }
     if let Some(c) = f.cvss {
         let _ = write!(o, "<dt>CVSS</dt><dd>{c:.1}</dd>");
     }
@@ -438,10 +459,12 @@ body{-webkit-print-color-adjust:exact;print-color-adjust:exact}.kev,.epss{border
 /// Render the full report. `a` is the device assessment and `ext` the external
 /// record, either may be missing. `inventory_scanned_ms` is when the device
 /// inventory was last scanned; `now_ms` is the generation time.
+#[allow(clippy::too_many_arguments)] // the report's inputs are independent records
 pub fn render_report(
     eng: &Engagement,
     a: Option<&Assessment>,
     ext: Option<&ExternalRecord>,
+    imports: Option<&EngagementImports>,
     audit: &[AuditEntry],
     tool_version: &str,
     inventory_scanned_ms: i64,
@@ -461,10 +484,11 @@ pub fn render_report(
         .collect();
     ext_open.sort_by_key(|f| std::cmp::Reverse(f.severity));
     let count_sev = |s: Severity| findings.iter().filter(|f| f.finding.severity == s).count();
+    let imported_only = findings.iter().filter(|f| f.only_imported()).count();
     let count_conf = |c: Confidence| {
         findings
             .iter()
-            .filter(|f| f.finding.confidence == c)
+            .filter(|f| !f.only_imported() && f.finding.confidence == c)
             .count()
     };
     let kev = findings.iter().filter(|f| f.finding.kev).count();
@@ -472,15 +496,21 @@ pub fn render_report(
     let mut firm: Vec<&StoredFinding> = findings
         .iter()
         .copied()
-        .filter(|f| f.finding.confidence != Confidence::Potential)
+        .filter(|f| !f.only_imported() && f.finding.confidence != Confidence::Potential)
         .collect();
     let mut potential: Vec<&StoredFinding> = findings
         .iter()
         .copied()
-        .filter(|f| f.finding.confidence == Confidence::Potential)
+        .filter(|f| !f.only_imported() && f.finding.confidence == Confidence::Potential)
+        .collect();
+    let mut other: Vec<&StoredFinding> = findings
+        .iter()
+        .copied()
+        .filter(|f| f.only_imported())
         .collect();
     sort_findings(&mut firm);
     sort_findings(&mut potential);
+    sort_findings(&mut other);
 
     let mut o = String::with_capacity(16 * 1024);
     let _ = write!(
@@ -537,13 +567,18 @@ pub fn render_report(
         o,
         "<section class=\"card\"><h2>Authorisation</h2>\
 <p>This assessment was authorised by <strong>{}</strong> for the period {} to {}. \
-Testing was limited to the agreed scope: {}.{}</p></section>",
+Testing was limited to the agreed scope: {}.{}</p>",
         esc(&eng.authorised_by),
         date(eng.starts_ms),
         date(eng.ends_ms),
         parts.join("; "),
         note
     );
+    // Reopen the authorisation card's closing tag to add the table inside it.
+    if let Some(im) = imports.filter(|i| !i.records.is_empty()) {
+        imported_results_table(&mut o, im);
+    }
+    o.push_str("</section>");
 
     let _ = write!(
         o,
@@ -568,6 +603,12 @@ Confirmed: {}, Likely: {}, Potential: {}.</p>",
         count_conf(Confidence::Likely),
         count_conf(Confidence::Potential)
     );
+    if imported_only > 0 {
+        let _ = write!(
+            o,
+            "<p>{imported_only} open findings were reported by other tools and imported.</p>"
+        );
+    }
     let with_epss = findings.iter().filter(|f| f.finding.epss.is_some()).count();
     if with_epss > 0 {
         let notable = findings
@@ -599,16 +640,23 @@ Confirmed: {}, Likely: {}, Potential: {}.</p>",
         appendix(&mut o, eng, audit);
         return o;
     };
-    let _ = write!(
-        o,
-        "<p class=\"muted\">Methodology: the device inventory was last scanned on {}. Checks were run \
+    if a.import_only {
+        o.push_str(
+            "<p class=\"muted\">Methodology: netsec ran no device assessment for this engagement. \
+The findings come from the imported files listed under Imported results.</p></section>",
+        );
+    } else {
+        let _ = write!(
+            o,
+            "<p class=\"muted\">Methodology: the device inventory was last scanned on {}. Checks were run \
 against that inventory by netsec {} between {} and {}. Only checks permitted by the engagement were sent.</p></section>",
-        datetime(inventory_scanned_ms),
-        esc(tool_version),
-        datetime(a.started_ms),
-        a.finished_ms
-            .map_or_else(|| "(not finished)".to_string(), datetime)
-    );
+            datetime(inventory_scanned_ms),
+            esc(tool_version),
+            datetime(a.started_ms),
+            a.finished_ms
+                .map_or_else(|| "(not finished)".to_string(), datetime)
+        );
+    }
 
     let mut by_urgency = findings.clone();
     sort_findings(&mut by_urgency);
@@ -648,11 +696,75 @@ against that inventory by netsec {} between {} and {}. Only checks permitted by 
         &potential,
         "potential",
     );
+    if !other.is_empty() {
+        other_tools_section(&mut o, &other);
+    }
     if let Some(r) = ext {
         external_section(&mut o, eng, r, &ext_open);
     }
     appendix(&mut o, eng, audit);
     o
+}
+
+/// "Reported by other tools": imported-only findings, one sub-heading per tool.
+fn other_tools_section(o: &mut String, items: &[&StoredFinding]) {
+    o.push_str(
+        "<section class=\"other\"><h2>Reported by other tools</h2><p class=\"muted\">\
+These findings were reported by another scanner and imported from its result file. netsec did not verify them.</p>",
+    );
+    // A finding both tools reported is listed once, under Nessus.
+    for tool in [Tool::Nessus, Tool::Nmap] {
+        let group: Vec<&StoredFinding> = items
+            .iter()
+            .copied()
+            .filter(|f| {
+                if tool == Tool::Nessus {
+                    f.has_part(Tool::Nessus.party())
+                } else {
+                    !f.has_part(Tool::Nessus.party())
+                }
+            })
+            .collect();
+        if group.is_empty() {
+            continue;
+        }
+        let _ = write!(o, "<h3>{}</h3>", esc(tool.label()));
+        for sf in group {
+            card(o, sf);
+        }
+    }
+    o.push_str("</section>");
+}
+
+/// The "Imported results" table inside the authorisation card. Every value comes from a file
+/// and is escaped.
+fn imported_results_table(o: &mut String, im: &EngagementImports) {
+    o.push_str(
+        "<h3>Imported results</h3><table><thead><tr><th>Tool</th><th>File</th><th>SHA-256</th>\
+<th>Scan date</th><th>Imported</th><th>Hosts kept</th><th>Out of scope</th><th>Minimum severity</th></tr></thead><tbody>",
+    );
+    for r in &im.records {
+        let l = &r.label;
+        let tool = match l.scanner.as_deref().filter(|s| !s.is_empty()) {
+            Some(v) => format!("{} {}", l.tool.label(), v),
+            None => l.tool.label().to_string(),
+        };
+        let hash: String = l.file_sha256.chars().take(16).collect();
+        let scan = l.scan_started_ms.map_or_else(|| "unknown".into(), date);
+        let _ = write!(
+            o,
+            "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td></tr>",
+            esc(&tool),
+            esc(&l.file_name),
+            esc(&hash),
+            esc(&scan),
+            date(r.imported_ms),
+            r.counts.hosts_kept,
+            r.counts.hosts_out_of_scope,
+            sev_name(r.min_severity)
+        );
+    }
+    o.push_str("</tbody></table>");
 }
 
 /// The audit appendix and the footer, closing the document.

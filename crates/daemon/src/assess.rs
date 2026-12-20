@@ -1646,6 +1646,7 @@ impl Actor {
         };
         let asm = self.assessments.get(eid);
         let ext = self.external.get(eid);
+        let imports = self.imports.get(eid);
         let Some(started) = asm.map(|a| a.started_ms).or(ext.map(|r| r.started_ms)) else {
             return error(
                 id,
@@ -1670,7 +1671,7 @@ impl Actor {
         let version = env!("CARGO_PKG_VERSION");
         let total = audit.len();
         loop {
-            let mut html = render_report(eng, asm, ext, &audit, version, scanned, now);
+            let mut html = render_report(eng, asm, ext, imports, &audit, version, scanned, now);
             let omitted = total - audit.len();
             if omitted > 0 {
                 // The trimmed appendix says so: the audit trail never loses rows silently.
@@ -1692,7 +1693,7 @@ impl Actor {
                 return error(
                     id,
                     ErrorCode::Unavailable,
-                    "the report is too large to send in one message: acknowledge or resolve findings, or narrow the engagement's scope, and try again",
+                    "the report is too large to send in one message: acknowledge or resolve findings, or narrow the engagement's scope, and try again. If the findings come from an imported file, import it again with a higher minimum severity.",
                 );
             }
             let keep = audit.len() / 2;

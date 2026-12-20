@@ -174,7 +174,7 @@ async fn server_header_is_recognised_scored_and_reported() {
     assert_eq!(f.confidence, Confidence::Potential);
     assert!(f.evidence.starts_with("Recognised as "), "{}", f.evidence);
 
-    let html = render_report(&eng, Some(&a), None, &[], "0.1.0", 1_000, 2_000);
+    let html = render_report(&eng, Some(&a), None, None, &[], "0.1.0", 1_000, 2_000);
     assert!(html.contains(CVE));
     assert!(html.contains("<span class=\"badge epss\">EPSS 50.0%</span>"));
 }
