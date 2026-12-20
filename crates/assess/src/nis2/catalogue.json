@@ -212,7 +212,7 @@
    "kind": "auto",
    "rule": "vuln.kev",
    "title": "Known exploited vulnerabilities",
-   "question": "Are there open vulnerabilities that are known to be exploited in the wild?",
+   "question": "Are the in-scope systems free of open vulnerabilities that are known to be exploited in the wild?",
    "guidance": "Filled in from the stored assessment findings; no workshop answer needed."
   },
   {
@@ -221,7 +221,7 @@
    "kind": "auto",
    "rule": "vuln.high",
    "title": "Critical and high vulnerabilities",
-   "question": "Are there open critical or high severity vulnerabilities on the in-scope systems?",
+   "question": "Are the in-scope systems free of open critical and high severity vulnerabilities?",
    "guidance": "Filled in from the stored assessment findings."
   },
   {
@@ -230,7 +230,7 @@
    "kind": "auto",
    "rule": "exposure.public",
    "title": "Public exposure",
-   "question": "Are services exposed to the internet that should not be?",
+   "question": "Are only the intended services reachable from the internet on the organisation's public addresses?",
    "guidance": "Filled in from the external scan results."
   },
   {
@@ -319,7 +319,7 @@
    "kind": "auto",
    "rule": "crypto.certs",
    "title": "Certificates",
-   "question": "Are the organisation's public certificates and related records in order?",
+   "question": "Have the organisation's public certificates and the hostnames in certificate transparency logs been reviewed: certificates valid and unexpired, and only expected names issued?",
    "guidance": "Filled in from the external scan results."
   },
   {
@@ -360,7 +360,7 @@
    "kind": "auto",
    "rule": "assets.inventory",
    "title": "Asset inventory",
-   "question": "Does the organisation know which devices are on its networks?",
+   "question": "Is there a current inventory of the devices on the organisation's in-scope networks?",
    "guidance": "Filled in from recent device scans of the in-scope networks."
   },
   {
@@ -369,7 +369,7 @@
    "kind": "auto",
    "rule": "access.default_creds",
    "title": "Default and weak credentials",
-   "question": "Do any systems still accept default or exposed credentials?",
+   "question": "Do all systems refuse default and exposed credentials?",
    "guidance": "Filled in from the stored assessment findings."
   },
   {
@@ -386,7 +386,7 @@
    "kind": "auto",
    "rule": "comms.insecure",
    "title": "Insecure protocols",
-   "question": "Are insecure or unauthenticated network services in use, such as Telnet or SMB v1?",
+   "question": "Are insecure and unauthenticated network services, such as Telnet or SMB v1, absent from the in-scope networks?",
    "guidance": "Filled in from the device scan results."
   },
   {
@@ -395,7 +395,7 @@
    "kind": "auto",
    "rule": "email.spoofing",
    "title": "Email spoofing protection",
-   "question": "Are the organisation's domains protected against spoofing with SPF, DKIM and DMARC?",
+   "question": "Are all the organisation's domains protected against spoofing with SPF, DKIM and DMARC?",
    "guidance": "Filled in from the external scan results."
   },
   {
