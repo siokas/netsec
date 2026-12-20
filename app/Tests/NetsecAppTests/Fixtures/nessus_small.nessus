@@ -1,0 +1,44 @@
+<?xml version="1.0" ?>
+<!-- Synthetic, hand-written test file. Element and attribute names follow the
+     plan's table; they were not checked against a real .nessus export. No
+     Tenable plugin text is copied here. -->
+<NessusClientData_v2>
+<Policy><policyName>Synthetic policy</policyName></Policy>
+<Report name="Synthetic office scan" xmlns:cm="http://www.nessus.org/cm">
+<ReportHost name="192.168.1.40"><HostProperties>
+<tag name="HOST_END_TIMESTAMP">1765823000</tag>
+<tag name="HOST_END">Mon Dec 15 19:03:20 2025</tag>
+<tag name="mac-address">AA:BB:CC:DD:EE:01
+AA:BB:CC:DD:EE:02</tag>
+<tag name="host-fqdn">nas.example.lan</tag>
+<tag name="netbios-name">NAS01</tag>
+<tag name="host-ip">192.168.1.40</tag>
+<tag name="HOST_START_TIMESTAMP">1765820000</tag>
+<tag name="HOST_START">Mon Dec 15 18:13:20 2025</tag>
+</HostProperties>
+<ReportItem port="0" svc_name="general" protocol="tcp" severity="0" pluginID="19506" pluginName="Synthetic scan information" pluginFamily="Settings">
+<description>Synthetic informational text.</description>
+<synopsis>Information about the scan.</synopsis>
+<solution>n/a</solution>
+</ReportItem>
+<ReportItem port="443" svc_name="www" protocol="tcp" severity="2" pluginID="51192" pluginName="Synthetic certificate problem" pluginFamily="General">
+<synopsis>The certificate cannot be trusted (synthetic).</synopsis>
+<solution>Install a certificate from a trusted authority (synthetic).</solution>
+<cvss_base_score>6.4</cvss_base_score>
+</ReportItem>
+<ReportItem port="445" svc_name="cifs" protocol="tcp" severity="4" pluginID="97833" pluginName="Synthetic SMB remote code execution" pluginFamily="Windows">
+<cvss3_base_score>9.8</cvss3_base_score>
+<cvss_base_score>10.0</cvss_base_score>
+<cve>CVE-2017-0143</cve>
+<cve>CVE-2017-0144</cve>
+<cve>CVE-2017-0145</cve>
+<synopsis>The SMB server can be taken over remotely (synthetic).</synopsis>
+<solution>Apply the vendor update (synthetic).</solution>
+</ReportItem>
+<ReportItem port="0" svc_name="general" protocol="tcp" severity="3" pluginID="21156" pluginName="Synthetic compliance check" pluginFamily="Policy Compliance">
+<compliance>true</compliance>
+<cm:compliance-result>FAILED</cm:compliance-result>
+</ReportItem>
+</ReportHost>
+</Report>
+</NessusClientData_v2>

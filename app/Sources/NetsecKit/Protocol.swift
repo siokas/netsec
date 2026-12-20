@@ -729,6 +729,11 @@ public enum ServerMessage: Sendable {
     case intelStatus(IntelStatus)
     /// Reply to `start_external` / `get_external`; pushed on the `external` topic.
     case externalPosture(ExternalPosture)
+    /// Replies of the result import (`import_begin`, `import_finish`, `import_commit`, `get_imports`).
+    case importSession(ImportSession)
+    case importPreview(ImportPreview)
+    case importResult(ImportResult)
+    case imports(Imports)
     case ok(Pong)
     case pong(Pong)
     case error(ErrorMsg)
@@ -756,6 +761,10 @@ public enum ServerMessage: Sendable {
         case .headerValue(let m): m.id
         case .intelStatus(let m): m.id
         case .externalPosture(let m): m.id
+        case .importSession(let m): m.id
+        case .importPreview(let m): m.id
+        case .importResult(let m): m.id
+        case .imports(let m): m.id
         case .ok(let m), .pong(let m): m.id
         case .error(let m): m.id
         default: nil
@@ -800,6 +809,10 @@ extension ServerMessage: Decodable {
         case "header_value": self = .headerValue(try HeaderValue(from: decoder))
         case "intel_status": self = .intelStatus(try IntelStatus(from: decoder))
         case "external_posture": self = .externalPosture(try ExternalPosture(from: decoder))
+        case "import_session": self = .importSession(try ImportSession(from: decoder))
+        case "import_preview": self = .importPreview(try ImportPreview(from: decoder))
+        case "import_result": self = .importResult(try ImportResult(from: decoder))
+        case "imports": self = .imports(try Imports(from: decoder))
         case "ok": self = .ok(try Pong(from: decoder))
         case "pong": self = .pong(try Pong(from: decoder))
         case "error": self = .error(try ErrorMsg(from: decoder))
@@ -844,7 +857,8 @@ public enum ClientMessage: Sendable {
     case setIntrusive(id: UInt64, engagementId: String, checks: [String])
     case startAssessment(id: UInt64, engagementId: String, devices: [String])
     case cancelAssessment(id: UInt64)
-    case getAssessFindings(id: UInt64, engagementId: String)
+    /// Without `offset` and `limit` the reply is the whole list (what a daemon without `import` understands).
+    case getAssessFindings(id: UInt64, engagementId: String, offset: UInt32? = nil, limit: UInt32? = nil)
     case acknowledgeFinding(id: UInt64, engagementId: String, key: String)
     /// `nvdApiKey` is optional and is sent in this one request only. Never log it.
     case updateCveDb(id: UInt64, nvdApiKey: String?)
@@ -871,6 +885,21 @@ public enum ClientMessage: Sendable {
     /// `update_engagement` with only `domains` and `public_addresses` (each replaces the stored list).
     /// Send only to a daemon with the `external` capability.
     case updateExternalScope(id: UInt64, engagementId: String, domains: [String], publicAddresses: [String])
+    // Import of Nmap and Nessus results. Send only to a daemon with the `import` capability.
+    /// Opens a session for one file; replies `import_session`.
+    case importBegin(id: UInt64, engagementId: String, tool: ImportTool, fileName: String, fileSha256: String,
+                     minSeverity: Severity, scanner: String?, scanStartedMs: Int64?, scanEndedMs: Int64?)
+    /// At most 512 hosts.
+    case importBatch(id: UInt64, importId: UInt64, hosts: [ImportHost])
+    /// Ends the batches; replies `import_preview`.
+    /// The scanner and times are what the full pass found; each present one replaces the value from `importBegin`.
+    case importFinish(id: UInt64, importId: UInt64, hostsIpv6: UInt32,
+                      scanner: String? = nil, scanStartedMs: Int64? = nil, scanEndedMs: Int64? = nil)
+    case importCommit(id: UInt64, importId: UInt64)
+    case importCancel(id: UInt64, importId: UInt64)
+    case rematchImports(id: UInt64, engagementId: String)
+    case removeImport(id: UInt64, engagementId: String, tool: ImportTool)
+    case getImports(id: UInt64, engagementId: String)
 
     public static let protocolVersion: UInt32 = 1
 
@@ -929,8 +958,10 @@ public enum ClientMessage: Sendable {
             ["type": "start_assessment", "id": id, "engagement_id": eid, "devices": devices]
         case .cancelAssessment(let id):
             ["type": "cancel_assessment", "id": id]
-        case .getAssessFindings(let id, let eid):
+        case .getAssessFindings(let id, let eid, let offset, let limit):
             ["type": "get_assess_findings", "id": id, "engagement_id": eid]
+                .merging(offset.map { ["offset": $0] } ?? [:]) { a, _ in a }
+                .merging(limit.map { ["limit": $0] } ?? [:]) { a, _ in a }
         case .acknowledgeFinding(let id, let eid, let key):
             ["type": "acknowledge_finding", "id": id, "engagement_id": eid, "key": key]
         case .updateCveDb(let id, let key):
@@ -977,6 +1008,31 @@ public enum ClientMessage: Sendable {
         case .updateExternalScope(let id, let eid, let domains, let addresses):
             ["type": "update_engagement", "id": id, "engagement_id": eid,
              "domains": domains, "public_addresses": addresses]
+        case .importBegin(let id, let eid, let tool, let fileName, let sha, let minSeverity,
+                          let scanner, let started, let ended):
+            ["type": "import_begin", "id": id, "engagement_id": eid, "tool": tool.rawValue,
+             "file_name": fileName, "file_sha256": sha, "min_severity": minSeverity.forRule.rawValue]
+                .merging(scanner.map { ["scanner": $0] } ?? [:]) { a, _ in a }
+                .merging(started.map { ["scan_started_ms": $0] } ?? [:]) { a, _ in a }
+                .merging(ended.map { ["scan_ended_ms": $0] } ?? [:]) { a, _ in a }
+        case .importBatch(let id, let importId, let hosts):
+            ["type": "import_batch", "id": id, "import_id": importId,
+             "hosts": try JSONSerialization.jsonObject(with: JSONEncoder().encode(hosts))]
+        case .importFinish(let id, let importId, let ipv6, let scanner, let started, let ended):
+            ["type": "import_finish", "id": id, "import_id": importId, "hosts_ipv6": ipv6]
+                .merging(scanner.map { ["scanner": $0] } ?? [:]) { a, _ in a }
+                .merging(started.map { ["scan_started_ms": $0] } ?? [:]) { a, _ in a }
+                .merging(ended.map { ["scan_ended_ms": $0] } ?? [:]) { a, _ in a }
+        case .importCommit(let id, let importId):
+            ["type": "import_commit", "id": id, "import_id": importId]
+        case .importCancel(let id, let importId):
+            ["type": "import_cancel", "id": id, "import_id": importId]
+        case .rematchImports(let id, let eid):
+            ["type": "rematch_imports", "id": id, "engagement_id": eid]
+        case .removeImport(let id, let eid, let tool):
+            ["type": "remove_import", "id": id, "engagement_id": eid, "tool": tool.rawValue]
+        case .getImports(let id, let eid):
+            ["type": "get_imports", "id": id, "engagement_id": eid]
         }
         return try JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys])
     }
@@ -1106,18 +1162,20 @@ public struct AssessFinding: Codable, Sendable, Hashable, Identifiable {
     public var firstSeenMs: Int64
     public var lastSeenMs: Int64
     public var sources: [String]
+    /// CVE ids an imported finding names; empty for device checks and from older daemons.
+    public var cves: [String]
 
     public init(checkId: String, port: UInt16? = nil, severity: Severity, title: String, evidence: String = "",
                 remediation: String = "", deviceIp: String, deviceMac: String = "", cveId: String? = nil,
                 cvss: Float? = nil, kev: Bool = false, epss: Float? = nil, epssPercentile: Float? = nil,
                 confidence: AssessConfidence, state: String = "open",
-                firstSeenMs: Int64 = 0, lastSeenMs: Int64 = 0, sources: [String] = []) {
+                firstSeenMs: Int64 = 0, lastSeenMs: Int64 = 0, sources: [String] = [], cves: [String] = []) {
         self.checkId = checkId; self.port = port; self.severity = severity; self.title = title
         self.evidence = evidence; self.remediation = remediation; self.deviceIp = deviceIp
         self.deviceMac = deviceMac; self.cveId = cveId; self.cvss = cvss; self.kev = kev
         self.epss = epss; self.epssPercentile = epssPercentile
         self.confidence = confidence; self.state = state; self.firstSeenMs = firstSeenMs
-        self.lastSeenMs = lastSeenMs; self.sources = sources
+        self.lastSeenMs = lastSeenMs; self.sources = sources; self.cves = cves
     }
 
     public init(from decoder: Decoder) throws {
@@ -1140,6 +1198,7 @@ public struct AssessFinding: Codable, Sendable, Hashable, Identifiable {
         firstSeenMs = try c.decodeIfPresent(Int64.self, forKey: .firstSeenMs) ?? 0
         lastSeenMs = try c.decodeIfPresent(Int64.self, forKey: .lastSeenMs) ?? 0
         sources = try c.decodeIfPresent([String].self, forKey: .sources) ?? []
+        cves = try c.decodeIfPresent([String].self, forKey: .cves) ?? []
     }
 
     /// The key `acknowledge_finding` expects (mirrors `ProtoFinding::key()` in the daemon).
@@ -1188,6 +1247,8 @@ public struct AssessFindings: Codable, Sendable {
     public var id: UInt64?
     public var engagementId: String
     public var items: [AssessFinding]
+    /// How many findings the engagement has; only in a reply to a paged request.
+    public var total: UInt32?
 }
 public struct AssessmentStatus: Codable, Sendable, Hashable {
     public var id: UInt64?
@@ -1575,4 +1636,131 @@ public struct ExternalPosture: Codable, Sendable, Hashable {
         crtsh = try c.decodeIfPresent(Bool.self, forKey: .crtsh) ?? true
         internetdb = try c.decodeIfPresent(Bool.self, forKey: .internetdb) ?? false
     }
+}
+
+// MARK: - Result import
+
+public enum ImportTool: String, Codable, Sendable, Hashable {
+    case nmap, nessus
+}
+
+public enum ImportProto: String, Codable, Sendable, Hashable {
+    case tcp, udp
+}
+
+/// One host of an import batch. `ip` is a dotted IPv4 address; the daemon's limits
+/// (8 names, 1024 ports, 2000 findings) are applied by the parser.
+public struct ImportHost: Codable, Sendable, Hashable {
+    public var ip: String
+    public var mac: String?
+    public var names: [String]
+    public var ports: [ImportPort]
+    public var findings: [ImportFinding]
+
+    public init(ip: String, mac: String? = nil, names: [String] = [], ports: [ImportPort] = [],
+                findings: [ImportFinding] = []) {
+        self.ip = ip; self.mac = mac; self.names = names; self.ports = ports; self.findings = findings
+    }
+}
+
+public struct ImportPort: Codable, Sendable, Hashable {
+    public var port: UInt16
+    public var proto: ImportProto
+    public var service: String
+    public var product: String?
+    public var version: String?
+    public var cpes: [String]
+    public var banner: String?
+    public var httpServer: String?
+    public var httpTitle: String?
+
+    public init(port: UInt16, proto: ImportProto, service: String, product: String? = nil, version: String? = nil,
+                cpes: [String] = [], banner: String? = nil, httpServer: String? = nil, httpTitle: String? = nil) {
+        self.port = port; self.proto = proto; self.service = service; self.product = product
+        self.version = version; self.cpes = cpes; self.banner = banner
+        self.httpServer = httpServer; self.httpTitle = httpTitle
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case port, proto, service, product, version, cpes, banner
+        case httpServer = "http_server"
+        case httpTitle = "http_title"
+    }
+}
+
+public struct ImportFinding: Codable, Sendable, Hashable {
+    public var port: UInt16?
+    public var proto: ImportProto?
+    /// The tool's own id for the finding (a plugin id, a script name), `a-z 0-9 -`.
+    public var ref: String
+    public var title: String
+    public var severity: Severity
+    public var confidence: AssessConfidence
+    public var cvss: Float?
+    public var cves: [String]
+    public var synopsis: String?
+    public var solution: String?
+
+    public init(port: UInt16? = nil, proto: ImportProto? = nil, ref: String, title: String, severity: Severity,
+                confidence: AssessConfidence, cvss: Float? = nil, cves: [String] = [],
+                synopsis: String? = nil, solution: String? = nil) {
+        self.port = port; self.proto = proto; self.ref = ref; self.title = title; self.severity = severity
+        self.confidence = confidence; self.cvss = cvss; self.cves = cves
+        self.synopsis = synopsis; self.solution = solution
+    }
+}
+
+public struct ImportCounts: Codable, Sendable, Hashable {
+    public var hostsKept: UInt32
+    public var hostsOutOfScope: UInt32
+    public var hostsIpv6: UInt32
+    public var ports: UInt32
+    public var findingsKept: UInt32
+    public var findingsBelowMin: UInt32
+}
+
+public struct ImportSession: Codable, Sendable, Hashable {
+    public var id: UInt64?
+    public var importId: UInt64
+}
+
+public struct ImportPreview: Codable, Sendable, Hashable {
+    public var id: UInt64?
+    public var importId: UInt64
+    public var counts: ImportCounts
+    /// Kept findings per severity: info, low, medium, high, critical.
+    public var bySeverity: [UInt32]
+    public var droppedSample: [String]
+    public var warnings: [String]
+}
+
+public struct ImportResult: Codable, Sendable, Hashable {
+    public var id: UInt64?
+    public var engagementId: String
+    public var counts: ImportCounts
+    public var added: UInt32
+    public var updated: UInt32
+    public var resolved: UInt32
+    public var removed: UInt32
+    /// Absent when there is nothing to say (older daemons never send it).
+    public var warnings: [String]?
+}
+
+public struct ImportRecordInfo: Codable, Sendable, Hashable {
+    public var tool: ImportTool
+    public var scanner: String?
+    public var fileName: String
+    public var fileSha256: String
+    public var scanStartedMs: Int64?
+    public var importedMs: Int64
+    public var minSeverity: Severity
+    public var counts: ImportCounts
+}
+
+public struct Imports: Codable, Sendable, Hashable {
+    public var id: UInt64?
+    public var engagementId: String
+    public var records: [ImportRecordInfo]
+    public var nmapHosts: UInt32
+    public var nessusHosts: UInt32
 }

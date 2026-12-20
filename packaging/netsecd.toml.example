@@ -135,6 +135,17 @@ dkim_selectors = []
 # Empty: use this Mac's system resolvers.
 resolvers = []
 
+[import]
+# Import of Nmap XML and Nessus (.nessus) results into an engagement. The app
+# reads the file; the daemon only receives bounded records, keeps the hosts
+# inside the engagement's scope, writes one audit entry per import and sends
+# nothing on the network. Not available when assessment is off (see [assess]).
+# false: import requests are refused.
+enabled = true
+# Stored imported hosts and import records, written by the daemon (root-only, 0600).
+# Findings are stored with the assessments.
+path = "/usr/local/etc/netsec/imports.json"
+
 [tlsi]
 # TLS inspection: a watch-only HTTPS proxy on 127.0.0.1 and ::1 for the apps
 # you select in the app, using a local CA you trust yourself. It stays off

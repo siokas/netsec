@@ -28,6 +28,7 @@ TLSI_ENTRY_SH = grep -Eq '^[[:space:]]*(HTTP|HTTPS)Proxy[[:space:]]*:[[:space:]]
 ASSESSMENTS := $(CONF_DIR)/assessments.json
 INTEL      := $(CONF_DIR)/intel.json
 EXTERNAL   := $(CONF_DIR)/external.json
+IMPORTS    := $(CONF_DIR)/imports.json
 VAR_DIR    := /usr/local/var/netsec
 ASSESS_AUDIT := $(VAR_DIR)/assess-audit.log
 PLIST      := /Library/LaunchDaemons/$(LABEL).plist
@@ -174,7 +175,7 @@ verify-removed: ## Check that nothing netsec installed is left behind
 	@ok=1; \
 	for p in $(DAEMON_DST) $(PLIST) $(CONF_DIR) $(LOG_DIR) $(VAR_DIR) $(SOCKET) $(PF_TOKEN) $(APP_DST) \
 		$(CVE_DB) $(CVE_DB)-wal $(CVE_DB)-shm $(ENGAGEMENTS) $(ASSESSMENTS) $(ASSESS_AUDIT) \
-		$(TLSI_CA_KEY) $(TLSI_CA_PEM) $(TLSI_STATE) $(INTEL) $(EXTERNAL); do \
+		$(TLSI_CA_KEY) $(TLSI_CA_PEM) $(TLSI_STATE) $(INTEL) $(EXTERNAL) $(IMPORTS); do \
 		if [ -e $$p ]; then echo "still present: $$p"; ok=0; fi; done; \
 	if launchctl print system/$(LABEL) >/dev/null 2>&1; then echo "still loaded: $(LABEL)"; ok=0; fi; \
 	if pgrep -x netsecd >/dev/null; then echo "still running: netsecd"; ok=0; fi; \

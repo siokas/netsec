@@ -1,0 +1,23 @@
+<?xml version="1.0" ?>
+<!-- Synthetic test file, cut off in the middle of the third host. -->
+<NessusClientData_v2>
+<Report name="Synthetic">
+<ReportHost name="192.168.1.81"><HostProperties>
+<tag name="host-ip">192.168.1.81</tag>
+</HostProperties>
+<ReportItem port="22" svc_name="ssh" protocol="tcp" severity="1" pluginID="20001" pluginName="Synthetic first finding">
+<synopsis>First (synthetic).</synopsis>
+</ReportItem>
+</ReportHost>
+<ReportHost name="192.168.1.82"><HostProperties>
+<tag name="host-ip">192.168.1.82</tag>
+</HostProperties>
+<ReportItem port="22" svc_name="ssh" protocol="tcp" severity="1" pluginID="20002" pluginName="Synthetic second finding">
+<synopsis>Second (synthetic).</synopsis>
+</ReportItem>
+</ReportHost>
+<ReportHost name="192.168.1.83"><HostProperties>
+<tag name="host-ip">192.168.1.83</tag>
+</HostProperties>
+<ReportItem port="22" svc_name="ssh" protocol="tcp" severity="1" pluginID="20003" pluginName="Synthetic third finding">
+<synopsis>Third, cut off in the mid

@@ -22,6 +22,7 @@ use std::collections::HashSet;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Semaphore, broadcast, oneshot};
@@ -32,6 +33,22 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const RATE_PER_SEC: f64 = 20.0;
 const RATE_BURST: f64 = 40.0;
 const MAX_BAD_REQUESTS: u32 = 10;
+
+/// Connection ids, process-wide, from 1 (0 means "no connection" to the assess actor).
+static NEXT_CONN: AtomicU64 = AtomicU64::new(1);
+
+/// Tells the assess actor that a connection ended, however it ended (also on unwind), so
+/// an import session it owns is dropped.
+struct ConnGuard {
+    assess: AssessHandle,
+    conn: u64,
+}
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.assess.connection_closed(self.conn);
+    }
+}
 
 pub struct ServerConfig {
     pub path: PathBuf,
@@ -101,9 +118,14 @@ pub async fn serve(listener: UnixListener, cfg: ServerConfig, hub: HubHandle, ac
         };
         let hub = hub.clone();
         let actors = actors.clone();
+        let conn = NEXT_CONN.fetch_add(1, Ordering::Relaxed);
         tokio::spawn(async move {
+            let _closed = ConnGuard {
+                assess: actors.assess.clone(),
+                conn,
+            };
             let started = Instant::now();
-            match session(stream, hub, actors).await {
+            match session(stream, hub, actors, conn).await {
                 Ok(()) => tracing::info!(
                     uid,
                     secs = started.elapsed().as_secs(),
@@ -215,6 +237,7 @@ async fn handshake(conn: &mut Conn) -> anyhow::Result<()> {
             "tlsi".into(),
             "intel".into(),
             "external".into(),
+            "import".into(),
         ],
     });
     send_msg(conn, &welcome).await
@@ -363,7 +386,12 @@ async fn snapshot(
     }
 }
 
-async fn session(stream: UnixStream, hub: HubHandle, actors: Actors) -> anyhow::Result<()> {
+async fn session(
+    stream: UnixStream,
+    hub: HubHandle,
+    actors: Actors,
+    conn_id: u64,
+) -> anyhow::Result<()> {
     let mut conn = Framed::new(stream, codec());
     handshake(&mut conn).await?;
     // Subscribe to the broadcast before any snapshot so no update is missed
@@ -395,7 +423,7 @@ async fn session(stream: UnixStream, hub: HubHandle, actors: Actors) -> anyhow::
                         continue;
                     }
                 };
-                handle(&mut conn, &hub, &actors, &mut topics, msg).await?;
+                handle(&mut conn, &hub, &actors, &mut topics, conn_id, msg).await?;
             }
             ev = events.recv() => match ev {
                 Ok(ev) => if topics.contains(&ev.topic) { send(&mut conn, ev.payload).await? },
@@ -416,6 +444,7 @@ async fn handle(
     hub: &HubHandle,
     actors: &Actors,
     topics: &mut HashSet<Topic>,
+    conn_id: u64,
     msg: ClientMessage,
 ) -> anyhow::Result<()> {
     let id = msg.id();
@@ -525,6 +554,11 @@ async fn handle(
                     enabled: assess.external_enabled,
                 },
                 p::ToolInfo {
+                    id: "assess.import".into(),
+                    name: "Import (Nmap and Nessus results)".into(),
+                    enabled: assess.import_enabled,
+                },
+                p::ToolInfo {
                     id: crate::intel::TOOL_ID.into(),
                     name: "Threat intel (abuse.ch lists)".into(),
                     enabled: actors.intel.enabled,
@@ -569,6 +603,17 @@ async fn handle(
         | ClientMessage::StartExternal(_)
         | ClientMessage::CancelExternal(_)
         | ClientMessage::GetExternal(_)) => send_msg(conn, &assess.call(m).await).await,
+        // Import sessions belong to the connection that began them.
+        m @ (ClientMessage::ImportBegin(_)
+        | ClientMessage::ImportBatch(_)
+        | ClientMessage::ImportFinish(_)
+        | ClientMessage::ImportCommit(_)
+        | ClientMessage::ImportCancel(_)
+        | ClientMessage::RematchImports(_)
+        | ClientMessage::RemoveImport(_)
+        | ClientMessage::GetImports(_)) => {
+            send_msg(conn, &assess.call_from(conn_id, m).await).await
+        }
         // Phase 5: TLS inspection. Every request is named so a new one cannot be silently swallowed.
         m @ (ClientMessage::GetTlsiStatus(_)
         | ClientMessage::CreateCa(_)

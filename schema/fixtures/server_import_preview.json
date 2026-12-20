@@ -1,0 +1,26 @@
+{
+  "type": "import_preview",
+  "id": 82,
+  "import_id": 3,
+  "counts": {
+    "hosts_kept": 14,
+    "hosts_out_of_scope": 1,
+    "hosts_ipv6": 2,
+    "ports": 61,
+    "findings_kept": 15,
+    "findings_below_min": 20
+  },
+  "by_severity": [
+    4,
+    6,
+    3,
+    2,
+    0
+  ],
+  "dropped_sample": [
+    "203.0.113.9"
+  ],
+  "warnings": [
+    "2 hosts have no IPv4 address and were skipped"
+  ]
+}

@@ -121,6 +121,15 @@ public final class AssessModel {
     /// Why the last other action (create, close, update, acknowledge...) failed.
     public private(set) var actionError: String?
     public private(set) var isStarting = false
+    /// Whether the daemon pages `get_assess_findings` (it has the `import` capability); the store sets it.
+    public var pagedFindings = false
+    /// Findings per page request (the daemon's limit).
+    static let pageSize: UInt32 = 200
+
+    /// Identifies the latest findings load; replies of an older load are dropped.
+    @ObservationIgnored private var loadToken = 0
+    /// A paged load is collecting pages; the pages it gets are not applied one by one.
+    @ObservationIgnored private var pagedLoadActive = false
 
     /// Sends a request and delivers its reply (the store sets it; tests fake it).
     @ObservationIgnored
@@ -149,6 +158,7 @@ public final class AssessModel {
     public func reset() {
         engagements = []; cveDb = nil; status = nil; findings = []; findingsEngagementID = nil
         reportHTML = nil; runError = nil; actionError = nil; isStarting = false
+        loadToken += 1; pagedLoadActive = false
     }
 
     /// The report could not be fetched (shown in the page's alert).
@@ -195,6 +205,8 @@ public final class AssessModel {
             // A finished run has new findings.
             if wasRunning, !s.isRunning, s.engagementId == selectedEngagementID { loadFindings(s.engagementId) }
         case .assessFindings(let f):
+            // While pages are collected, a page is not the list: the load applies the whole list at its end.
+            if pagedLoadActive { break }
             findings = f.items
             findingsEngagementID = f.engagementId
         case .cveDbStatus(let s):
@@ -241,9 +253,46 @@ public final class AssessModel {
         perform({ .getCveDbStatus(id: $0) }, onError: { [weak self] in self?.actionError = AssessText.requestError($0) })
     }
 
+    /// Loads the findings of an engagement. With `pagedFindings` the daemon is asked for pages of 200
+    /// until `total` is reached and `findings` is replaced once, when the last page arrives; an older
+    /// daemon answers with everything in one reply.
     public func loadFindings(_ engagementID: String) {
-        perform({ .getAssessFindings(id: $0, engagementId: engagementID) },
-                onError: { [weak self] in self?.actionError = AssessText.requestError($0) })
+        loadToken += 1
+        guard pagedFindings else {
+            pagedLoadActive = false
+            perform({ .getAssessFindings(id: $0, engagementId: engagementID) },
+                    onError: { [weak self] in self?.actionError = AssessText.requestError($0) })
+            return
+        }
+        pagedLoadActive = true
+        loadPage(engagementID, collected: [], token: loadToken)
+    }
+
+    private func loadPage(_ engagementID: String, collected: [AssessFinding], token: Int) {
+        let offset = UInt32(clamping: collected.count)
+        perform({ .getAssessFindings(id: $0, engagementId: engagementID, offset: offset, limit: Self.pageSize) },
+                onError: { [weak self] e in
+                    guard let self, token == self.loadToken else { return }
+                    self.pagedLoadActive = false
+                    self.actionError = AssessText.requestError(e)
+                },
+                onReply: { [weak self] reply in
+                    guard let self, token == self.loadToken else { return }
+                    guard case .assessFindings(let page) = reply, page.engagementId == engagementID else {
+                        self.pagedLoadActive = false
+                        return
+                    }
+                    let all = collected + page.items
+                    // No total: an older daemon sent everything. An empty page ends the load too, so a
+                    // total that changed between pages cannot make it loop.
+                    if let total = page.total, all.count < total, !page.items.isEmpty {
+                        self.loadPage(engagementID, collected: all, token: token)
+                        return
+                    }
+                    self.pagedLoadActive = false
+                    self.findings = all
+                    self.findingsEngagementID = engagementID
+                })
     }
 
     /// `completion` gets the new engagement's id on success (the daemon replies with the whole list).

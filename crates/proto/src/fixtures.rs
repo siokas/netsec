@@ -316,6 +316,17 @@ fn nas_detail() -> DeviceDetail {
 }
 
 /// `(file stem, message)` pairs for client → daemon messages.
+fn import_counts() -> ImportCounts {
+    ImportCounts {
+        hosts_kept: 14,
+        hosts_out_of_scope: 1,
+        hosts_ipv6: 2,
+        ports: 61,
+        findings_kept: 15,
+        findings_below_min: 20,
+    }
+}
+
 pub fn client_messages() -> Vec<(&'static str, ClientMessage)> {
     vec![
         (
@@ -612,6 +623,89 @@ pub fn client_messages() -> Vec<(&'static str, ClientMessage)> {
             "client_get_external",
             ClientMessage::GetExternal(EngagementRef {
                 id: Some(74),
+                engagement_id: ENGAGEMENT_ID.into(),
+            }),
+        ),
+        (
+            "client_import_begin",
+            ClientMessage::ImportBegin(ImportBegin {
+                id: Some(80),
+                engagement_id: ENGAGEMENT_ID.into(),
+                tool: ImportTool::Nessus,
+                file_name: "office-scan.nessus".into(),
+                file_sha256: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+                    .into(),
+                min_severity: Severity::Low,
+                scanner: Some("Nessus 10.7.0".into()),
+                scan_started_ms: Some(1_765_820_000_000),
+                scan_ended_ms: Some(1_765_823_000_000),
+            }),
+        ),
+        (
+            "client_import_batch",
+            ClientMessage::ImportBatch(ImportBatch {
+                id: Some(81),
+                import_id: 3,
+                hosts: vec![ImportHost {
+                    ip: "192.168.1.40".into(),
+                    mac: Some("aa:bb:cc:00:11:22".into()),
+                    names: vec!["nas.local".into()],
+                    ports: vec![ImportPort {
+                        port: 443,
+                        proto: ImportProto::Tcp,
+                        service: "https".into(),
+                        product: Some("nginx".into()),
+                        version: Some("1.24.0".into()),
+                        cpes: vec!["cpe:/a:nginx:nginx:1.24.0".into()],
+                        banner: None,
+                        http_server: Some("nginx/1.24.0".into()),
+                        http_title: Some("Welcome".into()),
+                    }],
+                    findings: vec![ImportFinding {
+                        port: Some(443),
+                        proto: Some(ImportProto::Tcp),
+                        reference: "12345".into(),
+                        title: "TLS certificate has expired".into(),
+                        severity: Severity::Medium,
+                        confidence: Confidence::Confirmed,
+                        cvss: Some(5.3),
+                        cves: vec!["CVE-2021-41773".into()],
+                        synopsis: Some("The certificate is past its end date.".into()),
+                        solution: Some("Install a valid certificate.".into()),
+                    }],
+                }],
+            }),
+        ),
+        (
+            "client_import_finish",
+            ClientMessage::ImportFinish(ImportFinish {
+                id: Some(82),
+                import_id: 3,
+                hosts_ipv6: 2,
+                scanner: Some("Nessus 10.7.0".into()),
+                scan_started_ms: Some(1_765_820_000_000),
+                scan_ended_ms: Some(1_765_823_000_000),
+            }),
+        ),
+        (
+            "client_import_commit",
+            ClientMessage::ImportCommit(ImportRef {
+                id: Some(83),
+                import_id: 3,
+            }),
+        ),
+        (
+            "client_remove_import",
+            ClientMessage::RemoveImport(ImportToolRef {
+                id: Some(84),
+                engagement_id: ENGAGEMENT_ID.into(),
+                tool: ImportTool::Nmap,
+            }),
+        ),
+        (
+            "client_get_imports",
+            ClientMessage::GetImports(EngagementRef {
+                id: Some(85),
                 engagement_id: ENGAGEMENT_ID.into(),
             }),
         ),
@@ -975,7 +1069,9 @@ pub fn server_messages() -> Vec<(&'static str, ServerMessage)> {
                     first_seen_ms: 1_765_823_000_000,
                     last_seen_ms: 1_765_823_900_000,
                     sources: vec!["nvd".into(), "kev".into()],
+                    cves: Vec::new(),
                 }],
+                total: None,
             }),
         ),
         (
@@ -1279,6 +1375,56 @@ pub fn server_messages() -> Vec<(&'static str, ServerMessage)> {
                 }],
                 crtsh: true,
                 internetdb: false,
+            }),
+        ),
+        (
+            "server_import_session",
+            ServerMessage::ImportSession(ImportSession {
+                id: Some(80),
+                import_id: 3,
+            }),
+        ),
+        (
+            "server_import_preview",
+            ServerMessage::ImportPreview(ImportPreview {
+                id: Some(82),
+                import_id: 3,
+                counts: import_counts(),
+                by_severity: [4, 6, 3, 2, 0],
+                dropped_sample: vec!["203.0.113.9".into()],
+                warnings: vec!["2 hosts have no IPv4 address and were skipped".into()],
+            }),
+        ),
+        (
+            "server_import_result",
+            ServerMessage::ImportResult(ImportResult {
+                id: Some(83),
+                engagement_id: ENGAGEMENT_ID.into(),
+                counts: import_counts(),
+                added: 12,
+                updated: 3,
+                resolved: 1,
+                removed: 0,
+                warnings: vec![],
+            }),
+        ),
+        (
+            "server_imports",
+            ServerMessage::Imports(Imports {
+                id: Some(85),
+                engagement_id: ENGAGEMENT_ID.into(),
+                records: vec![ImportRecordInfo {
+                    tool: ImportTool::Nessus,
+                    scanner: Some("Nessus 10.7.0".into()),
+                    file_name: "office-scan.nessus".into(),
+                    file_sha256: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08".into(),
+                    scan_started_ms: Some(1_765_820_000_000),
+                    imported_ms: 1_765_824_000_000,
+                    min_severity: Severity::Low,
+                    counts: import_counts(),
+                }],
+                nmap_hosts: 0,
+                nessus_hosts: 14,
             }),
         ),
     ]

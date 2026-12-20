@@ -202,6 +202,83 @@ struct ProtocolTests {
         #expect(Topic.external.rawValue == "external")
     }
 
+    @Test("Import client messages match the Rust fixtures field for field")
+    func importClientMessagesMatchRust() throws {
+        func object(_ d: Data) throws -> NSDictionary {
+            try #require(JSONSerialization.jsonObject(with: d) as? NSDictionary)
+        }
+        let eid = "0b9f3a52-6c1e-4f0e-9a39-2f4f5d6a7c11"
+        let host = ImportHost(
+            ip: "192.168.1.40", mac: "aa:bb:cc:00:11:22", names: ["nas.local"],
+            ports: [ImportPort(port: 443, proto: .tcp, service: "https", product: "nginx", version: "1.24.0",
+                               cpes: ["cpe:/a:nginx:nginx:1.24.0"], httpServer: "nginx/1.24.0", httpTitle: "Welcome")],
+            findings: [ImportFinding(port: 443, proto: .tcp, ref: "12345", title: "TLS certificate has expired",
+                                     severity: .medium, confidence: .confirmed, cvss: 5.3, cves: ["CVE-2021-41773"],
+                                     synopsis: "The certificate is past its end date.",
+                                     solution: "Install a valid certificate.")])
+        let pairs: [(ClientMessage, String)] = [
+            (.importBegin(id: 80, engagementId: eid, tool: .nessus, fileName: "office-scan.nessus",
+                          fileSha256: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                          minSeverity: .low, scanner: "Nessus 10.7.0",
+                          scanStartedMs: 1765820000000, scanEndedMs: 1765823000000), "client_import_begin.json"),
+            (.importBatch(id: 81, importId: 3, hosts: [host]), "client_import_batch.json"),
+            (.importFinish(id: 82, importId: 3, hostsIpv6: 2, scanner: "Nessus 10.7.0",
+                           scanStartedMs: 1765820000000, scanEndedMs: 1765823000000), "client_import_finish.json"),
+            (.importCommit(id: 83, importId: 3), "client_import_commit.json"),
+            (.removeImport(id: 84, engagementId: eid, tool: .nmap), "client_remove_import.json"),
+            (.getImports(id: 85, engagementId: eid), "client_get_imports.json"),
+        ]
+        for (msg, file) in pairs {
+            #expect(try object(msg.encoded()) == (try object(fixture(file))), "\(file)")
+        }
+        // No Rust fixture for these two; the shapes are those of `ImportRef` and `EngagementRef`.
+        #expect(try object(ClientMessage.importCancel(id: 86, importId: 3).encoded())
+                == ["type": "import_cancel", "id": 86, "import_id": 3] as NSDictionary)
+        #expect(try object(ClientMessage.rematchImports(id: 87, engagementId: eid).encoded())
+                == ["type": "rematch_imports", "id": 87, "engagement_id": eid] as NSDictionary)
+        // Optional fields are left out, not sent as null.
+        let bare = try object(ClientMessage.importBegin(
+            id: 1, engagementId: eid, tool: .nmap, fileName: "a.xml", fileSha256: String(repeating: "0", count: 64),
+            minSeverity: .info, scanner: nil, scanStartedMs: nil, scanEndedMs: nil).encoded())
+        #expect(bare["scanner"] == nil && bare["scan_started_ms"] == nil && bare["scan_ended_ms"] == nil)
+    }
+
+    @Test func getAssessFindingsWithoutPagingEncodesAsBefore() throws {
+        func object(_ d: Data) throws -> NSDictionary {
+            try #require(JSONSerialization.jsonObject(with: d) as? NSDictionary)
+        }
+        #expect(try object(ClientMessage.getAssessFindings(id: 43, engagementId: "e").encoded())
+                == ["type": "get_assess_findings", "id": 43, "engagement_id": "e"] as NSDictionary)
+        #expect(try object(ClientMessage.getAssessFindings(id: 44, engagementId: "e", offset: 200, limit: 200).encoded())
+                == ["type": "get_assess_findings", "id": 44, "engagement_id": "e", "offset": 200, "limit": 200] as NSDictionary)
+        let paged = Data(#"{"type":"findings","id":44,"engagement_id":"e","items":[],"total":431}"#.utf8)
+        guard case .assessFindings(let f) = try ServerMessage.decode(paged) else { Issue.record("findings"); return }
+        #expect(f.total == 431)
+        guard case .assessFindings(let old) = try ServerMessage.decode(try fixture("server_findings.json")) else {
+            Issue.record("old findings"); return
+        }
+        #expect(old.total == nil)
+    }
+
+    @Test func importFindingEncodesRef() throws {
+        let f = ImportFinding(ref: "smb-vuln-ms17-010", title: "t", severity: .medium, confidence: .likely)
+        let o = try #require(JSONSerialization.jsonObject(with: try JSONEncoder().encode(f)) as? [String: Any])
+        #expect(o["ref"] as? String == "smb-vuln-ms17-010")
+        #expect(Set(o.keys) == ["ref", "title", "severity", "confidence", "cves"])
+        let p = ImportPort(port: 80, proto: .tcp, service: "http", httpServer: "s", httpTitle: "t")
+        let po = try #require(JSONSerialization.jsonObject(with: try JSONEncoder().encode(p)) as? [String: Any])
+        #expect(po["http_server"] as? String == "s" && po["http_title"] as? String == "t" && po["banner"] == nil)
+    }
+
+    @Test func assessFindingDecodesWithoutCves() throws {
+        let min = Data(#"{"type":"findings","engagement_id":"e","items":[{"check_id":"x","severity":"low","title":"t","device_ip":"10.0.0.2"}]}"#.utf8)
+        guard case .assessFindings(let m) = try ServerMessage.decode(min) else { Issue.record("min"); return }
+        #expect(m.items[0].cves.isEmpty)
+        let with = Data(#"{"type":"findings","engagement_id":"e","items":[{"check_id":"import.nessus","severity":"high","title":"t","device_ip":"10.0.0.2","cves":["CVE-2017-0143","CVE-2017-0144"]}]}"#.utf8)
+        guard case .assessFindings(let w) = try ServerMessage.decode(with) else { Issue.record("with"); return }
+        #expect(w.items[0].cves == ["CVE-2017-0143", "CVE-2017-0144"])
+    }
+
     @Test("The NVD key is in the update request only, and never in a printed message")
     func nvdKeyNeverPrinted() throws {
         let with = ClientMessage.updateCveDb(id: 1, nvdApiKey: "SECRET-KEY-123")

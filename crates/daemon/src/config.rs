@@ -24,6 +24,7 @@ pub struct Config {
     pub tlsi: TlsiConfig,
     pub intel: IntelConfig,
     pub external: ExternalConfig,
+    pub import: ImportConfig,
 }
 
 /// Which dynamic-store key carries the temporary system proxy entry.
@@ -285,6 +286,26 @@ impl IntelConfig {
             feodo: self.feodo_url.clone(),
             urlhaus: self.urlhaus_url.clone(),
             threatfox: self.threatfox_url.clone(),
+        }
+    }
+}
+
+/// Import of Nmap and Nessus results (run by the `assess` actor). The daemon
+/// never reads the file: the app sends bounded records.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct ImportConfig {
+    /// `false`: import requests are refused.
+    pub enabled: bool,
+    /// Stored imported hosts and import records (root, mode 0600).
+    pub path: PathBuf,
+}
+
+impl Default for ImportConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            path: PathBuf::from(CONF_DIR).join("imports.json"),
         }
     }
 }
@@ -783,6 +804,10 @@ impl Config {
             );
         }
         self.external.validate()?;
+        anyhow::ensure!(
+            self.import.path.is_absolute(),
+            "import.path must be absolute"
+        );
         Ok(())
     }
 }
@@ -868,6 +893,29 @@ mod tests {
         assert_eq!(cfg.external.internetdb_url, d.internetdb_url);
         assert!(cfg.external.dkim_selectors.is_empty());
         assert!(cfg.external.resolvers.is_empty());
+    }
+
+    #[test]
+    fn example_config_has_import_section() {
+        let text = include_str!("../../../packaging/netsecd.toml.example");
+        assert!(text.contains("[import]"));
+        let cfg: Config = toml::from_str(text).unwrap();
+        cfg.validate().unwrap();
+        let d = ImportConfig::default();
+        assert!(d.enabled);
+        assert_eq!(d.path, PathBuf::from("/usr/local/etc/netsec/imports.json"));
+        assert_eq!(cfg.import.enabled, d.enabled);
+        assert_eq!(cfg.import.path, d.path);
+        assert!(toml::from_str::<Config>("[import]\nmax_hosts = 1").is_err());
+    }
+
+    #[test]
+    fn import_path_must_be_absolute() {
+        let cfg: Config = toml::from_str("[import]\npath = \"imports.json\"").unwrap();
+        assert!(cfg.validate().is_err());
+        let cfg: Config = toml::from_str("[import]\nenabled = false").unwrap();
+        cfg.validate().unwrap();
+        assert!(!cfg.import.enabled);
     }
 
     #[test]

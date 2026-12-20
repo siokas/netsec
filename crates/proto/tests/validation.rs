@@ -1013,3 +1013,131 @@ mod external_messages {
         assert_eq!(again, m);
     }
 }
+
+mod import {
+    use netsec_proto::v1::ClientMessage;
+    use serde_json::{Value, json};
+
+    const EID: &str = "0b9f3a52-6c1e-4f0e-9a39-2f4f5d6a7c11";
+
+    fn parse(v: &Value) -> Result<ClientMessage, serde_json::Error> {
+        serde_json::from_str(&v.to_string())
+    }
+
+    fn finding() -> Value {
+        json!({
+            "port": 443, "proto": "tcp", "ref": "nessus-12345",
+            "title": "TLS certificate expired", "severity": "medium",
+            "confidence": "confirmed", "cvss": 5.3,
+            "cves": ["CVE-2021-41773"], "synopsis": "s", "solution": "t"
+        })
+    }
+
+    fn host() -> Value {
+        json!({
+            "ip": "192.168.1.40", "mac": "aa:bb:cc:00:11:22",
+            "names": ["nas.local"],
+            "ports": [{
+                "port": 443, "proto": "tcp", "service": "https",
+                "product": "nginx", "version": "1.24.0",
+                "cpes": ["cpe:/a:nginx:nginx:1.24.0"], "banner": "b",
+                "http_server": "nginx", "http_title": "Welcome"
+            }],
+            "findings": [finding()]
+        })
+    }
+
+    fn batch(hosts: Vec<Value>) -> Value {
+        json!({"type": "import_batch", "id": 1, "import_id": 7, "hosts": hosts})
+    }
+
+    fn check(v: &Value) -> bool {
+        parse(v).is_ok_and(|m| m.validate().is_ok())
+    }
+
+    #[test]
+    fn import_batch_accepts_a_full_host() {
+        assert!(check(&batch(vec![host()])));
+    }
+
+    #[test]
+    fn import_host_refuses_ipv6_address() {
+        let mut h = host();
+        h["ip"] = json!("fe80::1");
+        assert!(!check(&batch(vec![h])));
+    }
+
+    #[test]
+    fn import_finding_refuses_bad_cve_id() {
+        let mut h = host();
+        h["findings"][0]["cves"] = json!(["CVE-21-1"]);
+        assert!(!check(&batch(vec![h])));
+    }
+
+    #[test]
+    fn import_finding_refuses_long_title() {
+        let mut h = host();
+        h["findings"][0]["title"] = json!("a".repeat(257));
+        assert!(!check(&batch(vec![h])));
+        let mut h = host();
+        h["findings"][0]["title"] = json!("a".repeat(256));
+        assert!(check(&batch(vec![h])));
+        // 129 two-byte characters are 258 bytes: over the limit though under 256 characters.
+        let mut h = host();
+        h["findings"][0]["title"] = json!("é".repeat(129));
+        assert!(!check(&batch(vec![h])));
+    }
+
+    #[test]
+    fn import_begin_refuses_bad_hash() {
+        let mk = |h: &str| {
+            json!({"type": "import_begin", "engagement_id": EID, "tool": "nmap",
+                "file_name": "scan.xml", "file_sha256": h, "min_severity": "low"})
+        };
+        assert!(check(&mk(&"a".repeat(64))));
+        assert!(!check(&mk(&"a".repeat(63))));
+        assert!(!check(&mk(&"A".repeat(64))));
+    }
+
+    #[test]
+    fn import_batch_refuses_513_hosts() {
+        let mk = |n: usize| {
+            batch(
+                (0..n)
+                    .map(|_| json!({"ip": "10.0.0.1", "names": [], "ports": [], "findings": []}))
+                    .collect(),
+            )
+        };
+        assert!(check(&mk(512)));
+        assert!(!check(&mk(513)));
+    }
+
+    #[test]
+    fn get_assess_findings_without_paging_parses() {
+        // What an old app sends: no offset, no limit.
+        let m =
+            parse(&json!({"type": "get_assess_findings", "id": 3, "engagement_id": EID})).unwrap();
+        m.validate().unwrap();
+    }
+
+    #[test]
+    fn get_assess_findings_refuses_limit_201() {
+        let mk = |l: u32| json!({"type": "get_assess_findings", "engagement_id": EID, "offset": 0, "limit": l});
+        assert!(check(&mk(200)));
+        assert!(!check(&mk(201)));
+        assert!(!check(&mk(0)));
+    }
+
+    #[test]
+    fn proto_finding_without_cves_is_unchanged() {
+        use netsec_proto::v1::ServerMessage;
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../schema/fixtures/server_findings.json");
+        let on_disk = std::fs::read_to_string(path).unwrap();
+        let m: ServerMessage = serde_json::from_str(&on_disk).unwrap();
+        let mut again = serde_json::to_string_pretty(&m).unwrap();
+        again.push('\n');
+        assert_eq!(again, on_disk);
+        assert!(!on_disk.contains("cves"));
+    }
+}

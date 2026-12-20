@@ -1,0 +1,56 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE nmaprun>
+<!-- Synthetic, hand-written test file. Element and attribute names follow the
+     plan's table; they were not checked against a real Nmap file. -->
+<nmaprun scanner="nmap" args="nmap -sV -oX - 192.0.2.0/24" start="1765820000" startstr="Mon Dec 15 18:13:20 2025" version="7.95" xmloutputversion="1.05">
+<scaninfo type="syn" protocol="tcp" numservices="1000" services="1-1000"/>
+<verbose level="0"/>
+<debugging level="0"/>
+<host starttime="1765820001" endtime="1765820100"><status state="up" reason="arp-response" reason_ttl="0"/>
+<address addr="192.168.1.1" addrtype="ipv4"/>
+<address addr="AA:BB:CC:DD:EE:01" addrtype="mac" vendor="Example Networks"/>
+<hostnames>
+<hostname name="router.lan" type="PTR"/>
+</hostnames>
+<ports><extraports state="closed" count="997">
+<extrareasons reason="reset" count="997" proto="tcp" ports="1-21,23-79,81-442,444-1000"/>
+</extraports>
+<port protocol="tcp" portid="22"><state state="open" reason="syn-ack" reason_ttl="64"/><service name="ssh" product="OpenSSH" version="8.9" extrainfo="protocol 2.0" method="probed" conf="10"><cpe>cpe:/a:openbsd:openssh:8.9</cpe></service></port>
+<port protocol="tcp" portid="80"><state state="closed" reason="reset" reason_ttl="64"/><service name="http" method="table" conf="3"/></port>
+<port protocol="tcp" portid="443"><state state="open" reason="syn-ack" reason_ttl="64"/><service name="http" product="lighttpd" version="1.4.59" tunnel="ssl" method="probed" conf="10"><cpe>cpe:/a:lighttpd:lighttpd:1.4.59</cpe></service><script id="http-server-header" output="lighttpd/1.4.59"><elem>lighttpd/1.4.59</elem></script><script id="http-title" output="Router"><elem key="title">Router</elem></script></port>
+</ports>
+<times srtt="400" rttvar="200" to="100000"/>
+</host>
+<host starttime="1765820001" endtime="1765820200"><status state="up" reason="echo-reply" reason_ttl="128"/>
+<address addr="192.168.1.20" addrtype="ipv4"/>
+<hostnames>
+<hostname name="files.lan" type="PTR"/>
+</hostnames>
+<ports>
+<port protocol="tcp" portid="21"><state state="open" reason="syn-ack" reason_ttl="128"/><service name="ftp" product="Example FTPd" method="probed" conf="10"/><script id="banner" output="220 Example FTP server ready"/></port>
+<port protocol="tcp" portid="445"><state state="open" reason="syn-ack" reason_ttl="128"/><service name="microsoft-ds" method="table" conf="3"/><script id="smb-vuln-example" output="Not vulnerable (synthetic)"><table key="NMAP-1"><elem key="title">Synthetic check that did not apply</elem><elem key="state">NOT VULNERABLE</elem></table></script></port>
+<port protocol="tcp" portid="8443"><state state="open" reason="syn-ack" reason_ttl="128"/><service name="https-alt" method="table" conf="3"/><script id="ssl-example-likely" output="Likely vulnerable (synthetic)"><table key="NMAP-2"><elem key="title">Synthetic TLS weakness</elem><elem key="state">LIKELY VULNERABLE</elem><table key="ids"><elem>CVE:CVE-2014-3566</elem><elem>BID:70574</elem></table></table></script></port>
+</ports>
+<hostscript><script id="smb-vuln-ms17-010" output="VULNERABLE (synthetic)"><table key="CVE-2017-0143">
+<elem key="title">SMBv1 remote code execution (synthetic test text)</elem>
+<elem key="state">VULNERABLE</elem>
+<table key="ids">
+<elem>CVE:CVE-2017-0143</elem>
+</table>
+<table key="description">
+<elem>Synthetic description that is never read.</elem>
+</table>
+<elem key="disclosure">2017-03-14</elem>
+</table>
+</script></hostscript>
+</host>
+<host starttime="1765820001" endtime="1765820002"><status state="down" reason="no-response" reason_ttl="0"/>
+<address addr="192.168.1.30" addrtype="ipv4"/>
+</host>
+<host starttime="1765820001" endtime="1765820050"><status state="up" reason="echo-reply" reason_ttl="64"/>
+<address addr="fe80::1" addrtype="ipv6"/>
+<ports><port protocol="tcp" portid="22"><state state="open" reason="syn-ack" reason_ttl="64"/><service name="ssh" method="table" conf="3"/></port></ports>
+</host>
+<runstats><finished time="1765820300" timestr="Mon Dec 15 18:18:20 2025" summary="Synthetic" elapsed="300.00" exit="success"/><hosts up="3" down="1" total="4"/>
+</runstats>
+</nmaprun>

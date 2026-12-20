@@ -77,6 +77,13 @@ pub enum ExternalTarget<'a> {
     Address(Ipv4Addr),
 }
 
+/// Whether an imported host belongs to the engagement: a private range of its
+/// scope contains the address, or it is one of the listed public addresses.
+/// The engagement's state and window are not looked at.
+pub fn import_in_scope(eng: &Engagement, ip: Ipv4Addr) -> bool {
+    eng.scope.iter().any(|n| n.contains(ip)) || eng.public_addresses.contains(&ip)
+}
+
 /// Decides whether an external lookup may run. Needs an active engagement,
 /// `started_ms` inside its window (bounds inclusive) and the target on its
 /// `domains` or `public_addresses` list, exactly (a subdomain is not on it).
@@ -125,6 +132,18 @@ mod tests {
             domains: vec![],
             public_addresses: vec![],
         }
+    }
+
+    #[test]
+    fn import_in_scope_private_range_and_listed_public_address() {
+        let mut e = eng();
+        e.scope = vec!["10.0.0.0/24".parse().unwrap()];
+        e.public_addresses = vec![Ipv4Addr::new(203, 0, 113, 7)];
+        let ip = |s: &str| s.parse::<Ipv4Addr>().unwrap();
+        assert!(import_in_scope(&e, ip("10.0.0.9")));
+        assert!(import_in_scope(&e, ip("203.0.113.7")));
+        assert!(!import_in_scope(&e, ip("10.0.1.9")));
+        assert!(!import_in_scope(&e, ip("203.0.113.8")));
     }
 
     fn net() -> NetworkContext {

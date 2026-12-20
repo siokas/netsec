@@ -690,6 +690,9 @@ pub struct ProtoFinding {
     /// Where the finding came from (check ids, `nvd`, `kev`, ...).
     #[serde(default)]
     pub sources: Vec<String>,
+    /// CVE ids the finding names (imported results); empty for device checks.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cves: Vec<String>,
 }
 
 impl ProtoFinding {
@@ -859,6 +862,9 @@ pub struct AssessFindings {
     pub id: Option<u64>,
     pub engagement_id: String,
     pub items: Vec<ProtoFinding>,
+    /// Number of findings the engagement has; present when the request paged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total: Option<u32>,
 }
 
 /// State of the local CVE database. Never carries the NVD API key.
@@ -1309,4 +1315,238 @@ impl std::fmt::Debug for HeaderValue {
             .field("value", &"<redacted>")
             .finish()
     }
+}
+
+// ---------------------------------------------------------------- import
+
+/// Where an imported result came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportTool {
+    Nmap,
+    Nessus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportProto {
+    Tcp,
+    Udp,
+}
+
+/// `get_assess_findings`: the findings of one engagement, optionally one page.
+/// Without `offset` and `limit` the reply is the whole list, as before.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GetAssessFindings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub engagement_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offset: Option<u32>,
+    /// 1..=200.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+}
+
+/// Opens an import session for one file. Replies `import_session`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ImportBegin {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub engagement_id: String,
+    pub tool: ImportTool,
+    pub file_name: String,
+    /// SHA-256 of the file, 64 lower-case hex characters.
+    pub file_sha256: String,
+    pub min_severity: Severity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scanner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_started_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_ended_ms: Option<i64>,
+}
+
+/// One batch of hosts of an open session (at most 512).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ImportBatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub import_id: u64,
+    pub hosts: Vec<ImportHost>,
+}
+
+/// Ends the batches. Replies `import_preview`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ImportFinish {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub import_id: u64,
+    /// Hosts the app skipped because they have no IPv4 address.
+    pub hosts_ipv6: u32,
+    /// What the full pass over the file found; each one that is present replaces the value
+    /// from `import_begin` (which only knew the file's header).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scanner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_started_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_ended_ms: Option<i64>,
+}
+
+/// `import_commit` and `import_cancel`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ImportRef {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub import_id: u64,
+}
+
+/// `remove_import`: forgets everything one tool imported into an engagement.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ImportToolRef {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub engagement_id: String,
+    pub tool: ImportTool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ImportHost {
+    /// Dotted IPv4 address.
+    pub ip: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac: Option<String>,
+    #[serde(default)]
+    pub names: Vec<String>,
+    #[serde(default)]
+    pub ports: Vec<ImportPort>,
+    #[serde(default)]
+    pub findings: Vec<ImportFinding>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ImportPort {
+    pub port: u16,
+    pub proto: ImportProto,
+    pub service: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub product: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub cpes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub banner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_server: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_title: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ImportFinding {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proto: Option<ImportProto>,
+    /// The tool's own id for the finding (a plugin id, a script name), `a-z 0-9 -`.
+    #[serde(rename = "ref")]
+    pub reference: String,
+    pub title: String,
+    pub severity: Severity,
+    pub confidence: Confidence,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cvss: Option<f32>,
+    #[serde(default)]
+    pub cves: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub synopsis: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub solution: Option<String>,
+}
+
+/// What an import kept and what it left out.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ImportCounts {
+    pub hosts_kept: u32,
+    pub hosts_out_of_scope: u32,
+    pub hosts_ipv6: u32,
+    pub ports: u32,
+    pub findings_kept: u32,
+    pub findings_below_min: u32,
+}
+
+/// Reply to `import_begin`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ImportSession {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub import_id: u64,
+}
+
+/// Reply to `import_finish`: what a commit would store.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ImportPreview {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub import_id: u64,
+    pub counts: ImportCounts,
+    /// Kept findings per severity: info, low, medium, high, critical.
+    pub by_severity: [u32; 5],
+    /// At most 20 dropped addresses, for the screen only.
+    pub dropped_sample: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+/// Reply to `import_commit`, `rematch_imports` and `remove_import`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ImportResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub engagement_id: String,
+    pub counts: ImportCounts,
+    pub added: u32,
+    pub updated: u32,
+    pub resolved: u32,
+    pub removed: u32,
+    /// What the user should know about this result (at most 8, each at most 256 bytes),
+    /// e.g. that known-vulnerability matching was skipped.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// One stored import, as the list shows it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ImportRecordInfo {
+    pub tool: ImportTool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scanner: Option<String>,
+    pub file_name: String,
+    pub file_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_started_ms: Option<i64>,
+    pub imported_ms: i64,
+    pub min_severity: Severity,
+    pub counts: ImportCounts,
+}
+
+/// Reply to `get_imports`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Imports {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub engagement_id: String,
+    pub records: Vec<ImportRecordInfo>,
+    pub nmap_hosts: u32,
+    pub nessus_hosts: u32,
 }
