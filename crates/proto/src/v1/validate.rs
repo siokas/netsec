@@ -340,8 +340,11 @@ fn plain(field: &'static str, v: &str, max: usize) -> Result<(), ValidationError
 
 fn import_begin(b: &ImportBegin) -> Result<(), ValidationError> {
     engagement_id(&b.engagement_id)?;
-    text("file_name", &b.file_name, 128)?;
-    plain("file_name", &b.file_name, 128)?;
+    // One check: 1..=128 bytes, not blank, no control or format characters.
+    let f = &b.file_name;
+    if f.trim().is_empty() || f.len() > 128 || !printable(f) || f.chars().any(is_format_char) {
+        return Err(err("file_name", "must be 1..=128 bytes of printable text"));
+    }
     if b.file_sha256.len() != 64
         || !b
             .file_sha256
@@ -619,7 +622,7 @@ fn valid_network_key(k: &str) -> Result<(), ValidationError> {
 
 /// Unicode format characters (general category Cf): bidi overrides,
 /// zero-width characters and the like, which can disguise a name.
-fn is_format_char(c: char) -> bool {
+pub fn is_format_char(c: char) -> bool {
     matches!(
         u32::from(c),
         0x00AD

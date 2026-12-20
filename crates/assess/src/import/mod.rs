@@ -23,6 +23,10 @@ pub const MAX_STAGED_HOSTS: usize = 4096;
 pub const MAX_STAGED_FINDINGS: usize = 5000;
 pub const MAX_STAGED_PORTS: usize = 65_536;
 pub const MAX_RECORDS: usize = 20;
+/// Open ports stored for one tool in one engagement, across all its commits.
+pub const MAX_STORED_PORTS: usize = 262_144;
+/// Hosts stored for one tool in one engagement, across all its commits.
+pub const MAX_STORED_HOSTS: usize = 4096;
 pub const MAX_HOST_PORTS: usize = 1024;
 pub const MAX_HOST_FINDINGS: usize = 2000;
 pub const MAX_NAMES: usize = 8;
@@ -46,6 +50,24 @@ pub fn printable(s: &str, max: usize) -> String {
         .filter(|c| (' '..='~').contains(c))
         .take(max)
         .collect()
+}
+
+/// A file name as a label: every character that is not a control, format or line/paragraph
+/// separator character is kept (so Unicode names survive), cut on a character boundary to at
+/// most `max` bytes.
+pub fn printable_label(s: &str, max: usize) -> String {
+    let mut out = String::new();
+    for c in s.chars().filter(|c| {
+        !c.is_control()
+            && !netsec_proto::v1::is_format_char(*c)
+            && !matches!(c, '\u{2028}' | '\u{2029}')
+    }) {
+        if out.len() + c.len_utf8() > max {
+            break;
+        }
+        out.push(c);
+    }
+    out
 }
 
 fn printable_opt(s: &Option<String>, max: usize) -> Option<String> {
@@ -187,19 +209,22 @@ pub struct ImportedFinding {
 }
 
 impl ImportedFinding {
-    pub fn sanitised(f: &netsec_proto::v1::ImportFinding) -> Self {
+    /// From a protocol finding of `tool`'s file. The confidence is the tool's: a Nessus item
+    /// is always `likely`; an Nmap script result is `likely` or `potential` (anything else
+    /// becomes `likely`). The client never makes a finding `confirmed`.
+    pub fn sanitised(tool: Tool, f: &netsec_proto::v1::ImportFinding) -> Self {
         use netsec_proto::v1::Confidence as C;
+        let confidence = match (tool, f.confidence) {
+            (Tool::Nmap, C::Potential) => Confidence::Potential,
+            _ => Confidence::Likely,
+        };
         Self {
             port: f.port,
             proto: f.proto.map(Proto::from),
             reference: printable(&f.reference, MAX_REF),
             title: printable(&f.title, MAX_TITLE),
             severity: f.severity,
-            confidence: match f.confidence {
-                C::Potential => Confidence::Potential,
-                C::Likely => Confidence::Likely,
-                C::Confirmed => Confidence::Confirmed,
-            },
+            confidence,
             cvss: f.cvss,
             cves: f
                 .cves
@@ -225,6 +250,13 @@ pub struct ImportedHost {
     /// Staged only, never stored.
     #[serde(skip)]
     pub findings: Vec<ImportedFinding>,
+    /// The file this stored host came from (set when stored). Absent in an `imports.json`
+    /// written before it was kept: the newest record of the tool stands in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<FileLabel>,
+    /// The minimum severity of the import this stored host came from; absent as `label`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_severity: Option<Severity>,
 }
 
 impl ImportedHost {
@@ -295,7 +327,9 @@ impl EngagementImports {
     }
 
     /// Replaces the tool's entry for each host in `hosts`, keeps its other hosts,
-    /// drops ports for Nessus, pushes `record` and keeps the newest MAX_RECORDS.
+    /// drops ports for Nessus, labels each host with `record`'s file and minimum, pushes
+    /// `record` and keeps at most MAX_RECORDS: the oldest record that is not the newest of
+    /// its tool goes first, so a tool with stored hosts always keeps its newest record.
     /// Staged findings are never kept.
     pub fn absorb(&mut self, t: Tool, hosts: &[ImportedHost], record: ImportRecord) {
         let stored = self.hosts_mut(t);
@@ -305,16 +339,56 @@ impl EngagementImports {
             if t == Tool::Nessus {
                 h.ports.clear();
             }
+            h.label = Some(record.label.clone());
+            h.min_severity = Some(record.min_severity);
             match stored.iter_mut().find(|x| x.ip == h.ip) {
                 Some(x) => *x = h,
                 None => stored.push(h),
             }
         }
         self.records.push(record);
-        if self.records.len() > MAX_RECORDS {
-            let extra = self.records.len() - MAX_RECORDS;
-            self.records.drain(..extra);
+        while self.records.len() > MAX_RECORDS {
+            let older = self.records.iter().enumerate().position(|(i, r)| {
+                self.records
+                    .iter()
+                    .skip(i + 1)
+                    .any(|later| later.label.tool == r.label.tool)
+            });
+            match older {
+                Some(i) => {
+                    self.records.remove(i);
+                }
+                None => break,
+            }
         }
+    }
+
+    /// The newest record of `t`, if any.
+    pub fn newest(&self, t: Tool) -> Option<&ImportRecord> {
+        self.records
+            .iter()
+            .filter(|r| r.label.tool == t)
+            .max_by_key(|r| r.imported_ms)
+    }
+
+    /// Stored hosts and open ports of `t` once `incoming` is absorbed: a host already stored
+    /// is replaced (its ports with it), a new one is added. Nessus stores no ports.
+    pub fn stored_after<'a>(
+        &self,
+        t: Tool,
+        incoming: impl IntoIterator<Item = &'a ImportedHost>,
+    ) -> (usize, usize) {
+        let mut ports: std::collections::HashMap<Ipv4Addr, usize> = self
+            .hosts(t)
+            .iter()
+            .map(|h| (h.ip, h.ports.len()))
+            .collect();
+        for h in incoming {
+            let n = if t == Tool::Nessus { 0 } else { h.ports.len() };
+            ports.insert(h.ip, n);
+        }
+        let total = ports.values().fold(0usize, |a, n| a.saturating_add(*n));
+        (ports.len(), total)
     }
 
     /// Forgets the tool's hosts and records.
@@ -430,6 +504,8 @@ mod tests {
                 synopsis: None,
                 solution: None,
             }],
+            label: None,
+            min_severity: None,
         }
     }
 
@@ -477,6 +553,13 @@ mod tests {
             );
         }
         assert!(e.hosts(Tool::Nessus)[0].ports.is_empty());
+        assert_eq!(
+            e.hosts(Tool::Nessus)[0]
+                .label
+                .as_ref()
+                .map(|l| l.file_name.as_str()),
+            Some("f24")
+        );
         assert_eq!(e.records.len(), MAX_RECORDS);
         assert_eq!(e.records[0].imported_ms, 5);
         e.remove_tool(Tool::Nessus);
@@ -550,10 +633,88 @@ mod tests {
             synopsis: Some("s".repeat(5000)),
             solution: Some(String::new()),
         };
-        let g = ImportedFinding::sanitised(&f);
+        let g = ImportedFinding::sanitised(Tool::Nessus, &f);
         assert_eq!(g.title.len(), MAX_TITLE);
         assert_eq!(g.cves.len(), MAX_CVES);
         assert_eq!(g.synopsis.unwrap().len(), MAX_TEXT);
         assert_eq!(g.solution, None);
+    }
+
+    #[test]
+    fn eviction_keeps_the_newest_record_of_each_tool() {
+        let mut e = EngagementImports::default();
+        e.absorb(Tool::Nmap, &[host("10.0.0.1", "aa")], record(Tool::Nmap, 0));
+        for n in 1..=25 {
+            e.absorb(
+                Tool::Nessus,
+                &[host("10.0.0.2", "bb")],
+                record(Tool::Nessus, n),
+            );
+        }
+        assert_eq!(e.records.len(), MAX_RECORDS);
+        assert_eq!(e.newest(Tool::Nmap).map(|r| r.imported_ms), Some(0));
+        assert_eq!(e.newest(Tool::Nessus).map(|r| r.imported_ms), Some(25));
+        // The oldest Nessus records went.
+        assert_eq!(e.records.get(1).map(|r| r.imported_ms), Some(7));
+        // A newer Nmap record makes the old one evictable.
+        e.absorb(
+            Tool::Nmap,
+            &[host("10.0.0.1", "aa")],
+            record(Tool::Nmap, 26),
+        );
+        assert_eq!(e.records.len(), MAX_RECORDS);
+        assert!(e.records.iter().all(|r| r.imported_ms != 0));
+        assert_eq!(e.newest(Tool::Nmap).map(|r| r.imported_ms), Some(26));
+    }
+
+    #[test]
+    fn stored_after_counts_replaced_and_new_hosts() {
+        let mut e = EngagementImports::default();
+        let with_ports = |ip: &str, n: u16| {
+            let mut h = host(ip, "aa");
+            h.ports = (0..n)
+                .map(|p| ImportedPort {
+                    port: p,
+                    ..h.ports[0].clone()
+                })
+                .collect();
+            h
+        };
+        e.absorb(
+            Tool::Nmap,
+            &[with_ports("10.0.0.1", 3), with_ports("10.0.0.2", 4)],
+            record(Tool::Nmap, 1),
+        );
+        assert_eq!(e.stored_after(Tool::Nmap, &[]), (2, 7));
+        // 10.0.0.2 is replaced (4 → 1 port), 10.0.0.3 is new.
+        let incoming = [with_ports("10.0.0.2", 1), with_ports("10.0.0.3", 5)];
+        assert_eq!(e.stored_after(Tool::Nmap, &incoming), (3, 9));
+        // Nessus stores no ports.
+        assert_eq!(e.stored_after(Tool::Nessus, &incoming), (2, 0));
+    }
+
+    #[test]
+    fn printable_label_keeps_unicode_and_cuts_on_a_character() {
+        assert_eq!(
+            printable_label("σάρωση-πελάτη.xml", MAX_FILE_NAME),
+            "σάρωση-πελάτη.xml"
+        );
+        assert_eq!(
+            printable_label("a\u{1b}[31m\u{202e}b\u{200b}\n\u{2028}.xml", 64),
+            "a[31mb.xml"
+        );
+        // 2-byte characters: 128 bytes hold 64 of them; an odd limit does not split one.
+        let long = "α".repeat(100);
+        assert_eq!(printable_label(&long, 128).chars().count(), 64);
+        assert_eq!(printable_label(&long, 127).len(), 126);
+    }
+
+    #[test]
+    fn host_stored_without_a_label_still_loads() {
+        let old = r#"{"imports":[{"engagement_id":"e1","records":[],
+            "nmap_hosts":[{"ip":"10.0.0.5","ports":[]}]}]}"#;
+        let s: ImportStore = serde_json::from_str(old).unwrap();
+        let h = &s.get("e1").unwrap().nmap_hosts[0];
+        assert_eq!((h.label.as_ref(), h.min_severity), (None, None));
     }
 }

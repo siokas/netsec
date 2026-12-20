@@ -783,6 +783,20 @@ fn imported_results_table_lists_the_file() {
 }
 
 #[test]
+fn greek_file_name_is_shown_as_is() {
+    let name = "σάρωση-πελάτη<1>.nessus";
+    let mut s = imported("A", Tool::Nessus, false);
+    s.finding.evidence = format!("Reported by Nessus plugin 1 ({name}, scanned 2026-12-01).");
+    s.parts[0].finding = s.finding.clone();
+    let h = render_imp(&asm(vec![s]), Some(&imports(name, None)));
+    let auth = sect(&h, "Authorisation").unwrap();
+    assert!(auth.contains("σάρωση-πελάτη&lt;1&gt;.nessus"), "{auth}");
+    let other = sect(&h, "Reported by other tools").unwrap();
+    assert!(other.contains("σάρωση-πελάτη&lt;1&gt;.nessus"));
+    assert!(!h.contains("<1>"));
+}
+
+#[test]
 fn imported_finding_text_is_escaped() {
     let mut s = imported("<script>alert(1)</script>", Tool::Nessus, false);
     s.finding.evidence = "<img src=x>".into();

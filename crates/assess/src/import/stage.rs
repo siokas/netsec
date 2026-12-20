@@ -7,7 +7,7 @@ use netsec_proto::v1::{ImportHost, Severity};
 
 use super::{
     Counts, FileLabel, ImportedFinding, ImportedHost, ImportedPort, MAX_CPES, MAX_HOST_FINDINGS,
-    MAX_HOST_PORTS, MAX_NAMES, MAX_STAGED_FINDINGS, MAX_STAGED_HOSTS, MAX_STAGED_PORTS,
+    MAX_HOST_PORTS, MAX_NAMES, MAX_STAGED_FINDINGS, MAX_STAGED_HOSTS, MAX_STAGED_PORTS, Tool,
 };
 use crate::engagement::Engagement;
 use crate::gate::import_in_scope;
@@ -62,7 +62,7 @@ impl Staging {
         }
     }
 
-    /// Keeps in-scope hosts and findings at or above the minimum; a host seen twice is merged
+    /// Keeps in-scope hosts and (Nessus) findings at or above the minimum; a host seen twice is merged
     /// (ports and findings appended up to the per-host caps).
     pub fn push(&mut self, eng: &Engagement, hosts: Vec<ImportHost>) -> Result<(), StageError> {
         for h in hosts {
@@ -89,6 +89,8 @@ impl Staging {
                         names: Vec::new(),
                         ports: Vec::new(),
                         findings: Vec::new(),
+                        label: None,
+                        min_severity: None,
                     });
                     self.hosts.len() - 1
                 }
@@ -126,8 +128,11 @@ impl Staging {
                 host.ports.push(p);
                 self.kept_ports += 1;
             }
+            let tool = self.label.tool;
             for f in &h.findings {
-                if f.severity < self.min_severity {
+                // An Nmap script result's severity is only known once the CVE store was read
+                // (known-exploited makes it High), so the minimum is applied at commit.
+                if tool == Tool::Nessus && f.severity < self.min_severity {
                     self.below_min = self.below_min.saturating_add(1);
                     continue;
                 }
@@ -137,7 +142,7 @@ impl Staging {
                 if self.kept_findings >= MAX_STAGED_FINDINGS {
                     return Err(StageError::TooManyFindings);
                 }
-                host.findings.push(ImportedFinding::sanitised(f));
+                host.findings.push(ImportedFinding::sanitised(tool, f));
                 self.kept_findings += 1;
             }
         }
@@ -213,7 +218,6 @@ fn counts_of(hosts: &[ImportedHost], out_of_scope: u32, below_min: u32, ipv6: u3
 mod tests {
     use super::*;
     use crate::engagement::EngagementState;
-    use crate::import::Tool;
     use netsec_proto::v1::{Confidence, ImportFinding, ImportPort, ImportProto};
 
     fn ip(s: &str) -> Ipv4Addr {
@@ -238,10 +242,14 @@ mod tests {
     }
 
     fn staging(min: Severity) -> Staging {
+        staging_of(Tool::Nessus, min)
+    }
+
+    fn staging_of(tool: Tool, min: Severity) -> Staging {
         Staging::new(
             "e1",
             FileLabel {
-                tool: Tool::Nessus,
+                tool,
                 file_name: "f.nessus".into(),
                 file_sha256: "0".repeat(64),
                 scanner: None,
@@ -472,5 +480,55 @@ mod tests {
         )
         .unwrap();
         assert_eq!(s.dropped_sample(), ["172.16.0.1"]);
+    }
+
+    #[test]
+    fn nmap_findings_are_not_filtered_at_staging() {
+        let e = eng();
+        let mut s = staging_of(Tool::Nmap, Severity::High);
+        s.push(
+            &e,
+            vec![host("10.0.0.5", vec![finding(Severity::Medium, "m")])],
+        )
+        .unwrap();
+        assert_eq!(s.counts().findings_kept, 1);
+        assert_eq!(s.counts().findings_below_min, 0);
+    }
+
+    #[test]
+    fn confidence_is_the_tools() {
+        use crate::cvedb::r#match::Confidence as Stored;
+        let e = eng();
+        let with = |c: Confidence| {
+            let mut f = finding(Severity::High, "x");
+            f.confidence = c;
+            f
+        };
+        let all = || {
+            vec![host(
+                "10.0.0.5",
+                vec![
+                    with(Confidence::Confirmed),
+                    with(Confidence::Likely),
+                    with(Confidence::Potential),
+                ],
+            )]
+        };
+        let mut ne = staging_of(Tool::Nessus, Severity::Info);
+        ne.push(&e, all()).unwrap();
+        let got: Vec<_> = ne.hosts()[0]
+            .findings
+            .iter()
+            .map(|f| f.confidence)
+            .collect();
+        assert_eq!(got, [Stored::Likely, Stored::Likely, Stored::Likely]);
+        let mut nm = staging_of(Tool::Nmap, Severity::Info);
+        nm.push(&e, all()).unwrap();
+        let got: Vec<_> = nm.hosts()[0]
+            .findings
+            .iter()
+            .map(|f| f.confidence)
+            .collect();
+        assert_eq!(got, [Stored::Likely, Stored::Likely, Stored::Potential]);
     }
 }

@@ -3802,7 +3802,7 @@
       ]
     },
     "ImportResult": {
-      "description": "Reply to `import_commit` and `remove_import`.",
+      "description": "Reply to `import_commit`, `rematch_imports` and `remove_import`.",
       "type": "object",
       "properties": {
         "added": {
@@ -3887,7 +3887,7 @@
       ]
     },
     "Imports": {
-      "description": "Reply to `get_imports` and `rematch_imports`.",
+      "description": "Reply to `get_imports`.",
       "type": "object",
       "properties": {
         "engagement_id": {
@@ -5860,7 +5860,7 @@
           ]
         },
         {
-          "description": "Reply to `import_commit` and `remove_import`.",
+          "description": "Reply to `import_commit`, `rematch_imports` and `remove_import`.",
           "type": "object",
           "properties": {
             "type": {
@@ -5874,7 +5874,7 @@
           ]
         },
         {
-          "description": "Reply to `get_imports` and `rematch_imports`.",
+          "description": "Reply to `get_imports`.",
           "type": "object",
           "properties": {
             "type": {

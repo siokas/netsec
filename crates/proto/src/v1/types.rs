@@ -1508,7 +1508,7 @@ pub struct ImportPreview {
     pub warnings: Vec<String>,
 }
 
-/// Reply to `import_commit` and `remove_import`.
+/// Reply to `import_commit`, `rematch_imports` and `remove_import`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ImportResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1540,7 +1540,7 @@ pub struct ImportRecordInfo {
     pub counts: ImportCounts,
 }
 
-/// Reply to `get_imports` and `rematch_imports`.
+/// Reply to `get_imports`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Imports {
     #[serde(default, skip_serializing_if = "Option::is_none")]

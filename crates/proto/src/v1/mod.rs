@@ -12,7 +12,7 @@ mod types;
 mod validate;
 
 pub use types::*;
-pub use validate::{ValidationError, limits};
+pub use validate::{ValidationError, is_format_char, limits};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -339,9 +339,9 @@ pub enum ServerMessage {
     ImportSession(ImportSession),
     /// Reply to `import_finish`.
     ImportPreview(ImportPreview),
-    /// Reply to `import_commit` and `remove_import`.
+    /// Reply to `import_commit`, `rematch_imports` and `remove_import`.
     ImportResult(ImportResult),
-    /// Reply to `get_imports` and `rematch_imports`.
+    /// Reply to `get_imports`.
     Imports(Imports),
 }
 

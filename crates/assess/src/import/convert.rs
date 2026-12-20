@@ -334,6 +334,8 @@ mod tests {
             names: vec![],
             ports: vec![],
             findings: vec![],
+            label: None,
+            min_severity: None,
         }
     }
 
