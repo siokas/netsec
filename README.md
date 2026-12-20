@@ -4,7 +4,7 @@ A network security monitor for your own Mac. A Rust daemon running as root captu
 
 It needs no paid Apple Developer account: no Network Extension, no Endpoint Security, no special entitlements. Everything is signed ad hoc (`codesign -s -`).
 
-**Status: Phase 6 and Phase 5 are built.**
+**Status: Phase 7, Phase 6 and Phase 5 are built.**
 - Phase 1: live flows with process attribution, TLS SNI/ALPN, DNS-based names, and per-app traffic.
 - Phase 2: alerts, network scan detection, JA4 TLS fingerprints, rules that alert on or block traffic, and blocking through a pf anchor.
 - Phase 3: Devices. On demand, it finds the devices on your private Wi-Fi or Ethernet network, scans their ports and inspects the services it finds, read-only. It remembers devices and alerts on changes.
@@ -15,6 +15,8 @@ It needs no paid Apple Developer account: no Network Extension, no Endpoint Secu
 
 - Phase 6: Assessment. It matches the services found by a Devices scan against a local CVE database, flags devices that are likely exposed to default credentials, optionally confirms a suspected CVE with a safe active check, and produces a BACKLOG-branded report for the client. Every active step is held inside an engagement (scope, time window, authorisation). See [Assessment](#assessment).
 - Imported results (part of Assessment): you can import an Nmap XML file or a Nessus `.nessus` file into an engagement. The hosts inside its scope and their findings are stored, matched against the CVE database where that applies, and shown and reported with netsec's own findings, marked with their source. See [Imported results](#imported-results).
+
+- Phase 7: NIS2 readiness. For each engagement it records where the client stands against the ten measures of Article 21(2) of the NIS2 Directive. Eight technical controls are filled in from results netsec already holds, the other 36 are answered by the consultant, and a BACKLOG-branded readiness report lists the gaps. It does not make a client compliant and certifies nothing. See [NIS2 readiness](#nis2-readiness).
 
 Threat intel: on request, it downloads public abuse.ch lists (Feodo Tracker, and with your own Auth-Key URLhaus and ThreatFox) and alerts when this Mac connects to or looks up a listed address or host. See [Threat intelligence](#threat-intelligence).
 - Passive fingerprinting. It adds the maker, operating system evidence and names to devices a scan has found, from traffic it already hears, without sending anything. See [Passive fingerprinting](#passive-fingerprinting).
@@ -364,6 +366,37 @@ Imported findings list `import.nessus` or `import.nmap` in `sources`, and not th
 - How long a commit takes for the largest allowed import (4,096 hosts) was not measured. It runs inside the daemon's assessment actor.
 - Whether the licence terms of the scanner vendors allow their plugin texts (titles, synopsis, solution) to be reproduced in a report delivered to a client was not checked. The person using the import has to confirm it.
 
+### NIS2 readiness
+
+NIS2 is Directive (EU) 2022/2555. Article 21(2) lists ten cybersecurity risk-management measures. The NIS2 page (sidebar, under Protect) records, per engagement, how the client stands against them, and **Export NIS2 Report…** produces the readiness report.
+
+**What it does not claim.** netsec does not make a client NIS2 compliant and certifies nothing. Most NIS2 obligations are organisational (governance, policies, training, supplier contracts), and the client's management body stays accountable (Article 20). The report says it is a readiness assessment against Article 21(2), not a certification. The control catalogue is a **draft (version 2026.1)** that has not had legal review; the page shows a draft banner and the report prints the draft marker. The wording has not been checked against Commission Implementing Regulation (EU) 2024/2690 or the Greek transposition law.
+
+**The catalogue.** It is data, not code: 10 measures and 44 controls, 8 automatic and 36 manual. Manual controls (policies, incident handling, backups, supplier review, training, and so on) are answered in the inspector with a status (met, partly met, not met, not applicable), a note (up to 2000 characters), an owner (up to 120), and a target date (`YYYY-MM-DD`).
+
+**Automatic controls.** Each reads only what netsec already stored for the engagement; nothing is sent to client hosts, so the page works on an engagement in any state. A control with no data is **not assessed**, never met.
+
+| Control | Reads | Result |
+|---|---|---|
+| `i.assets` Asset inventory | The newest Devices scan of the engagement's networks | Met when it is at most 90 days old, otherwise partly met |
+| `e.kev` Known exploited vulnerabilities | Open assessment findings flagged in the CISA KEV list | Any open: not met |
+| `e.high` Critical and high vulnerabilities | Open assessment findings | Any High or Critical: not met; any open Low or Medium: partly met |
+| `i.default_creds` Default and weak credentials | Open `cred.exposure` findings | Any open: not met |
+| `j.insecure_protocols` Insecure protocols | Open device risks `telnet.open`, `smb.v1`, `smb.signing_not_required`, `rdp.no_nla`, `redis.no_auth` | Any open: not met. When a network's device risks could not be read in full, or its device list was capped at 1024, a clean result is not assessed instead of met |
+| `j.email_spoofing` Email spoofing protection | Open `ext.spf`, `ext.dmarc` and `ext.dkim` findings of the last finished external run | High or above: not met; lower: partly met. No domains in scope: not assessed |
+| `h.certificates` Certificates | Open `ext.ct` findings | Any open: partly met. No domains in scope: not assessed |
+| `e.public_exposure` Public exposure | Open `ext.exposure` findings | High or above: not met; lower: partly met. No public addresses in scope: not assessed |
+
+For the three vulnerability and credential rules, a clean result is met when the assessment is at most 30 days old, otherwise partly met; with no assessment run it is not assessed. Imported Nmap and Nessus findings count and are marked "imported, not verified by netsec" in the evidence. Each result lists its evidence lines with source and date. The consultant can override an automatic control with a status and a reason (up to 500 characters; required); clearing the answer returns it to the computed status.
+
+**The report.** One HTML page, English only (`<html lang="en">`), saved from the app as `BACKLOG-NIS2-Readiness-<client>-<date>.html` or `.pdf`. It holds the "not a certification" statement, the draft marker, the status per measure, the gap register (every control not met, partly met or not yet answered), the detail per measure and the evidence sources. It must fit one frame (1 MiB); the reply is `unavailable` otherwise. The protocol is in [docs/PROTOCOL.md](docs/PROTOCOL.md#nis2-readiness-still-protocol-1).
+
+**Where answers are stored.** In `/usr/local/etc/netsec/nis2.json` (root, 0600, written atomically), per engagement. Answers are never written to the logs or the audit log. If the file is damaged, NIS2 requests are refused with a message saying so and the file is never overwritten; move it aside to start again. An answer for a control id the catalogue does not have is refused; stored answers for ids a later catalogue drops are kept and not shown. There is no engagement deletion yet, so answers stay with the engagement id.
+
+**Configuration.** In `[nis2]` of `netsecd.toml`: `enabled` (default `true`) and `path` (default `/usr/local/etc/netsec/nis2.json`). `--no-assess`, replay mode and `enabled = false` make NIS2 requests return `unavailable`.
+
+**Removal.** `make uninstall` removes `nis2.json` with the configuration directory, `make verify-removed` checks it by name, and `make status` says whether answers exist.
+
 ## TLS inspection
 
 The TLS Inspection page shows the HTTPS requests and responses of apps you select. It is off until you create a local CA, trust it yourself and select at least one app. It is watch-only: nothing is modified, blocked or injected.
@@ -511,6 +544,7 @@ make status
 | Created by the daemon when you run an assessment: findings per engagement (root, 0600) | `/usr/local/etc/netsec/assessments.json` |
 | Created by the daemon when you import Nmap or Nessus results: the imported hosts and import records per engagement (root, 0600). The imported findings are in `assessments.json` | `/usr/local/etc/netsec/imports.json` |
 | Created by the daemon when you run external checks: the last external result per engagement (root, 0600) | `/usr/local/etc/netsec/external.json` |
+| Created by the daemon when you save a NIS2 answer: the answers per engagement (root, 0600) | `/usr/local/etc/netsec/nis2.json` |
 | Created by the daemon when you update the threat-intel lists: the lists (root, 0600) | `/usr/local/etc/netsec/intel.json` |
 | Created by the daemon when you update the CVE database: the CVE store (root, 0600), with SQLite's `cve.db-wal` and `cve.db-shm` beside it while it is open | `/usr/local/etc/netsec/cve.db` |
 | Created by `install`: directory for the resolver marker and the assessment audit log (root:wheel, 0755). The daemon writes `resolver.marker` there while the resolver is on, and `assess-audit.log` (root, 0600) when an active check runs | `/usr/local/var/netsec/` |
@@ -555,9 +589,9 @@ make verify-removed
 1. Stops the daemon (`launchctl bootout system/com.netsec.daemon`). A daemon that stops normally removes its pf rules and releases its pf token itself.
 2. Flushes the pf anchor `com.apple/netsec`.
 3. Releases a leftover pf token from `/var/run/netsecd.pftoken`, if one exists (`pfctl -X <token>`, only when the file holds a plain number).
-4. Deletes every path in the install table above, including the configuration, your rules, the device inventory, the resolver choice, the engagements, findings, imported results, external results, CVE database and threat-intel lists, `/usr/local/var/netsec` (with the audit log) and the logs. The DNS override itself needs no cleanup: it exists only in the memory of the running daemon's configd session.
+4. Deletes every path in the install table above, including the configuration, your rules, the device inventory, the resolver choice, the engagements, findings, imported results, external results, NIS2 answers, CVE database and threat-intel lists, `/usr/local/var/netsec` (with the audit log) and the logs. The DNS override itself needs no cleanup: it exists only in the memory of the running daemon's configd session.
 
-`verify-removed` checks each one (including `cve.db`, `intel.json`, `external.json`, `imports.json` and `assess-audit.log` by name), checks that netsec's own DNS entry `State:/Network/Service/netsec/DNS` is gone (a failed `scutil` read counts as a failure, not as clean), and prints `netsec is fully removed.` when nothing is left.
+`verify-removed` checks each one (including `cve.db`, `intel.json`, `external.json`, `imports.json`, `nis2.json` and `assess-audit.log` by name), checks that netsec's own DNS entry `State:/Network/Service/netsec/DNS` is gone (a failed `scutil` read counts as a failure, not as clean), and prints `netsec is fully removed.` when nothing is left.
 
 To check by hand:
 
@@ -570,6 +604,7 @@ ls /usr/local/libexec/netsecd /usr/local/etc/netsec /var/log/netsec \
 ls /usr/local/var/netsec                         # "No such file or directory"
 ls /usr/local/etc/netsec/cve.db /usr/local/etc/netsec/intel.json \
    /usr/local/etc/netsec/external.json /usr/local/etc/netsec/imports.json \
+   /usr/local/etc/netsec/nis2.json \
    /usr/local/var/netsec/assess-audit.log         # "No such file or directory" for each
 echo "show State:/Network/Service/netsec/DNS" | scutil   # "No such key"
 sudo pfctl -a com.apple/netsec -s rules          # no output
@@ -645,3 +680,4 @@ One trace stays outside this list. macOS keeps a record of past background items
 - **Threat intel: exact hosts, public lists, this Mac only.** A subdomain of a listed host does not match, a match is not proof of infection, and the URLhaus and ThreatFox parsers have not been verified against a live keyed download. See [Threat intelligence](#threat-intelligence).
 - **TLS inspection: your Mac only, selected apps only.** It does not see apps that ignore the system proxy, QUIC or HTTP/3, or HTTP/2-only hosts. See [TLS inspection](#tls-inspection).
 - **Packets pf drops never reach capture**, so blocked connection attempts do not show up as flows.
+- **NIS2 readiness: a draft catalogue, not a certification.** The catalogue (version 2026.1) awaits legal review. The report is in English only. The automatic controls read only the results netsec has stored, so an engagement without a device scan, an assessment or an external run shows them as not assessed. There is no Article 23 incident-reporting aid yet. See [NIS2 readiness](#nis2-readiness).
