@@ -72,13 +72,23 @@ private final class Harness {
     var held: [@MainActor (ServerMessage) -> Void] = []
     var hold: (ClientMessage) -> Bool = { _ in false }
     var changed: [String] = []
+    /// Virtual time for the pacing: advanced only by the model's waits.
+    var clock: Duration = .zero
+    var waits: [Duration] = []
+    /// The virtual time at which each request was sent.
+    var sentAt: [Duration] = []
 
     init() {
         model.supported = true
+        model.batchHosts = 64
+        let base = ContinuousClock.now
+        model.now = { [unowned self] in base + self.clock }
+        model.sleep = { [unowned self] d in self.waits.append(d); self.clock += d }
         model.onFindingsChanged = { [unowned self] in self.changed.append($0) }
         model.send = { [unowned self] make, reply in
             let msg = make(1)
             self.sent.append(msg)
+            self.sentAt.append(self.clock)
             if self.hold(msg) { self.held.append(reply); return }
             if let r = self.answer(msg) { reply(r) }
         }
@@ -429,14 +439,58 @@ struct ImportTextTests {
         #expect(ImportModel.sourceLabel([]) == nil)
     }
 
+    private func record(_ tool: ImportTool, _ name: String, at ms: Int64, kept: UInt32 = 1) -> ImportRecordInfo {
+        let c = ImportCounts(hostsKept: kept, hostsOutOfScope: 0, hostsIpv6: 0, ports: 0, findingsKept: 0, findingsBelowMin: 0)
+        return ImportRecordInfo(tool: tool, scanner: nil, fileName: name, fileSha256: "",
+                                scanStartedMs: nil, importedMs: ms, minSeverity: .low, counts: c)
+    }
+
+    private func date(_ ms: Int64) -> String {
+        Date(timeIntervalSince1970: TimeInterval(ms) / 1000).formatted(date: .abbreviated, time: .shortened)
+    }
+
     @Test func rowTextNamesFileAndDate() {
-        let c = ImportCounts(hostsKept: 12, hostsOutOfScope: 0, hostsIpv6: 0, ports: 0, findingsKept: 0, findingsBelowMin: 0)
-        let r = ImportRecordInfo(tool: .nessus, scanner: nil, fileName: "client.nessus", fileSha256: "",
-                                 scanStartedMs: nil, importedMs: 1_700_000_000_000, minSeverity: .low, counts: c)
-        let date = Date(timeIntervalSince1970: 1_700_000_000).formatted(date: .abbreviated, time: .shortened)
-        #expect(ImportModel.rowText(r) == "Nessus — 12 hosts — client.nessus, imported \(date)")
-        var one = r; one.tool = .nmap; one.counts.hostsKept = 1
-        #expect(ImportModel.rowText(one).hasPrefix("Nmap — 1 host — "))
+        let r = record(.nessus, "client.nessus", at: 1_700_000_000_000)
+        #expect(ImportModel.rowText(tool: .nessus, hosts: 12, newest: r)
+                == "Nessus — 12 hosts — client.nessus, imported \(date(1_700_000_000_000))")
+        #expect(ImportModel.rowText(tool: .nmap, hosts: 1, newest: r).hasPrefix("Nmap — 1 host — "))
+        #expect(ImportModel.rowText(tool: .nmap, hosts: 3, newest: nil) == "Nmap — 3 hosts")
+    }
+
+    @Test func rowsShowTheNewestRecordAndTheStoredTotal() {
+        let i = Imports(id: nil, engagementId: "e1", records: [
+            record(.nmap, "first.xml", at: 1_000, kept: 5),
+            record(.nessus, "a.nessus", at: 2_000, kept: 2),
+            record(.nmap, "second.xml", at: 3_000, kept: 1),
+        ], nmapHosts: 6, nessusHosts: 2)
+        let rows = ImportModel.rows(i)
+        #expect(rows.map(\.tool) == [.nmap, .nessus])
+        #expect(rows[0].text == "Nmap — 6 hosts — second.xml, imported \(date(3_000))")
+        #expect(rows[1].text == "Nessus — 2 hosts — a.nessus, imported \(date(2_000))")
+    }
+
+    @Test func toolWithHostsButNoRecordStillHasARow() {
+        let i = Imports(id: nil, engagementId: "e1", records: [record(.nessus, "a.nessus", at: 2_000)],
+                        nmapHosts: 4, nessusHosts: 1)
+        let rows = ImportModel.rows(i)
+        #expect(rows.map(\.tool) == [.nmap, .nessus])
+        #expect(rows[0].text == "Nmap — 4 hosts")
+        #expect(ImportModel.rows(Imports(id: nil, engagementId: "e1", records: [], nmapHosts: 0, nessusHosts: 0)).isEmpty)
+        #expect(ImportModel.rows(nil).isEmpty)
+    }
+
+    @Test func labelNameFitsTheProtocolLimit() {
+        #expect(ImportModel.labelName("scan.xml") == "scan.xml")
+        let greek = String(repeating: "σάρωση-", count: 12) + "πελάτη.xml"
+        #expect(greek.utf8.count > 128)
+        let cut = ImportModel.labelName(greek)
+        #expect(cut.utf8.count <= 128)
+        #expect(cut.hasSuffix(".xml"))
+        #expect(greek.hasPrefix(String(cut.dropLast(4))))
+        #expect(ImportModel.labelName("a\u{202E}b\u{7}c.nessus") == "abc.nessus")
+        let noExt = String(repeating: "é", count: 100)
+        #expect(ImportModel.labelName(noExt) == String(repeating: "é", count: 64))
+        #expect(ImportModel.labelName("\u{200B}") == "imported file")
     }
 
     @Test func resultTextCountsAll() {
@@ -454,3 +508,76 @@ struct ImportTextTests {
         #expect(ImportModel.failureText("Boom") == "Boom")
     }
 }
+
+@MainActor
+@Suite("Import model, final review")
+struct ImportModelFinalTests {
+    @Test func requestsArePaced() async throws {
+        let h = Harness()
+        h.model.start(url: try nmapFile(hosts: 130), engagementID: "e1", minSeverity: .low)
+        await until("preview") { isPreview(h.model.phase) }
+        #expect(h.kinds == ["begin", "batch", "batch", "batch", "finish"])
+        for (a, b) in zip(h.sentAt, h.sentAt.dropFirst()) { #expect(b - a >= .milliseconds(100)) }
+        #expect(h.waits == Array(repeating: .milliseconds(100), count: 4))
+    }
+
+    @Test func splitPiecesArePacedToo() async throws {
+        let h = Harness()
+        let one = try ClientMessage.importBatch(id: 1, importId: 5, hosts: [ImportHost(ip: "10.0.0.1", ports: [
+            ImportPort(port: 80, proto: .tcp, service: "http")])]).encoded().count
+        h.model.batchByteLimit = one + 20
+        h.model.start(url: try nmapFile(hosts: 3), engagementID: "e1", minSeverity: .low)
+        await until("preview") { isPreview(h.model.phase) }
+        #expect(h.kinds == ["begin", "batch", "batch", "batch", "finish"])
+        for (a, b) in zip(h.sentAt, h.sentAt.dropFirst()) { #expect(b - a >= .milliseconds(100)) }
+    }
+
+    @Test func errorWithoutIdEndsTheImport() async throws {
+        let h = Harness()
+        h.hold = { if case .importBatch = $0 { true } else { false } }
+        h.model.start(url: try nmapFile(hosts: 130), engagementID: "e1", minSeverity: .low)
+        await until("first batch") { h.held.count == 1 }
+        h.model.unmatchedError(ErrorMsg(id: nil, code: ErrorCode.rateLimited.rawValue, message: "too many requests"))
+        #expect(h.model.phase == .failed("too many requests"))
+        #expect(h.kinds.last == "cancel")
+        try await Task.sleep(for: .milliseconds(100))
+        // The parser stopped: nothing after the cancel.
+        #expect(h.kinds == ["begin", "batch", "cancel"])
+        #expect(h.model.phase == .failed("too many requests"))
+    }
+
+    @Test func errorWithoutIdIsIgnoredWhenNothingWaits() async throws {
+        let h = Harness()
+        h.model.unmatchedError(ErrorMsg(id: nil, code: ErrorCode.invalidRequest.rawValue, message: "bad"))
+        #expect(h.model.phase == .idle)
+        h.model.start(url: try nmapFile(hosts: 2), engagementID: "e1", minSeverity: .low)
+        await until("preview") { isPreview(h.model.phase) }
+        h.model.unmatchedError(ErrorMsg(id: nil, code: ErrorCode.invalidRequest.rawValue, message: "bad"))
+        #expect(isPreview(h.model.phase))
+    }
+
+    @Test func errorWithoutIdDuringBeginFails() async throws {
+        let h = Harness()
+        h.hold = { if case .importBegin = $0 { true } else { false } }
+        h.model.start(url: try nmapFile(hosts: 3), engagementID: "e1", minSeverity: .low)
+        await until("begin sent") { h.held.count == 1 }
+        h.model.unmatchedError(ErrorMsg(id: nil, code: ErrorCode.invalidRequest.rawValue, message: "file_name: must be 1..=128 bytes of printable text"))
+        #expect(isFailed(h.model.phase))
+        #expect(h.kinds == ["begin"])
+    }
+
+    @Test func longFileNameIsCutBeforeBegin() async throws {
+        let h = Harness()
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("netsec-import-name-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let long = String(repeating: "σάρωση-πελάτη-", count: 6) + ".xml"
+        let url = dir.appendingPathComponent(long)
+        try FileManager.default.copyItem(at: try nmapFile(hosts: 1), to: url)
+        h.model.start(url: url, engagementID: "e1", minSeverity: .low)
+        await until("preview") { isPreview(h.model.phase) }
+        guard case .importBegin(_, _, _, let name, _, _, _, _, _) = h.sent[0] else { Issue.record("expected begin"); return }
+        #expect(name.utf8.count <= 128 && name.hasSuffix(".xml"))
+        #expect(h.model.fileName == name)
+    }
+}
+

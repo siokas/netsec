@@ -2,9 +2,12 @@
 // preview, then commit or cancel. Also the list of imports, Match Again and remove.
 //
 // The file is parsed on a background thread (the parser is synchronous and streams). Every
-// batch is sent on the main actor and the next one waits for the daemon's reply, so the
-// daemon's request limit is never reached and an error stops the read. The model keeps only
-// the preview, the counts, the file name and the hash, never the file's content.
+// batch is sent on the main actor and the next one waits for the daemon's reply; on top of
+// that the requests of a session start at least `requestInterval` (100 ms) apart, well under
+// the daemon's limit of 20 requests a second. Should the daemon still answer with an error
+// that carries no id (`rate_limited`, a frame it could not read), the import fails with it
+// instead of waiting for a reply that will never come. The model keeps only the preview, the
+// counts, the file name and the hash, never the file's content.
 
 import Foundation
 import Observation
@@ -59,6 +62,18 @@ public final class ImportModel {
     /// A single host above this cannot be sent at all.
     @ObservationIgnored
     var hostByteLimit = 1_000_000
+    /// Hosts per parsed batch (the protocol allows 512); a batch may still be split by size.
+    @ObservationIgnored
+    var batchHosts = ImportParser.batchHosts
+    /// The least time between the starts of two import requests (begin, batches, finish).
+    @ObservationIgnored
+    var requestInterval: Duration = .milliseconds(100)
+    /// The clock and the wait the pacing uses (tests fake both, so they never sleep).
+    @ObservationIgnored
+    var now: @MainActor () -> ContinuousClock.Instant = { ContinuousClock.now }
+    @ObservationIgnored
+    var sleep: @MainActor (Duration) async -> Void = { try? await Task.sleep(for: $0) }
+    @ObservationIgnored private var lastRequest: ContinuousClock.Instant?
 
     private var session: UInt64?
     private var nextCall = 0
@@ -110,12 +125,62 @@ public final class ImportModel {
         "\(r.added) added, \(r.updated) updated, \(r.resolved) resolved, \(r.removed) removed"
     }
 
-    /// One line of the card: `{Tool} — {n} hosts — {file name}, imported {date}`.
-    public nonisolated static func rowText(_ r: ImportRecordInfo) -> String {
-        let n = r.counts.hostsKept
+    /// One line of the card: `{Tool} — {n} hosts — {file name}, imported {date}`, where `n` is
+    /// the tool's stored hosts and the file is its newest import (left out when no record is kept).
+    public nonisolated static func rowText(tool: ImportTool, hosts n: UInt32, newest r: ImportRecordInfo?) -> String {
+        let head = "\(toolName(tool)) — \(n) \(n == 1 ? "host" : "hosts")"
+        guard let r else { return head }
         let date = Date(timeIntervalSince1970: TimeInterval(r.importedMs) / 1000)
             .formatted(date: .abbreviated, time: .shortened)
-        return "\(toolName(r.tool)) — \(n) \(n == 1 ? "host" : "hosts") — \(r.fileName), imported \(date)"
+        return "\(head) — \(r.fileName), imported \(date)"
+    }
+
+    /// A row of the card: a tool that has stored hosts or a kept record.
+    public struct Row: Hashable, Sendable {
+        public var tool: ImportTool
+        public var text: String
+    }
+
+    /// The card's rows, Nmap first: one per tool with stored hosts or a record, naming the
+    /// tool's newest record and its stored host total.
+    public nonisolated static func rows(_ i: Imports?) -> [Row] {
+        guard let i else { return [] }
+        return [ImportTool.nmap, .nessus].compactMap { tool in
+            let hosts = tool == .nmap ? i.nmapHosts : i.nessusHosts
+            let newest = i.records.filter { $0.tool == tool }.max { $0.importedMs < $1.importedMs }
+            guard hosts > 0 || newest != nil else { return nil }
+            return Row(tool: tool, text: rowText(tool: tool, hosts: hosts, newest: newest))
+        }
+    }
+
+    /// The file name sent with `import_begin`: control and format characters dropped, cut on a
+    /// character boundary to at most `maxBytes` bytes of UTF-8 (the protocol's limit), keeping
+    /// the extension when there is room for it.
+    public nonisolated static func labelName(_ name: String, maxBytes: Int = 128) -> String {
+        var clean = String(String.UnicodeScalarView(name.unicodeScalars.filter {
+            let c = $0.properties.generalCategory
+            return c != .control && c != .format && c != .lineSeparator && c != .paragraphSeparator
+        }))
+        if clean.trimmingCharacters(in: .whitespaces).isEmpty { clean = "imported file" }
+        if clean.utf8.count <= maxBytes { return clean }
+        func cut(_ s: Substring, _ limit: Int) -> String {
+            var out = ""
+            var used = 0
+            for ch in s {
+                let n = String(ch).utf8.count
+                if used + n > limit { break }
+                out.append(ch)
+                used += n
+            }
+            return out
+        }
+        let ext = (clean as NSString).pathExtension
+        let extBytes = ext.utf8.count + 1
+        if !ext.isEmpty, extBytes <= maxBytes / 4 {
+            let stem = clean.dropLast(ext.count + 1)
+            return cut(stem, maxBytes - extBytes) + "." + ext
+        }
+        return cut(Substring(clean), maxBytes)
     }
 
     // MARK: State
@@ -158,11 +223,22 @@ public final class ImportModel {
 
     // MARK: Requests
 
-    /// Sends a request; the result is the reply, or the daemon's error.
+    /// Waits until `requestInterval` has passed since the last import request started.
+    private func pace() async {
+        if let last = lastRequest {
+            let wait = requestInterval - (now() - last)
+            if wait > .zero { await sleep(wait) }
+        }
+        lastRequest = now()
+    }
+
+    /// Sends a request of the session `gen` (paced); the result is the reply, or the daemon's error.
     /// `late` gets a reply that arrives after the call was ended (connection lost, cancel).
-    private func call(late: (@MainActor (ServerMessage) -> Void)? = nil,
+    private func call(gen: Int, late: (@MainActor (ServerMessage) -> Void)? = nil,
                       _ make: @escaping (UInt64) -> ClientMessage) async -> Result<ServerMessage, RequestError> {
-        await withCheckedContinuation { cont in
+        await pace()
+        guard gen == generation else { return .failure(RequestError(message: "The import was stopped.")) }
+        return await withCheckedContinuation { cont in
             guard let send else {
                 cont.resume(returning: .failure(RequestError(message: "Not connected to the daemon.")))
                 return
@@ -180,6 +256,17 @@ public final class ImportModel {
                 }
             }
         }
+    }
+
+    /// An error the daemon sent without an id (`rate_limited`, a frame it could not read). Which
+    /// request it answers is unknown; while an import request is waiting for its reply, it is that
+    /// one, so the import fails with the error's text instead of waiting forever. Otherwise ignored.
+    public func unmatchedError(_ e: ErrorMsg) {
+        guard !waiting.isEmpty || phase == .committing else { return }
+        let old = session
+        invalidate()
+        if let old { send?({ .importCancel(id: $0, importId: old) }, { _ in }) }
+        fail(e.message)
     }
 
     /// Ends every request still waiting for a reply, so the parser's thread never waits for one that
@@ -250,9 +337,10 @@ public final class ImportModel {
         phase = .reading(sent: 0)
         info = nil
         commitError = nil
-        fileName = url.lastPathComponent
+        let name = Self.labelName(url.lastPathComponent)
+        fileName = name
         fileSha256 = nil
-        let name = url.lastPathComponent
+        let batchHosts = self.batchHosts
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
@@ -281,7 +369,7 @@ public final class ImportModel {
             }
             guard let importId else { return }
             do {
-                let finished = try ImportParser.parse(url: url) { hosts in
+                let finished = try ImportParser.parse(url: url, batchHosts: batchHosts) { hosts in
                     if gate.cancelled { return false }
                     return Self.blockingMain { [weak self] in
                         await self?.deliver(hosts, gen: gen, importId: importId)
@@ -304,7 +392,7 @@ public final class ImportModel {
                        minSeverity: Severity) async -> UInt64? {
         guard gen == generation else { return nil }
         fileSha256 = hash
-        let r = await call(late: { [weak self] reply in
+        let r = await call(gen: gen, late: { [weak self] reply in
             // Cancelled while the request was out: the daemon opened a session nobody will use.
             if case .importSession(let s) = reply { self?.send?({ .importCancel(id: $0, importId: s.importId) }, { _ in }) }
         }) {
@@ -345,7 +433,7 @@ public final class ImportModel {
             return false
         }
         for piece in pieces {
-            let r = await call { .importBatch(id: $0, importId: importId, hosts: piece) }
+            let r = await call(gen: gen) { .importBatch(id: $0, importId: importId, hosts: piece) }
             guard gen == generation else { return false }
             switch r {
             case .success:
@@ -363,7 +451,7 @@ public final class ImportModel {
     private func finishReading(gen: Int, importId: UInt64, info finished: ImportFileInfo) async {
         guard gen == generation else { return }
         info = finished
-        let r = await call { .importFinish(id: $0, importId: importId, hostsIpv6: finished.hostsIPv6, scanner: finished.scanner,
+        let r = await call(gen: gen) { .importFinish(id: $0, importId: importId, hostsIpv6: finished.hostsIPv6, scanner: finished.scanner,
                       scanStartedMs: finished.scanStartedMs, scanEndedMs: finished.scanEndedMs) }
         guard gen == generation else { return }
         switch r {

@@ -191,9 +191,16 @@ struct ImportParserTests {
 
     @Test func batchesOf64() throws {
         let url = try tempFile("<nmaprun version=\"7.95\">" + (0..<150).map(nmapHost).joined() + "</nmaprun>")
-        let (_, batches) = try parseAll(url)
+        let (_, batches) = try parseAll(url, batchHosts: 64)
         #expect(batches.map(\.count) == [64, 64, 22])
         #expect(batches[2].last?.ip == "10.0.0.149")
+    }
+
+    @Test func defaultBatchIsTheProtocolMaximum() throws {
+        #expect(ImportParser.batchHosts == 512)
+        let url = try tempFile("<nmaprun version=\"7.95\">" + (0..<600).map(nmapHost).joined() + "</nmaprun>")
+        let (_, batches) = try parseAll(url)
+        #expect(batches.map(\.count) == [512, 88])
     }
 
     @Test func sha256OfFixture() throws {

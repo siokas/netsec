@@ -32,7 +32,8 @@ public enum ImportParseError: Error, Equatable {
 
 public enum ImportParser {
     public static let maxFileBytes: UInt64 = 512 * 1024 * 1024
-    public static let batchHosts = 64
+    /// Hosts per batch: the protocol's maximum for `import_batch`.
+    public static let batchHosts = 512
 
     /// Streams the file. `onBatch` gets at most `batchHosts` hosts at a time and returns false to stop.
     public static func parse(url: URL, onBatch: ([ImportHost]) -> Bool) throws -> ImportFileInfo {

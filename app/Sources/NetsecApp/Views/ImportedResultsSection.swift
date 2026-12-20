@@ -3,7 +3,7 @@ import NetsecKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// The Imported results card of an engagement: one row per tool with records, Import…,
+/// The Imported results card of an engagement: one row per tool with stored hosts or records, Import…,
 /// Match Again and Remove. Shown only when the daemon has the `import` capability.
 struct ImportedResultsSection: View {
     @Environment(NetworkStore.self) private var store
@@ -23,18 +23,16 @@ struct ImportedResultsSection: View {
     var body: some View {
         if model.supported == true {
             Section {
-                ForEach(ImportTool.allKnown, id: \.self) { tool in
-                    if let r = imports?.records.first(where: { $0.tool == tool }) {
-                        LabeledContent {
-                            Button("Remove…", role: .destructive) { removing = tool }
-                                .disabled(model.isBusy)
-                                .help("Removes the imported \(ImportModel.toolName(tool)) results from this engagement")
-                        } label: {
-                            Text(ImportModel.rowText(r)).textSelection(.enabled)
-                        }
+                ForEach(ImportModel.rows(imports), id: \.tool) { row in
+                    LabeledContent {
+                        Button("Remove…", role: .destructive) { removing = row.tool }
+                            .disabled(model.isBusy)
+                            .help("Removes the imported \(ImportModel.toolName(row.tool)) results from this engagement")
+                    } label: {
+                        Text(row.text).textSelection(.enabled)
                     }
                 }
-                if imports?.records.isEmpty != false {
+                if ImportModel.rows(imports).isEmpty {
                     Text("Nothing imported yet.").foregroundStyle(.secondary)
                 }
                 controls
@@ -106,9 +104,4 @@ struct ImportedResultsSection: View {
 struct PickedFile: Identifiable {
     let id = UUID()
     let url: URL
-}
-
-extension ImportTool {
-    /// The tools in the order the card lists them.
-    static let allKnown: [ImportTool] = [.nmap, .nessus]
 }
