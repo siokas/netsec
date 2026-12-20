@@ -301,4 +301,64 @@ struct AssessModelTests {
                 ["192.168.1.0/24", "10.0.0.0/8", "172.16.0.0/12"])
         #expect(AssessText.parseScope("  \n").isEmpty)
     }
+
+    // MARK: Paged findings
+
+    private func page(_ n: Int, from: Int, total: UInt32?, eid: String = "e1") -> ServerMessage {
+        .assessFindings(AssessFindings(id: nil, engagementId: eid,
+                                       items: (from..<(from + n)).map { finding("10.0.\($0 / 250).\($0 % 250)", "f\($0)", .low, .likely) },
+                                       total: total))
+    }
+
+    @Test func findingsArePagedWhenSupported() {
+        let h = Harness()
+        h.model.pagedFindings = true
+        h.model.apply(page(1, from: 900, total: nil))
+        #expect(h.model.findings.count == 1)
+        var seen: [Int] = []
+        h.answer = { m in
+            guard case .getAssessFindings(_, _, let offset, let limit) = m else { return nil }
+            #expect(limit == 200)
+            seen.append(Int(offset ?? 999))
+            // The earlier list stays until the last page; the store also routes each reply to `apply`.
+            let reply: ServerMessage = switch offset {
+            case 0: self.page(200, from: 0, total: 450)
+            case 200: self.page(200, from: 200, total: 450)
+            default: self.page(50, from: 400, total: 450)
+            }
+            h.model.apply(reply)
+            if offset == 0 || offset == 200 { #expect(h.model.findings.count == 1) }
+            return reply
+        }
+        h.model.loadFindings("e1")
+        #expect(seen == [0, 200, 400])
+        #expect(h.model.findings.count == 450)
+        #expect(h.model.findingsEngagementID == "e1")
+    }
+
+    @Test func pagingStopsOnAnEmptyPageOrNoTotal() {
+        let h = Harness()
+        h.model.pagedFindings = true
+        var calls = 0
+        h.answer = { _ in
+            calls += 1
+            return calls == 1 ? self.page(3, from: 0, total: 10) : self.page(0, from: 3, total: 10)
+        }
+        h.model.loadFindings("e1")
+        #expect(calls == 2 && h.model.findings.count == 3)
+        // An old daemon sends everything and no total.
+        h.answer = { _ in self.page(5, from: 0, total: nil) }
+        h.model.loadFindings("e1")
+        #expect(h.model.findings.count == 5)
+    }
+
+    @Test func findingsUnpagedForOldDaemon() {
+        let h = Harness()
+        h.answer = { _ in self.page(3, from: 0, total: nil) }
+        h.model.loadFindings("e1")
+        #expect(h.sent.count == 1)
+        guard case .getAssessFindings(_, _, let offset, let limit) = h.sent[0] else { Issue.record("expected request"); return }
+        #expect(offset == nil && limit == nil)
+        #expect(h.model.findings.count == 3)
+    }
 }

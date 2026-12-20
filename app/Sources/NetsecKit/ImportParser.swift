@@ -42,6 +42,18 @@ public enum ImportParser {
     /// `parse(url:onBatch:)` with another batch size (tests). Nothing is delivered after an
     /// error: hosts still waiting for a full batch when the parse fails are dropped.
     static func parse(url: URL, batchHosts: Int, onBatch: ([ImportHost]) -> Bool) throws -> ImportFileInfo {
+        try run(url: url, batchHosts: batchHosts, stopAtRoot: false, onBatch: onBatch)
+    }
+
+    /// Reads only up to the root element: the tool, the scanner and, for Nmap, the start time. The
+    /// import session needs these before the first batch; the end time, the Nessus times and the
+    /// IPv6 count are only known after a full pass, so they are nil/0 here.
+    public static func peek(url: URL) throws -> ImportFileInfo {
+        try run(url: url, batchHosts: batchHosts, stopAtRoot: true, onBatch: { _ in true })
+    }
+
+    private static func run(url: URL, batchHosts: Int, stopAtRoot: Bool,
+                            onBatch: ([ImportHost]) -> Bool) throws -> ImportFileInfo {
         let url = url.resolvingSymlinksInPath()
         guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
               values.isRegularFile == true, let size = values.fileSize, size >= 0 else {
@@ -58,9 +70,14 @@ public enum ImportParser {
             parser.shouldReportNamespacePrefixes = false
             parser.delegate = reader
             reader.parser = parser
+            reader.stopAtRoot = stopAtRoot
             let ok = parser.parse()
             parser.delegate = nil
             if let failure = reader.failure { throw failure }
+            if reader.stoppedAtRoot, let tool = reader.tool {
+                return ImportFileInfo(tool: tool, scanner: reader.scanner, scanStartedMs: reader.startedMs,
+                                      scanEndedMs: nil, hostsIPv6: 0)
+            }
             if stream.streamStatus == .error { throw ImportParseError.unreadable }
             guard ok, let tool = reader.tool else { throw ImportParseError.notXML(line: parser.lineNumber) }
             if !reader.pending.isEmpty, !deliver(reader.pending) { throw ImportParseError.cancelled }
@@ -279,6 +296,8 @@ private final class Reader: NSObject, XMLParserDelegate {
     var startedMs: Int64?
     var endedMs: Int64?
     var ipv6: UInt32 = 0
+    var stopAtRoot = false
+    var stoppedAtRoot = false
     var pending: [ImportHost] = []
 
     private var stack: [String] = []
@@ -400,7 +419,7 @@ private final class Reader: NSObject, XMLParserDelegate {
     }
 
     func parser(_ parser: XMLParser, parseErrorOccurred parseError: any Error) {
-        if failure == nil { failure = .notXML(line: parser.lineNumber) }
+        if failure == nil, !stoppedAtRoot { failure = .notXML(line: parser.lineNumber) }
     }
 
     func parser(_ parser: XMLParser, validationErrorOccurred validationError: any Error) {
@@ -420,6 +439,11 @@ private final class Reader: NSObject, XMLParserDelegate {
             tool = .nessus
         default:
             fail(.unknownFormat(root: ImportParser.clean(name, max: 64)))
+            return
+        }
+        if stopAtRoot {
+            stoppedAtRoot = true
+            parser?.abortParsing()
         }
     }
 

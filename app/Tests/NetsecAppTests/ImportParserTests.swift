@@ -240,6 +240,14 @@ struct ImportParserTests {
         #expect(ImportParser.clean("abcdef", max: 3) == "abc")
         #expect(ImportParser.clean("\u{202E}x", max: 8) == "x")
     }
+
+    @Test func peekReadsOnlyTheRoot() throws {
+        let nmap = try tempFile("<nmaprun version=\"7.95\" start=\"1700000000\"><host>")
+        let head = try ImportParser.peek(url: nmap)
+        #expect(head.tool == .nmap && head.scanner == "Nmap 7.95" && head.scanStartedMs == 1_700_000_000_000)
+        #expect(try ImportParser.peek(url: tempFile("<NessusClientData_v2>", ext: "nessus")).tool == .nessus)
+        #expect(parseError { _ = try ImportParser.peek(url: tempFile("<html/>")) } == .unknownFormat(root: "html"))
+    }
 }
 
 /// `shasum -a 256 app/Tests/NetsecAppTests/Fixtures/nessus_small.nessus`

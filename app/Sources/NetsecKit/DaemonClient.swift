@@ -29,6 +29,9 @@ public final class DaemonClient {
     @ObservationIgnored public var onMessage: (@MainActor (ServerMessage) -> Void)?
     /// Called after each successful handshake (subscribe here).
     @ObservationIgnored public var onConnected: (@MainActor () -> Void)?
+    /// Called when the connection fails or closes after it was set up (the daemon drops the
+    /// state tied to it, such as an import session).
+    @ObservationIgnored public var onDisconnected: (@MainActor () -> Void)?
 
     @ObservationIgnored private var connection: NWConnection?
     @ObservationIgnored private var decoder = FrameDecoder()
@@ -160,6 +163,7 @@ public final class DaemonClient {
         connection?.cancel()
         connection = nil
         state = .disconnected(reason: reason)
+        onDisconnected?()
         guard !stopped else { return }
         let delay = backoff
         backoff = min(backoff * 2, .seconds(5))
