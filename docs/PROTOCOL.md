@@ -115,7 +115,7 @@ Vulnerability assessment is additive: nothing in v1 changed. The capability stri
 | `set_intrusive` `{engagement_id, checks}` | replaces the opted-in intrusive check ids; replies `engagements` |
 | `start_assessment` `{engagement_id, devices?}` | `devices` are IPv4 addresses; empty means every device in scope. Replies `assessment_status`; progress is pushed on the `assess` topic |
 | `cancel_assessment` | replies `ok` |
-| `get_assess_findings` `{engagement_id}` | replies `findings`. (`get_findings` is the alerts request and keeps its meaning) |
+| `get_assess_findings` `{engagement_id, offset?, limit?}` | replies `findings`. (`get_findings` is the alerts request and keeps its meaning.) Without `offset` and `limit` the reply is the whole list, as before. With either, `offset` (default 0) and `limit` (1..=200, default 200) select a page and the reply carries `total`. A page that does not fit in one frame is shortened from its end, so the client advances by the number of items it received. A client sends `offset` and `limit` only to a daemon that lists `import` |
 | `acknowledge_finding` `{engagement_id, key}` | replies `ok`. See the key format below |
 | `update_cve_db` `{nvd_api_key?}` | replies `cve_db_status`; progress is pushed as `cve_db_status` on the `assess` topic |
 | `cancel_cve_update` | replies `ok` |
@@ -126,7 +126,7 @@ Vulnerability assessment is additive: nothing in v1 changed. The capability stri
 |---|---|
 | `engagements` `{items}` | reply to the engagement requests. Each item: `id`, `client`, `scope`, `authorised_by`, `authorisation_note?`, `starts_ms`, `ends_ms`, `intrusive`, `created_ms`, `state` (`active` or `closed`), `domains` and `public_addresses` (absent from a daemon without `external`) |
 | `assessment_status` `{engagement_id, state, device_done, device_total, finding_count}` | reply to `start_assessment` and pushed while it runs. `state` is `running`, `done` or `cancelled` |
-| `findings` `{engagement_id, items}` | reply to `get_assess_findings`. Each item: `check_id`, `port?`, `severity`, `title`, `evidence`, `remediation` (one step per line), `device_ip`, `device_mac`, `cve_id?`, `cvss?`, `kev`, `epss?` (0 to 1), `epss_percentile?` (0 to 1), `confidence` (`potential`, `likely`, `confirmed`), `state` (`open`, `acknowledged`, `resolved`), `first_seen_ms`, `last_seen_ms`, `sources` |
+| `findings` `{engagement_id, items}` | reply to `get_assess_findings`. Each item: `check_id`, `port?`, `severity`, `title`, `evidence`, `remediation` (one step per line), `device_ip`, `device_mac`, `cve_id?`, `cvss?`, `kev`, `epss?` (0 to 1), `epss_percentile?` (0 to 1), `confidence` (`potential`, `likely`, `confirmed`), `state` (`open`, `acknowledged`, `resolved`), `first_seen_ms`, `last_seen_ms`, `sources`, `cves` (absent when empty: the CVE ids an imported finding names). `total?` (the number of findings the engagement has) is present when the request paged |
 | `cve_db_status` `{cves, kev, epss, nvd_last_ms?, kev_last_ms?, epss_last_ms?, epss_error?, updating, progress?}` | reply to the CVE requests; pushed during an update. `epss` is the number of CVEs with an EPSS score (`0` from an older daemon), `epss_last_ms` when the scores were fetched, `epss_error` why the last EPSS step failed (the update itself still succeeded). `progress` reads `EPSS` while that step runs |
 | `report` `{html}` | reply to `get_report`. The daemon returns the HTML; it never writes a path a client names. The reply may be split into chunks if it does not fit one frame (decided when the daemon handler is built) |
 
@@ -169,6 +169,75 @@ A posture too large for one frame is shortened: evidence first, then each hostna
 - A run that ends with an internal error pushes the stored posture and an `error` `internal` on the `external` topic.
 
 The window is checked once, when the run starts; each target is checked against the engagement again inside the run. Each check of each target writes one audit entry (`ext.spf`, `ext.dmarc`, `ext.dkim`, `ext.ct` per domain, `ext.exposure` per address) with `intrusive: false` and the destination and amount sent, for example `14 DNS queries to 192.0.2.53` or `1 HTTPS request to crt.sh`. The `get_report` HTML gains an External posture section when the engagement has a stored external result, and `get_report` answers `not_found` only when neither a device assessment nor an external result exists. `get_tools` lists `assess.external`, enabled when assessment is allowed, `external.enabled` is true, `external.json` is not damaged and an HTTPS client could be built when the daemon started (each run then builds its own).
+
+### Imported results (still protocol 1)
+
+Import is additive: nothing in v1 changed. It stores what an Nmap XML file or a Nessus `.nessus` file says about the hosts of an engagement's scope. The app parses the file and sends bounded records; the daemon never reads a file, never runs a program and sends nothing on the network. The capability string is `import` and is always advertised; `get_tools` lists `assess.import`, enabled when assessment is allowed, `import.enabled` is true and `imports.json` is not damaged. An app that talks to a daemon without `import` does not send these messages, and does not send `offset` or `limit` (see below). There is no import topic. A commit, `rematch_imports` and `remove_import` push `assessment_status` on the `assess` topic (`state` `done`, `device_done` and `device_total` 0, `finding_count` the open findings).
+
+A session has four steps: `import_begin`, `import_batch` (repeated), `import_finish`, then `import_commit` or `import_cancel`. Nothing is stored before the commit. One session is open at a time. It is dropped when it sees no request for 10 minutes (checked when the next import request arrives), when the connection that opened it closes, or when its engagement is closed. Only that connection can use its `import_id`.
+
+| Client → daemon | Notes |
+|---|---|
+| `import_begin` `{engagement_id, tool, file_name, file_sha256, min_severity, scanner?, scan_started_ms?, scan_ended_ms?}` | `tool` is `nmap` or `nessus`. `file_name` is at most 128 bytes, printable. `file_sha256` is 64 lower-case hex characters, computed by the app and kept as a label (the daemon cannot check it). `min_severity` is `info`, `low`, `medium`, `high` or `critical`. `scanner` is at most 64 bytes (for example `Nmap 7.95`). Replies `import_session` |
+| `import_batch` `{import_id, hosts}` | at most 512 hosts. Replies `ok`. See the host record below |
+| `import_finish` `{import_id, hosts_ipv6, scanner?, scan_started_ms?, scan_ended_ms?}` | ends the batches. `hosts_ipv6` counts the hosts the app skipped for lack of an IPv4 address. `scanner`, `scan_started_ms` and `scan_ended_ms`, when present, replace the values of `import_begin`: the app knows the scan times only after it has read the whole file. Replies `import_preview` |
+| `import_commit` `{import_id}` | stores the staged import. Replies `import_result` |
+| `import_cancel` `{import_id}` | drops the session. Replies `ok` |
+| `rematch_imports` `{engagement_id}` | matches the stored Nmap hosts against the CVE database again and refreshes known-exploited, EPSS and the severity of Nmap script findings on imported findings. Replies `imports` |
+| `remove_import` `{engagement_id, tool}` | forgets everything that tool imported into the engagement. Replies `import_result` (`counts` all 0, `added` 0) |
+| `get_imports` `{engagement_id}` | replies `imports` |
+
+**Host record** (`hosts` of `import_batch`):
+- `ip` (dotted IPv4), `mac?`, `names` (at most 8), `ports` (at most 1024), `findings` (at most 2000).
+- port: `port`, `proto` (`tcp` or `udp`), `service` (at most 32 bytes), `product?` and `version?` (at most 128), `cpes` (at most 8, each at most 128), `banner?` (at most 1024), `http_server?` and `http_title?` (at most 256).
+- finding: `port?`, `proto?`, `ref` (1 to 64 characters from `a-z 0-9 -`: the tool's own id, a plugin id or a script name), `title` (at most 256 bytes), `severity`, `confidence`, `cvss?` (0 to 10), `cves` (at most 100, each like `CVE-2021-41773`), `synopsis?` and `solution?` (at most 1024).
+- Text must be printable and within these limits, or the request is `invalid_request`. The daemon reduces text to printable ASCII again when it stages it.
+
+| Daemon → client | When |
+|---|---|
+| `import_session` `{import_id}` | reply to `import_begin` |
+| `import_preview` `{import_id, counts, by_severity, dropped_sample, warnings}` | reply to `import_finish`: what a commit would store. `by_severity` has five numbers: info, low, medium, high, critical. `dropped_sample` is at most 20 dropped addresses, for the screen only. `warnings` are texts for the user |
+| `import_result` `{engagement_id, counts, added, updated, resolved, removed, warnings?}` | reply to `import_commit` and `remove_import`. `added`, `updated`, `resolved` and `removed` count findings. `warnings` (at most 8, each at most 256 bytes) is absent when empty; for example, that the vulnerability database could not be read, so known-vulnerability matching was skipped |
+| `imports` `{engagement_id, records, nmap_hosts, nessus_hosts}` | reply to `get_imports` and `rematch_imports`. Each record: `tool`, `scanner?`, `file_name`, `file_sha256`, `scan_started_ms?`, `imported_ms`, `min_severity`, `counts`. The newest 20 records are kept; `nmap_hosts` and `nessus_hosts` count the stored hosts per tool |
+
+`counts` is `{hosts_kept, hosts_out_of_scope, hosts_ipv6, ports, findings_kept, findings_below_min}`.
+
+**Preview warnings.** In this order: `The scan was taken outside the engagement's time window.`, `This file was imported before.`, `The CVE database is empty: Nmap hosts will be matched after you update it and press Match Again.` (Nmap only). A `rematch_imports` that meets a vulnerability-database error has no place for a warning in `imports`; it is written to the daemon's log only.
+
+**Scope.** A host is kept when its address is inside one of the engagement's private ranges or is exactly one of its public addresses. The scope is read again at `import_commit`. Hosts outside it are counted, never stored, and never written to `imports.json`, `assessments.json` or the audit log.
+
+**Caps and refusals.** A staged import holds at most 4,096 hosts, 5,000 findings and 65,536 open ports; past one of them the session is dropped and the request is `invalid_request`. `import_commit` is also `invalid_request` when it would leave more than 4,096 stored hosts for one tool in the engagement; the session is kept, so the client can `remove_import` and commit again.
+
+**Audit.** `import_commit` writes one audit entry (`check_id` `import.nmap` or `import.nessus`, `intrusive` false, `sent` "nothing (imported N hosts and M findings from a file; K hosts outside the scope were dropped)") before it stores anything; `remove_import` writes one with target `removed`. If the entry cannot be written the reply is `internal` and nothing is stored. If saving fails after the entry was written, a second entry records that nothing was stored.
+
+**Errors.**
+
+| Request | Reply | When |
+|---|---|---|
+| any import request | `unavailable` | assessment is off (`assessment is off: <reason>`), `import.enabled = false`, or `imports.json` is damaged (the message names the file, which is never overwritten) |
+| any | `invalid_request` | a field fails the validation above |
+| `import_begin` | `not_found` | unknown engagement |
+| | `not_authorised` | the engagement is closed |
+| | `busy` | another import session is open |
+| `import_batch`, `import_finish`, `import_commit`, `import_cancel` | `not_found` | no session with that `import_id`, or it belongs to another connection |
+| `import_batch` | `invalid_request` | after `import_finish`, or a staging cap was passed (the session is dropped) |
+| `import_commit` | `invalid_request` | before `import_finish`, or the stored-host cap above |
+| | `busy` | an assessment, an external run or a CVE update holds the job slot |
+| | `not_authorised` | the engagement is closed (the session is dropped) |
+| | `internal` | the audit entry or a file could not be written; nothing was stored |
+| `rematch_imports` | `not_found` | unknown engagement |
+| | `not_authorised` | the engagement is closed |
+| | `busy` | the job slot is taken |
+| | `unavailable` | the CVE database is missing or empty |
+| | `internal` | the CVE database cannot be opened, or `assessments.json` could not be written |
+| `remove_import` | `not_found` | unknown engagement |
+| | `busy` | the job slot is taken |
+| | `internal` | the audit entry or a file could not be written |
+| `get_imports` | `not_found` | unknown engagement |
+
+`remove_import` is allowed on a closed engagement, so that the way out of a wrong import does not depend on the engagement's state. `rematch_imports` and `import_commit` run inside the daemon's assessment actor and nothing else starts while they run.
+
+**Removal and resolution.** `import_commit` replaces what the tool said about each host in the file; other hosts of that tool stay. A device run never resolves a finding that an import reported. A finding left out of a file only by `min_severity` is deleted, not resolved, when a newer file covers the host with a higher minimum. `remove_import` also deletes the tool's already-resolved findings. `rematch_imports` uses the minimum severity of the newest Nmap record, and a vulnerability-database error never resolves or changes existing findings.
 
 ### TLS inspection (Phase 5, still protocol 1)
 
