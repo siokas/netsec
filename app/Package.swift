@@ -17,7 +17,8 @@ let package = Package(
         .testTarget(
             name: "NetsecAppTests",
             dependencies: ["NetsecKit"],
-            path: "Tests/NetsecAppTests"
+            path: "Tests/NetsecAppTests",
+            resources: [.copy("Fixtures")]
         ),
     ],
     swiftLanguageModes: [.v6]

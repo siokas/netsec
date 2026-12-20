@@ -160,6 +160,7 @@ struct AssessView: View {
                 runSection(e)
                 findingsSections
                 ExternalPostureSection(engagement: e)
+                ImportedResultsSection(engagement: e)
             }
             .formStyle(.grouped)
         } else {
@@ -378,8 +379,11 @@ struct FindingRow: View {
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 10) {
-            SeverityLabel(severity: finding.severity)
-                .frame(width: 92, alignment: .leading)
+            VStack(alignment: .leading, spacing: 3) {
+                SeverityLabel(severity: finding.severity)
+                if let label = finding.sourceLabel { SourceCapsule(label: label) }
+            }
+            .frame(width: 92, alignment: .leading)
             VStack(alignment: .leading, spacing: 2) {
                 Text(finding.title)
                     .fontWeight(finding.isAcknowledged ? .regular : .semibold)
@@ -415,6 +419,20 @@ struct FindingRow: View {
         .padding(.vertical, 2)
         .listRowBackground(selected ? Color.accentColor.opacity(0.12) : nil)
         .accessibilityElement(children: .contain)
+    }
+}
+
+/// Which imported tool reported a finding, as a small capsule next to the severity.
+struct SourceCapsule: View {
+    let label: String
+
+    var body: some View {
+        Text(label)
+            .font(.caption2)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 1)
+            .background(.quaternary, in: Capsule())
+            .help(ImportModel.sourceTooltip(label))
     }
 }
 
@@ -472,7 +490,10 @@ struct FindingInspector: View {
             Form {
                 Section {
                     VStack(alignment: .leading, spacing: 6) {
-                        SeverityLabel(severity: f.severity).font(.callout)
+                        HStack(spacing: 8) {
+                            SeverityLabel(severity: f.severity).font(.callout)
+                            if let label = f.sourceLabel { SourceCapsule(label: label) }
+                        }
                         Text(f.title).font(.headline)
                     }
                     .padding(.vertical, 4)
@@ -481,6 +502,9 @@ struct FindingInspector: View {
                     LabeledContent("Device", value: f.deviceIp)
                     if let p = f.port { LabeledContent("Port", value: "\(p)") }
                     if let c = f.cveId { LabeledContent("CVE", value: c) }
+                    if !f.cves.isEmpty {
+                        LabeledContent("CVEs") { Text(f.cves.joined(separator: ", ")).monospaced().textSelection(.enabled) }
+                    }
                     if let s = f.cvss { LabeledContent("CVSS", value: String(format: "%.1f", s)) }
                     LabeledContent("Confidence", value: f.confidence.label)
                     if f.kev { LabeledContent("Known exploited", value: "Yes") }

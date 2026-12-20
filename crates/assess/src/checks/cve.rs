@@ -52,11 +52,47 @@ fn finding(
     r: &Recognised,
     m: match_::CveMatch,
 ) -> AssessFinding {
-    let mut f = AssessFinding::new(ctx, check_id, m.severity);
+    cve_finding(
+        check_id,
+        &ctx.dev.summary.ip,
+        &ctx.dev.summary.mac,
+        ctx.port,
+        r,
+        m,
+    )
+}
+
+/// The finding for one CVE matched to a recognised product, without a check context (imported
+/// Nmap ports have none).
+pub(crate) fn cve_finding(
+    check_id: &str,
+    ip: &str,
+    mac: &str,
+    port: &PortDetail,
+    r: &Recognised,
+    m: match_::CveMatch,
+) -> AssessFinding {
+    let mut f = AssessFinding {
+        check_id: check_id.into(),
+        port: Some(port.port),
+        severity: m.severity,
+        title: String::new(),
+        evidence: String::new(),
+        remediation: String::new(),
+        device_ip: ip.into(),
+        device_mac: mac.into(),
+        cve_id: None,
+        cvss: None,
+        kev: false,
+        confidence: Confidence::Potential,
+        sources: vec![],
+        epss: None,
+        epss_percentile: None,
+        cves: vec![],
+    };
     let (display, version) = (&r.display, &r.version);
     f.title = format!("{display} {version} is affected by {}", m.cve_id);
-    f.remediation =
-        crate::remediation::cve_steps(display, version, &m, &ctx.port.service, ctx.port.port);
+    f.remediation = crate::remediation::cve_steps(display, version, &m, &port.service, port.port);
     match (&r.fingerprint, r.db) {
         (Some(fingerprint), Some(db)) => {
             let from = match r.evidence {
@@ -74,7 +110,7 @@ fn finding(
         _ => {
             f.evidence = format!(
                 "Detected version {display} {version} on port {} falls in the affected range of {} in the local CVE store (version match only, not confirmed).",
-                ctx.port.port, m.cve_id
+                port.port, m.cve_id
             );
         }
     }

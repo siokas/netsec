@@ -36,6 +36,7 @@ public final class NetworkStore {
     public let intel = IntelModel()
     /// The Assessment page's External posture card.
     public let external = ExternalModel()
+    public let imports = ImportModel()
     /// Bumped on every change so views can animate or throttle.
     public private(set) var revision: UInt64 = 0
     /// When paused, updates are buffered by the daemon-side snapshot instead.
@@ -51,6 +52,7 @@ public final class NetworkStore {
         self.client = client
         client.onConnected = { [weak self] in self?.subscribe() }
         client.onMessage = { [weak self] msg in self?.apply(msg) }
+        client.onDisconnected = { [weak self] in self?.imports.connectionLost() }
         dns.sender = { [weak self] on, done in self?.setResolver(on, completion: done) }
         tlsi.send = { [weak self] make, reply in
             guard let self else { return }
@@ -84,6 +86,20 @@ public final class NetworkStore {
             }
             self.request(make, reply: reply)
         }
+        imports.send = { [weak self] make, reply in
+            guard let self else { return }
+            guard self.client.state.isConnected else {
+                reply(.error(ErrorMsg(id: nil, code: ErrorCode.unavailable.rawValue, message: "Not connected to the daemon.")))
+                return
+            }
+            self.request(make, reply: reply)
+        }
+        // The daemon's `assessment_status` push after a commit, Match Again or remove does not reload
+        // the findings (only the end of a run does), so the import model asks once.
+        imports.onFindingsChanged = { [weak self] id in
+            guard let self, self.assess.selectedEngagementID == id else { return }
+            self.assess.loadFindings(id)
+        }
     }
 
     public func start() { client.start() }
@@ -104,6 +120,10 @@ public final class NetworkStore {
         failPending("The connection to the daemon was reset.")
         assess.reset()
         assess.supported = client.capabilities.contains("assess")
+        assess.pagedFindings = client.capabilities.contains("import")
+        // An import in progress died with the connection (the daemon drops its session).
+        imports.connectionLost()
+        imports.supported = client.capabilities.contains("import")
         tlsi.reset()
         tlsi.supported = client.capabilities.contains("tlsi")
         intel.reset()
@@ -393,6 +413,12 @@ public final class NetworkStore {
             devices[u.network] = rows
         case .engagements, .assessmentStatus, .assessFindings, .cveDbStatus, .report:
             assess.apply(msg)
+        case .importSession, .importPreview, .importResult, .imports:
+            imports.apply(msg)
+        case .error(let e) where e.id == nil:
+            // No id: the daemon could not say which request this answers (`rate_limited`, a frame
+            // it could not read). An import waiting for a reply must not wait forever.
+            imports.unmatchedError(e)
         case .tlsiStatus:
             tlsi.apply(msg)
         case .intelStatus:

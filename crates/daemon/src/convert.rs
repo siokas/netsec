@@ -250,6 +250,26 @@ pub fn assess_finding(s: &netsec_assess::StoredFinding) -> p::ProtoFinding {
         first_seen_ms: s.first_seen_ms,
         last_seen_ms: s.last_seen_ms,
         sources: f.sources.clone(),
+        cves: f.cves.clone(),
+    }
+}
+
+/// What an import kept and left out, as the protocol sends it.
+pub fn import_counts(c: netsec_assess::import::Counts) -> p::ImportCounts {
+    c.into()
+}
+
+/// One stored import record, as `get_imports` lists it.
+pub fn import_record(r: &netsec_assess::import::ImportRecord) -> p::ImportRecordInfo {
+    p::ImportRecordInfo {
+        tool: r.label.tool.into(),
+        scanner: r.label.scanner.clone(),
+        file_name: r.label.file_name.clone(),
+        file_sha256: r.label.file_sha256.clone(),
+        scan_started_ms: r.label.scan_started_ms,
+        imported_ms: r.imported_ms,
+        min_severity: r.min_severity,
+        counts: import_counts(r.counts),
     }
 }
 
@@ -425,10 +445,12 @@ mod tests {
                 sources: vec![],
                 epss,
                 epss_percentile: pct,
+                cves: vec![],
             },
             state: "open".into(),
             first_seen_ms: 1,
             last_seen_ms: 2,
+            parts: vec![],
         };
         let f = assess_finding(&mk(Some(0.5), Some(0.9)));
         assert_eq!((f.epss, f.epss_percentile), (Some(0.5), Some(0.9)));

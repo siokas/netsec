@@ -14,6 +14,7 @@ It needs no paid Apple Developer account: no Network Extension, no Endpoint Secu
 - Phase 5: TLS inspection. A watch-only HTTPS proxy, off until you create a local CA, trust it yourself and select apps. It shows the decrypted requests and responses of those apps in memory only. See [TLS inspection](#tls-inspection).
 
 - Phase 6: Assessment. It matches the services found by a Devices scan against a local CVE database, flags devices that are likely exposed to default credentials, optionally confirms a suspected CVE with a safe active check, and produces a BACKLOG-branded report for the client. Every active step is held inside an engagement (scope, time window, authorisation). See [Assessment](#assessment).
+- Imported results (part of Assessment): you can import an Nmap XML file or a Nessus `.nessus` file into an engagement. The hosts inside its scope and their findings are stored, matched against the CVE database where that applies, and shown and reported with netsec's own findings, marked with their source. See [Imported results](#imported-results).
 
 Threat intel: on request, it downloads public abuse.ch lists (Feodo Tracker, and with your own Auth-Key URLhaus and ThreatFox) and alerts when this Mac connects to or looks up a listed address or host. See [Threat intelligence](#threat-intelligence).
 - Passive fingerprinting. It adds the maker, operating system evidence and names to devices a scan has found, from traffic it already hears, without sending anything. See [Passive fingerprinting](#passive-fingerprinting).
@@ -58,7 +59,7 @@ The design and the phase history are in [docs/PROPOSAL.md](docs/PROPOSAL.md).
 | `crates/procmap` | socket → pid → executable / bundle / code signature |
 | `crates/scan` | `netsec-scan`: the Devices scanner (target checks, ARP discovery, TCP connect scan, read-only service probes, risk checks, OS guess) |
 | `crates/fingerprint` | `netsec-fingerprint`: passive device fingerprinting (the bundled IEEE MAC address table and its importer, p0f-style TCP signatures, DHCP, LLDP, CDP and SSDP readers, the in-memory evidence store). No I/O |
-| `crates/assess` | `netsec-assess`: the Assessment engine (SQLite CVE store with NVD, CISA KEV and EPSS updates, product recognition with bundled Rapid7 Recog fingerprints, version matching, the check plugins `cve.match`, `cred.exposure`, `verify.*` and `nuclei.http` (with a bundled safe subset of the Nuclei templates), the engagement gate, the audit log, the HTML report) |
+| `crates/assess` | `netsec-assess`: the Assessment engine (SQLite CVE store with NVD, CISA KEV and EPSS updates, product recognition with bundled Rapid7 Recog fingerprints, version matching, the check plugins `cve.match`, `cred.exposure`, `verify.*` and `nuclei.http` (with a bundled safe subset of the Nuclei templates), the engagement gate, the audit log, the HTML report, and the import of Nmap and Nessus results: stored hosts, staging, conversion to findings, merge) |
 | `crates/intel` | `netsec-intel`: the abuse.ch list parsers (Feodo Tracker, URLhaus, ThreatFox), a single-file ZIP reader, the local list store, the exact-match matcher and the update job. No FFI |
 | `crates/tlsi` | `netsec-tlsi`: the local CA and leaf certificates, the CONNECT proxy (tunnel or intercept), the HTTP/1.1 exchange parser, body previews and the bounded in-memory exchange store. No FFI |
 | `crates/dns` | `netsec-dns`: the forwarder (UDP and TCP on loopback, limits, decision trait) and `sysdns`, the configd session that adds and removes the DNS override |
@@ -287,6 +288,82 @@ The DNS client asks one question per query over UDP (3 s timeout, one retry, at 
 - crt.sh states no terms or limits, and the query form used, `?Identity=<domain>&deduplicate=Y&output=json`, is not documented by crt.sh, so it is a config value.
 - No test contacts a live DNS server, crt.sh or InternetDB: the tests use canned DNS answers and canned HTTPS answers. Apart from two format checks made while designing this (2026-12-19), the feature has not been run against the live services.
 
+### Imported results
+
+A consultant often has results from another scanner for the same client: an Nmap scan of a subnet behind another router, or a Nessus scan with credentials. The Imported results card on the Assessment page (in an engagement's detail) takes an Nmap XML file (`-oX`) or a Nessus v2 file (`.nessus`) and adds what it says about hosts inside the engagement's scope to the engagement's findings. They are shown with netsec's own findings, marked with the tool ("Nmap" or "Nessus"), and printed in the same report. The card appears only when the daemon has the `import` capability.
+
+An import sends nothing on the network. No active check (`verify.*`, `nuclei.http`, `cred.exposure`) ever runs on an imported host, and imported hosts are not added to the Devices inventory. The app reads the file; the daemon never parses it and never runs a program. It receives bounded records from the app and keeps those inside the scope. The app does not resolve external entities, and a file whose DOCTYPE declares entities is refused.
+
+**What is read from an Nmap file.** The root element must be `nmaprun`. For each `host` with `status state="up"` and an IPv4 `address`:
+- the MAC address, when there is one, and up to 8 `hostname` names;
+- for each `port` with `state="open"`: the number, `tcp` or `udp`, and from `service` the `name`, `product`, `version` and up to 8 `cpe` values. `http` with `tunnel="ssl"` is sent as `https`;
+- three single values that feed product recognition, from the scripts `banner`, `http-server-header` and `http-title`;
+- from scripts that report in Nmap's structured vulnerability form (a table with a `state` element): the script id, the title, the state and the CVE ids. `VULNERABLE` and `VULNERABLE (Exploitable)` are imported as "likely", `LIKELY VULNERABLE` as "potential". Other states are not imported.
+
+From the header it reads the Nmap version and the start time, and from `runstats` the finish time.
+
+**What is read from a `.nessus` file.** The root element must be `NessusClientData_v2`. For each `ReportHost` whose `host-ip` is an IPv4 address: the first `mac-address`, `host-fqdn` and `netbios-name` (as names), and `HOST_START_TIMESTAMP` and `HOST_END_TIMESTAMP` for the scan time. For each `ReportItem` with severity 1 to 4 (Low, Medium, High, Critical): `pluginID`, `pluginName`, `port`, `protocol`, the score (`cvss3_base_score`, else `cvss_base_score`), every `cve`, and the `synopsis` and `solution` texts. Items of severity 0 (informational) and compliance items are skipped.
+
+**What is never read.** Nessus `plugin_output`, `description` and `see_also`, and every other Nessus element. Nmap script output other than the three single values and the structured vulnerability tables above. Plugin output and free-form script output can hold passwords, hashes and configuration, and netsec needs none of it. The app does not put them in a record, so they never reach the daemon, `imports.json`, `assessments.json`, the audit log or the report. A host whose address is IPv6 is skipped and only counted.
+
+**Scope.** A host is kept when its address is inside one of the engagement's private ranges or is exactly one of its public addresses. Any other host is counted and dropped. Its address is not written to `imports.json`, `assessments.json` or the audit log: the preview shows up to 20 dropped addresses on screen, from memory, and the audit entry carries only the count. The scope is read again at commit, so a host that left it in between is dropped. The engagement's time window is not checked, because nothing is sent; the preview warns when the scan was taken outside it.
+
+**The import session.** The app picks the file, reads it (at most 512 MiB) and sends it in four steps. Nothing is stored before the last one.
+1. `import_begin` opens a session for one engagement and file. The app sends the tool, the file's SHA-256 and the minimum severity. The picker offers Low (the default), Medium, High and Critical; changing it sends the file again.
+2. `import_batch`, repeated: the app sends up to 512 hosts each (fewer when the batch would not fit in one 1 MiB frame). The daemon keeps hosts inside the scope and, for Nessus, findings at or above the minimum, and counts the rest. Nmap script findings are checked against the minimum at commit, once their severity is known (High when a CVE is known-exploited), so the preview counts none of them as below the minimum.
+3. `import_finish` returns a preview: hosts kept, hosts outside the scope, hosts skipped as IPv6, ports, findings by severity, findings below the minimum and warnings.
+4. `import_commit` stores it, or `import_cancel` drops it.
+
+The app starts the requests of a session at least 100 ms apart, well under the daemon's limit of 20 requests a second. If the daemon still answers with an error it cannot tie to a request (for example `rate_limited`), the import stops with that error's text.
+
+The preview's warnings are: the scan was taken outside the engagement's time window; this file (same SHA-256) was imported before; the CVE database is empty, so Nmap hosts are matched only after you update it and press Match Again. A commit also warns when the CVE database could not be read, so known-vulnerability matching was skipped.
+
+Only one session is open at a time (`busy` for a second one). A session is dropped when it sees no request for 10 minutes (checked when the next import request arrives), when its connection closes, or when its engagement is closed. A commit needs an active engagement and the daemon's job slot, which it shares with device runs, CVE updates and external runs (`busy` when taken). It runs inside the daemon's assessment actor, so nothing else starts while it runs.
+
+**Limits.**
+- File: 512 MiB (checked by the app).
+- Per staged import: 4,096 hosts, 5,000 findings and 65,536 open ports. Past one of them the session is dropped, with a message that suggests a higher minimum severity or a narrower file (for ports: split the file).
+- Per host: 1,024 ports, 2,000 findings and 8 names. Per port: 8 CPEs. Per finding: 100 CVE ids.
+- Text, reduced to printable ASCII: title 256 bytes; synopsis, solution and banner 1 KiB; `Server` header and page title 256 bytes. The file name keeps any character except control and format characters, up to 128 bytes; the app cuts a longer name on a character boundary, keeping the extension.
+- A commit is refused when it would leave more than 4,096 stored hosts, or more than 262,144 stored open ports, for one tool in one engagement. The staged import is kept, so you can remove the earlier import and commit again.
+- `imports.json` keeps the last 20 import records of each engagement. When a record has to go, the oldest one that is not the newest of its tool goes, so a tool with stored hosts always keeps its newest record. The card shows a row for each tool with stored hosts: its stored host total and its newest file.
+
+**What is stored.** `imports.json` holds, per engagement, the import records (tool, scanner version, file name, SHA-256, scan start, import time, minimum severity, counts) and, per tool, the kept hosts: address, MAC and names. Nmap hosts also keep their ports (service, product, version, CPEs, banner, `Server` header and page title), because Match Again needs them. Nessus hosts keep no ports. Each stored host also keeps the file it came from (name, SHA-256, scanner, scan times) and that import's minimum severity, for Match Again. The findings are stored with the assessment, in `assessments.json`. A finding now keeps one contribution for each reporting party (`netsec`, `import.nmap`, `import.nessus`), and what the app and the report show is derived from them: the highest severity and confidence, the evidence of each party, and the union of the sources. An `assessments.json` written by an earlier build loads unchanged.
+
+**What becomes a finding.**
+
+| From | Check id | Confidence | Notes |
+|---|---|---|---|
+| Nessus item | `import.nessus/<plugin id>` | likely (always; the daemon does not take another value from the app) | One finding per plugin and port, not per CVE. Severity from the plugin. The evidence starts "Reported by Nessus plugin ... not verified by netsec." and continues with the synopsis; the remediation is the plugin's `solution`. The CVE ids are listed in the evidence and kept on the finding as `cves`. Known-exploited and EPSS are read from the local CVE database when it has the ids |
+| Nmap vulnerability script | `import.nmap/<script id>` | likely or potential, from the state (anything else the app sends becomes likely) | Medium, or High when one of its CVEs is in the local known-exploited list. The remediation is a fixed line: confirm on the device, then update or restrict the service |
+| Nmap service matched by netsec | `cve.match` | potential | An open port with an application CPE is looked up by that vendor, product and version. Other ports are turned into the record a Devices scan would store and go through product recognition. Known-exploited, EPSS and the remediation steps are as for a Devices finding. The title uses Nmap's product text when there is one |
+
+Imported findings list `import.nessus` or `import.nmap` in `sources`, and not the per-plugin check id. A CVE finding matched from an imported Nmap service that netsec's own device run also reports (same address, port and CVE) stays one finding and names the tool as a further source. Nessus items and Nmap script findings have their own check ids, so they are always findings of their own. UDP ports are imported and matched, and the title says UDP. The finding key has no protocol, so the same check on TCP and UDP of one port number is one finding. Imported findings can be acknowledged on the page, as before.
+
+**The replace rule.** Importing a file from a tool replaces what that tool said about each host in the file. Hosts of that tool that are not in the file stay as they are. A host's MAC is the one in the file, else the one that existing findings of the engagement carry for that address.
+
+**When a finding is resolved.**
+- A device run resolves only what netsec reported. It never resolves what Nmap or Nessus reported.
+- A newer file of a tool removes that tool's contribution from the findings of every host the file contains and that it no longer reports. A host the file does not contain is not touched.
+- A finding with no contribution left is resolved. It keeps its last text in the list and reopens when any party reports it again.
+- **Minimum severity.** A finding left out of a file because of the minimum severity is not "no longer reported". When a newer file covers a host with a higher minimum, that tool's earlier findings of the host below the new minimum are deleted, not resolved, because nothing was fixed. A finding no other party reports goes with them.
+
+**Match Again.** After a CVE database update, Match Again matches the stored Nmap hosts again. It also refreshes known-exploited and EPSS on every imported finding from its CVE ids, and the severity of Nmap script findings. It needs an active engagement and a CVE database with data, is refused with `busy` while the job slot is taken, and sends nothing. Each host is matched with the file it was imported from and that import's minimum severity: findings below it are left out, and an Nmap CVE finding of the host that is no longer matched is deleted when below that minimum, else resolved. Hosts whose address is no longer in the engagement's scope are skipped, and their findings are left as they are. A commit of an Nmap file while the CVE database is empty matches nothing and keeps the existing Nmap CVE findings. A vulnerability-database error never resolves existing findings: a commit and Match Again both say so in their result's `warnings`, and the card shows it. Match Again, like a commit and a removal, announces `assessment_status` on the `assess` topic.
+
+**Remove.** Remove deletes everything one tool imported into the engagement: its hosts, its import records and its contribution to every finding. A finding no other party reports is deleted, not resolved. Already-resolved findings that the tool reported are deleted too, so no finding names the tool or its files afterwards. Use it after importing into the wrong engagement. It is allowed on a closed engagement.
+
+**The report.** Findings reported only by imports are printed in their own section, "Reported by other tools", grouped by tool, with the sentence that netsec did not verify them. The executive summary counts them separately, and they are not under "Confirmed and likely findings". The authorisation section gains an "Imported results" table: tool and version, file name, the first 16 characters of the SHA-256, scan date, import date, hosts kept, hosts out of scope and the minimum severity. An import never changes the start or finish time of a device run. When the assessment exists only because of an import, the methodology line says that netsec ran no device assessment for this engagement and that the findings come from the imported files.
+
+**Audit.** Each import writes one audit entry before anything is stored: check id `import.nmap` or `import.nessus`, target the file name and the first 16 hex characters of its SHA-256, `intrusive` false, and "nothing (imported N hosts and M findings from a file; K hosts outside the scope were dropped)". A removal writes one with target `removed`. If the entry cannot be written, nothing is stored. If saving fails after the entry was written, a second entry records that nothing was stored.
+
+**Configuration.** In `[import]` of `netsecd.toml`: `enabled` (default `true`) and `path` (default `/usr/local/etc/netsec/imports.json`, absolute). Unknown keys are refused. Import also needs assessment to be allowed (not replay mode, not `--no-assess`, `assess.enabled = true`); otherwise the import requests reply `unavailable`. `get_tools` lists `assess.import`. If `imports.json` is damaged, import requests are refused with a message naming the file, and the file is never overwritten; move it aside to start again.
+
+**Not verified.**
+- The Nmap XML and `.nessus` element and attribute names were written from the formats' published layout without a sample file, not checked against real exported files: no `nmap` binary and no sample `.nessus` file were available. Least certain are, for Nessus, `HOST_START_TIMESTAMP` and `HOST_END_TIMESTAMP`, `cvss3_base_score`, the compliance markers and a `mac-address` tag with several lines; for Nmap, the layout and state strings of the vulnerability tables, `hostscript`, `@tunnel` and `runstats/finished@time`. The test files are synthetic and hand-written. If a real file differs, the import may skip data.
+- The import flow in the app was compiled and unit-tested, but not clicked through by hand against a running daemon.
+- How long a commit takes for the largest allowed import (4,096 hosts) was not measured. It runs inside the daemon's assessment actor.
+- Whether the licence terms of the scanner vendors allow their plugin texts (titles, synopsis, solution) to be reproduced in a report delivered to a client was not checked. The person using the import has to confirm it.
+
 ## TLS inspection
 
 The TLS Inspection page shows the HTTPS requests and responses of apps you select. It is off until you create a local CA, trust it yourself and select at least one app. It is watch-only: nothing is modified, blocked or injected.
@@ -432,6 +509,7 @@ make status
 | Created by the daemon when you select apps for TLS inspection: selected apps and bypass list (root, 0600) | `/usr/local/etc/netsec/tlsi.json` |
 | Created by the daemon when you use Assessment: engagements (root, 0600) | `/usr/local/etc/netsec/engagements.json` |
 | Created by the daemon when you run an assessment: findings per engagement (root, 0600) | `/usr/local/etc/netsec/assessments.json` |
+| Created by the daemon when you import Nmap or Nessus results: the imported hosts and import records per engagement (root, 0600). The imported findings are in `assessments.json` | `/usr/local/etc/netsec/imports.json` |
 | Created by the daemon when you run external checks: the last external result per engagement (root, 0600) | `/usr/local/etc/netsec/external.json` |
 | Created by the daemon when you update the threat-intel lists: the lists (root, 0600) | `/usr/local/etc/netsec/intel.json` |
 | Created by the daemon when you update the CVE database: the CVE store (root, 0600), with SQLite's `cve.db-wal` and `cve.db-shm` beside it while it is open | `/usr/local/etc/netsec/cve.db` |
@@ -477,9 +555,9 @@ make verify-removed
 1. Stops the daemon (`launchctl bootout system/com.netsec.daemon`). A daemon that stops normally removes its pf rules and releases its pf token itself.
 2. Flushes the pf anchor `com.apple/netsec`.
 3. Releases a leftover pf token from `/var/run/netsecd.pftoken`, if one exists (`pfctl -X <token>`, only when the file holds a plain number).
-4. Deletes every path in the install table above, including the configuration, your rules, the device inventory, the resolver choice, the engagements, findings, external results, CVE database and threat-intel lists, `/usr/local/var/netsec` (with the audit log) and the logs. The DNS override itself needs no cleanup: it exists only in the memory of the running daemon's configd session.
+4. Deletes every path in the install table above, including the configuration, your rules, the device inventory, the resolver choice, the engagements, findings, imported results, external results, CVE database and threat-intel lists, `/usr/local/var/netsec` (with the audit log) and the logs. The DNS override itself needs no cleanup: it exists only in the memory of the running daemon's configd session.
 
-`verify-removed` checks each one (including `cve.db`, `intel.json`, `external.json` and `assess-audit.log` by name), checks that netsec's own DNS entry `State:/Network/Service/netsec/DNS` is gone (a failed `scutil` read counts as a failure, not as clean), and prints `netsec is fully removed.` when nothing is left.
+`verify-removed` checks each one (including `cve.db`, `intel.json`, `external.json`, `imports.json` and `assess-audit.log` by name), checks that netsec's own DNS entry `State:/Network/Service/netsec/DNS` is gone (a failed `scutil` read counts as a failure, not as clean), and prints `netsec is fully removed.` when nothing is left.
 
 To check by hand:
 
@@ -491,7 +569,7 @@ ls /usr/local/libexec/netsecd /usr/local/etc/netsec /var/log/netsec \
    /var/run/netsecd.pftoken /Applications/Netsec.app   # "No such file or directory" for each
 ls /usr/local/var/netsec                         # "No such file or directory"
 ls /usr/local/etc/netsec/cve.db /usr/local/etc/netsec/intel.json \
-   /usr/local/etc/netsec/external.json \
+   /usr/local/etc/netsec/external.json /usr/local/etc/netsec/imports.json \
    /usr/local/var/netsec/assess-audit.log         # "No such file or directory" for each
 echo "show State:/Network/Service/netsec/DNS" | scutil   # "No such key"
 sudo pfctl -a com.apple/netsec -s rules          # no output
@@ -559,6 +637,11 @@ One trace stays outside this list. macOS keeps a record of past background items
 - **Assessment: the CVE database is manual.** It is only as fresh as your last update, and an empty one blocks runs.
 - **Assessment: reports are one frame.** A very large report may need findings acknowledged or resolved, or the scope narrowed. A device inventory older than 24 hours still runs, with a warning.
 - **External posture: email records, certificate logs and Shodan only.** No DNSSEC, CAA, MTA-STS, TLS-RPT or BIMI checks. DKIM selectors cannot be listed, so "no key found" covers only the selectors tried. The domain entered is taken as the organisational domain. Public addresses are IPv4 only. There are no scheduled runs, and external findings cannot be acknowledged. See [External posture](#external-posture).
+- **Imported results: a narrower file resolves what the earlier file reported.** A file replaces what its tool said about each host in it, so a rescan with fewer ports or plugins resolves the findings it no longer contains for those hosts. See [Imported results](#imported-results).
+- **Imported results: no network identity.** A file does not say which network it was taken on, so two sites with the same private range cannot be told apart. You choose the engagement.
+- **Imported results: the report is still one frame.** The findings list is paged, the report is not. A large import can push the report over 1 MiB; the message then suggests importing again with a higher minimum severity.
+- **Imported results: TCP and UDP share a key.** The same check on TCP and UDP of one port number is one finding.
+- **Imported results: a narrower scope does not prune them.** Results imported for an address later removed from the engagement's scope stay until the import is removed. Match Again skips such hosts.
 - **Threat intel: exact hosts, public lists, this Mac only.** A subdomain of a listed host does not match, a match is not proof of infection, and the URLhaus and ThreatFox parsers have not been verified against a live keyed download. See [Threat intelligence](#threat-intelligence).
 - **TLS inspection: your Mac only, selected apps only.** It does not see apps that ignore the system proxy, QUIC or HTTP/3, or HTTP/2-only hosts. See [TLS inspection](#tls-inspection).
 - **Packets pf drops never reach capture**, so blocked connection attempts do not show up as flows.

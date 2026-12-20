@@ -12,7 +12,7 @@ mod types;
 mod validate;
 
 pub use types::*;
-pub use validate::{ValidationError, limits};
+pub use validate::{ValidationError, is_format_char, limits};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -55,7 +55,7 @@ pub enum ClientMessage {
     StartAssessment(StartAssessment),
     CancelAssessment(Simple),
     /// Assessment findings of one engagement (`get_findings` is the alerts).
-    GetAssessFindings(EngagementRef),
+    GetAssessFindings(GetAssessFindings),
     AcknowledgeFinding(AcknowledgeFinding),
     UpdateCveDb(UpdateCveDb),
     CancelCveUpdate(Simple),
@@ -79,6 +79,15 @@ pub enum ClientMessage {
     StartExternal(StartExternal),
     CancelExternal(Simple),
     GetExternal(EngagementRef),
+    // Import of Nmap and Nessus results (see `docs/PROTOCOL.md`). Capability `import`.
+    ImportBegin(ImportBegin),
+    ImportBatch(ImportBatch),
+    ImportFinish(ImportFinish),
+    ImportCommit(ImportRef),
+    ImportCancel(ImportRef),
+    RematchImports(EngagementRef),
+    RemoveImport(ImportToolRef),
+    GetImports(EngagementRef),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -326,6 +335,14 @@ pub enum ServerMessage {
     IntelStatus(IntelStatus),
     /// Reply to `start_external` and `get_external`; pushed on the `external` topic.
     ExternalPosture(ExternalPosture),
+    /// Reply to `import_begin`.
+    ImportSession(ImportSession),
+    /// Reply to `import_finish`.
+    ImportPreview(ImportPreview),
+    /// Reply to `import_commit`, `rematch_imports` and `remove_import`.
+    ImportResult(ImportResult),
+    /// Reply to `get_imports`.
+    Imports(Imports),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -593,7 +610,8 @@ impl ClientMessage {
             | Self::GetCveDbStatus(m) => m.id,
             Self::CreateEngagement(m) => m.id,
             Self::UpdateEngagement(m) => m.id,
-            Self::CloseEngagement(m) | Self::GetAssessFindings(m) | Self::GetReport(m) => m.id,
+            Self::CloseEngagement(m) | Self::GetReport(m) => m.id,
+            Self::GetAssessFindings(m) => m.id,
             Self::SetIntrusive(m) => m.id,
             Self::StartAssessment(m) => m.id,
             Self::AcknowledgeFinding(m) => m.id,
@@ -611,7 +629,12 @@ impl ClientMessage {
             Self::UpdateIntel(m) => m.id,
             Self::StartExternal(m) => m.id,
             Self::CancelExternal(m) => m.id,
-            Self::GetExternal(m) => m.id,
+            Self::GetExternal(m) | Self::RematchImports(m) | Self::GetImports(m) => m.id,
+            Self::ImportBegin(m) => m.id,
+            Self::ImportBatch(m) => m.id,
+            Self::ImportFinish(m) => m.id,
+            Self::ImportCommit(m) | Self::ImportCancel(m) => m.id,
+            Self::RemoveImport(m) => m.id,
         }
     }
 }

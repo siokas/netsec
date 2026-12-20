@@ -169,6 +169,15 @@
           "items": {
             "$ref": "#/$defs/ProtoFinding"
           }
+        },
+        "total": {
+          "description": "Number of findings the engagement has; present when the request paged.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
         }
       },
       "required": [
@@ -1286,6 +1295,23 @@
               "format": "uint64",
               "minimum": 0
             },
+            "limit": {
+              "description": "1..=200.",
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint32",
+              "minimum": 0
+            },
+            "offset": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint32",
+              "minimum": 0
+            },
             "type": {
               "type": "string",
               "const": "get_assess_findings"
@@ -1811,6 +1837,298 @@
             "type": {
               "type": "string",
               "const": "get_external"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "engagement_id"
+          ]
+        },
+        {
+          "description": "Opens an import session for one file. Replies `import_session`.",
+          "type": "object",
+          "properties": {
+            "engagement_id": {
+              "type": "string"
+            },
+            "file_name": {
+              "type": "string"
+            },
+            "file_sha256": {
+              "description": "SHA-256 of the file, 64 lower-case hex characters.",
+              "type": "string"
+            },
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "min_severity": {
+              "$ref": "#/$defs/Severity"
+            },
+            "scan_ended_ms": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            },
+            "scan_started_ms": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            },
+            "scanner": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "tool": {
+              "$ref": "#/$defs/ImportTool"
+            },
+            "type": {
+              "type": "string",
+              "const": "import_begin"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "engagement_id",
+            "tool",
+            "file_name",
+            "file_sha256",
+            "min_severity"
+          ]
+        },
+        {
+          "description": "One batch of hosts of an open session (at most 512).",
+          "type": "object",
+          "properties": {
+            "hosts": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/ImportHost"
+              }
+            },
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "import_id": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "import_batch"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "import_id",
+            "hosts"
+          ]
+        },
+        {
+          "description": "Ends the batches. Replies `import_preview`.",
+          "type": "object",
+          "properties": {
+            "hosts_ipv6": {
+              "description": "Hosts the app skipped because they have no IPv4 address.",
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "import_id": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "scan_ended_ms": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            },
+            "scan_started_ms": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            },
+            "scanner": {
+              "description": "What the full pass over the file found; each one that is present replaces the value\nfrom `import_begin` (which only knew the file's header).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "type": "string",
+              "const": "import_finish"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "import_id",
+            "hosts_ipv6"
+          ]
+        },
+        {
+          "description": "`import_commit` and `import_cancel`.",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "import_id": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "import_commit"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "import_id"
+          ]
+        },
+        {
+          "description": "`import_commit` and `import_cancel`.",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "import_id": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "import_cancel"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "import_id"
+          ]
+        },
+        {
+          "description": "Names one engagement (`close_engagement`, `get_assess_findings`, `get_report`).",
+          "type": "object",
+          "properties": {
+            "engagement_id": {
+              "type": "string"
+            },
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "rematch_imports"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "engagement_id"
+          ]
+        },
+        {
+          "description": "`remove_import`: forgets everything one tool imported into an engagement.",
+          "type": "object",
+          "properties": {
+            "engagement_id": {
+              "type": "string"
+            },
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "tool": {
+              "$ref": "#/$defs/ImportTool"
+            },
+            "type": {
+              "type": "string",
+              "const": "remove_import"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "engagement_id",
+            "tool"
+          ]
+        },
+        {
+          "description": "Names one engagement (`close_engagement`, `get_assess_findings`, `get_report`).",
+          "type": "object",
+          "properties": {
+            "engagement_id": {
+              "type": "string"
+            },
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "get_imports"
             }
           },
           "additionalProperties": false,
@@ -3163,6 +3481,450 @@
         "value"
       ]
     },
+    "ImportCounts": {
+      "description": "What an import kept and what it left out.",
+      "type": "object",
+      "properties": {
+        "findings_below_min": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "findings_kept": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "hosts_ipv6": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "hosts_kept": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "hosts_out_of_scope": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "ports": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "hosts_kept",
+        "hosts_out_of_scope",
+        "hosts_ipv6",
+        "ports",
+        "findings_kept",
+        "findings_below_min"
+      ]
+    },
+    "ImportFinding": {
+      "type": "object",
+      "properties": {
+        "confidence": {
+          "$ref": "#/$defs/Confidence"
+        },
+        "cves": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "cvss": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "float"
+        },
+        "port": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "proto": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ImportProto"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "ref": {
+          "description": "The tool's own id for the finding (a plugin id, a script name), `a-z 0-9 -`.",
+          "type": "string"
+        },
+        "severity": {
+          "$ref": "#/$defs/Severity"
+        },
+        "solution": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "synopsis": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "ref",
+        "title",
+        "severity",
+        "confidence"
+      ]
+    },
+    "ImportHost": {
+      "type": "object",
+      "properties": {
+        "findings": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/ImportFinding"
+          }
+        },
+        "ip": {
+          "description": "Dotted IPv4 address.",
+          "type": "string"
+        },
+        "mac": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "names": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "ports": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/ImportPort"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "ip"
+      ]
+    },
+    "ImportPort": {
+      "type": "object",
+      "properties": {
+        "banner": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "cpes": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "http_server": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "http_title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "port": {
+          "type": "integer",
+          "format": "uint16",
+          "maximum": 65535,
+          "minimum": 0
+        },
+        "product": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "proto": {
+          "$ref": "#/$defs/ImportProto"
+        },
+        "service": {
+          "type": "string"
+        },
+        "version": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "port",
+        "proto",
+        "service"
+      ]
+    },
+    "ImportPreview": {
+      "description": "Reply to `import_finish`: what a commit would store.",
+      "type": "object",
+      "properties": {
+        "by_severity": {
+          "description": "Kept findings per severity: info, low, medium, high, critical.",
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "format": "uint32",
+            "minimum": 0
+          },
+          "maxItems": 5,
+          "minItems": 5
+        },
+        "counts": {
+          "$ref": "#/$defs/ImportCounts"
+        },
+        "dropped_sample": {
+          "description": "At most 20 dropped addresses, for the screen only.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "id": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "import_id": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "import_id",
+        "counts",
+        "by_severity",
+        "dropped_sample",
+        "warnings"
+      ]
+    },
+    "ImportProto": {
+      "type": "string",
+      "enum": [
+        "tcp",
+        "udp"
+      ]
+    },
+    "ImportRecordInfo": {
+      "description": "One stored import, as the list shows it.",
+      "type": "object",
+      "properties": {
+        "counts": {
+          "$ref": "#/$defs/ImportCounts"
+        },
+        "file_name": {
+          "type": "string"
+        },
+        "file_sha256": {
+          "type": "string"
+        },
+        "imported_ms": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "min_severity": {
+          "$ref": "#/$defs/Severity"
+        },
+        "scan_started_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "scanner": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tool": {
+          "$ref": "#/$defs/ImportTool"
+        }
+      },
+      "required": [
+        "tool",
+        "file_name",
+        "file_sha256",
+        "imported_ms",
+        "min_severity",
+        "counts"
+      ]
+    },
+    "ImportResult": {
+      "description": "Reply to `import_commit`, `rematch_imports` and `remove_import`.",
+      "type": "object",
+      "properties": {
+        "added": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "counts": {
+          "$ref": "#/$defs/ImportCounts"
+        },
+        "engagement_id": {
+          "type": "string"
+        },
+        "id": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "removed": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "resolved": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "updated": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "warnings": {
+          "description": "What the user should know about this result (at most 8, each at most 256 bytes),\ne.g. that known-vulnerability matching was skipped.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "required": [
+        "engagement_id",
+        "counts",
+        "added",
+        "updated",
+        "resolved",
+        "removed"
+      ]
+    },
+    "ImportSession": {
+      "description": "Reply to `import_begin`.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "import_id": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "import_id"
+      ]
+    },
+    "ImportTool": {
+      "description": "Where an imported result came from.",
+      "type": "string",
+      "enum": [
+        "nmap",
+        "nessus"
+      ]
+    },
+    "Imports": {
+      "description": "Reply to `get_imports`.",
+      "type": "object",
+      "properties": {
+        "engagement_id": {
+          "type": "string"
+        },
+        "id": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "nessus_hosts": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "nmap_hosts": {
+          "type": "integer",
+          "format": "uint32",
+          "minimum": 0
+        },
+        "records": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ImportRecordInfo"
+          }
+        }
+      },
+      "required": [
+        "engagement_id",
+        "records",
+        "nmap_hosts",
+        "nessus_hosts"
+      ]
+    },
     "IntelFeedState": {
       "description": "Outcome of a list's last update.",
       "oneOf": [
@@ -3907,6 +4669,13 @@
             "string",
             "null"
           ]
+        },
+        "cves": {
+          "description": "CVE ids the finding names (imported results); empty for device checks.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         },
         "cvss": {
           "type": [
@@ -5058,6 +5827,62 @@
             }
           },
           "$ref": "#/$defs/ExternalPosture",
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Reply to `import_begin`.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "import_session"
+            }
+          },
+          "$ref": "#/$defs/ImportSession",
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Reply to `import_finish`.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "import_preview"
+            }
+          },
+          "$ref": "#/$defs/ImportPreview",
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Reply to `import_commit`, `rematch_imports` and `remove_import`.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "import_result"
+            }
+          },
+          "$ref": "#/$defs/ImportResult",
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Reply to `get_imports`.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "imports"
+            }
+          },
+          "$ref": "#/$defs/Imports",
           "required": [
             "type"
           ]

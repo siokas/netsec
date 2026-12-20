@@ -5,6 +5,8 @@ use netsec_assess::external::{
     CHECK_CT, CHECK_DMARC, CHECK_EXPOSURE, CHECK_SPF, DomainHostnames, STEP_CT, STEP_EMAIL,
     STEP_EXPOSURE, StepStatus,
 };
+use netsec_assess::import::{Counts, EngagementImports, FileLabel, ImportRecord, Tool};
+use netsec_assess::run::Part;
 use netsec_assess::{
     AssessFinding, Assessment, AuditEntry, Engagement, EngagementState, ExternalFinding,
     ExternalRecord, StepState, StoredFinding, render_report,
@@ -49,10 +51,12 @@ fn f(title: &str, sev: Severity, conf: Confidence, kev: bool, cvss: Option<f32>)
             sources: vec!["cve-match".into(), "banner".into()],
             epss: None,
             epss_percentile: None,
+            cves: vec![],
         },
         state: "open".into(),
         first_seen_ms: 0,
         last_seen_ms: 0,
+        parts: vec![],
     }
 }
 
@@ -64,6 +68,7 @@ fn asm(findings: Vec<StoredFinding>) -> Assessment {
         state: "done".into(),
         findings,
         epss_info: None,
+        import_only: false,
     }
 }
 
@@ -82,6 +87,7 @@ fn render(e: &Engagement, a: &Assessment) -> String {
     render_report(
         e,
         Some(a),
+        None,
         None,
         &audit(),
         "0.1.0",
@@ -201,7 +207,7 @@ fn escapes_injected_markup() {
     e.authorised_by = "<b>x</b>".into();
     let mut au = audit();
     au[0].sent = "<script>sent</script>".into();
-    let h = render_report(&e, Some(&asm(vec![bad])), None, &au, "<v>", 0, 0);
+    let h = render_report(&e, Some(&asm(vec![bad])), None, None, &au, "<v>", 0, 0);
     assert!(!h.contains("<script"), "no raw script tag may appear");
     assert!(!h.contains("<img"));
     assert!(h.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
@@ -218,7 +224,16 @@ fn resolved_findings_are_excluded() {
 
 #[test]
 fn empty_report_renders() {
-    let h = render_report(&eng("X"), Some(&asm(vec![])), None, &[], "0.1.0", 0, 0);
+    let h = render_report(
+        &eng("X"),
+        Some(&asm(vec![])),
+        None,
+        None,
+        &[],
+        "0.1.0",
+        0,
+        0,
+    );
     assert!(h.contains("</html>"));
     assert!(h.contains("No findings in this category."));
     assert!(h.contains("1970-01-01"));
@@ -346,7 +361,16 @@ fn recommended_actions_keep_different_actions_apart_and_escape_them() {
 
 #[test]
 fn no_findings_means_no_recommended_actions() {
-    let h = render_report(&eng("X"), Some(&asm(vec![])), None, &[], "0.1.0", 0, 0);
+    let h = render_report(
+        &eng("X"),
+        Some(&asm(vec![])),
+        None,
+        None,
+        &[],
+        "0.1.0",
+        0,
+        0,
+    );
     assert!(!h.contains("Recommended actions"));
 }
 
@@ -418,6 +442,7 @@ fn render_ext(e: &Engagement, a: Option<&Assessment>, r: Option<&ExternalRecord>
         e,
         a,
         r,
+        None,
         &audit(),
         "0.1.0",
         1_796_400_000_000,
@@ -616,4 +641,187 @@ fn report_without_device_assessment() {
     assert!(!h.contains("Methodology"));
     assert!(h.contains("<h2>External posture</h2>"));
     assert!(h.contains("Appendix: record of authorised activity"));
+}
+
+// ---- imported results ----
+
+fn imported(title: &str, tool: Tool, with_netsec: bool) -> StoredFinding {
+    let mut s = f(title, Severity::High, Confidence::Likely, false, Some(7.5));
+    s.finding.check_id = "import.nessus".into();
+    s.finding.sources = vec!["Nessus plugin 1".into()];
+    let mut parts = vec![Part {
+        party: tool.party().into(),
+        finding: s.finding.clone(),
+    }];
+    if with_netsec {
+        parts.insert(
+            0,
+            Part {
+                party: "netsec".into(),
+                finding: s.finding.clone(),
+            },
+        );
+    }
+    s.parts = parts;
+    s
+}
+
+fn imports(file: &str, scanner: Option<&str>) -> EngagementImports {
+    EngagementImports {
+        engagement_id: "eng-1".into(),
+        records: vec![ImportRecord {
+            label: FileLabel {
+                tool: Tool::Nessus,
+                file_name: file.into(),
+                file_sha256: "0123456789abcdef0123456789abcdef".into(),
+                scanner: scanner.map(Into::into),
+                scan_started_ms: Some(1_796_400_000_000),
+                scan_ended_ms: None,
+            },
+            imported_ms: 1_796_550_000_000,
+            min_severity: Severity::Medium,
+            counts: Counts {
+                hosts_kept: 3,
+                hosts_out_of_scope: 2,
+                ..Counts::default()
+            },
+        }],
+        nmap_hosts: vec![],
+        nessus_hosts: vec![],
+    }
+}
+
+fn render_imp(a: &Assessment, im: Option<&EngagementImports>) -> String {
+    render_report(
+        &eng("X"),
+        Some(a),
+        None,
+        im,
+        &audit(),
+        "0.1.0",
+        1_796_400_000_000,
+        1_796_600_000_000,
+    )
+}
+
+/// The text of the `<section>` whose heading is `title`.
+fn sect<'a>(html: &'a str, title: &str) -> Option<&'a str> {
+    let at = html.find(&format!("<h2>{title}</h2>"))?;
+    let from = html[..at].rfind("<section")?;
+    let to = html[at..].find("</section>")? + at;
+    Some(&html[from..to])
+}
+
+#[test]
+fn imported_only_findings_get_their_own_section() {
+    let a = asm(vec![
+        f("Own", Severity::High, Confidence::Confirmed, false, None),
+        imported("Nessus plugin X", Tool::Nessus, false),
+    ]);
+    let h = render_imp(&a, None);
+    assert!(h.contains("Reported by other tools"));
+    assert!(h.contains("netsec did not verify them"));
+    assert!(h.contains("<h3>Nessus</h3>"));
+    let other = sect(&h, "Reported by other tools").unwrap();
+    assert!(other.contains("Nessus plugin X"));
+    let firm = sect(&h, "Confirmed and likely findings").unwrap();
+    assert!(!firm.contains("Nessus plugin X") && firm.contains("Own"));
+    let pot = sect(&h, "Potential \u{2014} needs confirmation").unwrap();
+    assert!(!pot.contains("Nessus plugin X"));
+}
+
+#[test]
+fn finding_netsec_also_reports_stays_in_its_section() {
+    let a = asm(vec![imported("Shared one", Tool::Nessus, true)]);
+    let h = render_imp(&a, None);
+    assert!(!h.contains("Reported by other tools"));
+    assert!(
+        sect(&h, "Confirmed and likely findings")
+            .unwrap()
+            .contains("Shared one")
+    );
+    assert!(!h.contains("reported by other tools and imported"));
+}
+
+#[test]
+fn summary_counts_imported_separately() {
+    let a = asm(vec![
+        f("Own", Severity::High, Confidence::Confirmed, false, None),
+        imported("A", Tool::Nessus, false),
+        imported("B", Tool::Nmap, false),
+    ]);
+    let h = render_imp(&a, None);
+    assert!(h.contains("2 open findings were reported by other tools and imported."));
+    assert!(h.contains("<strong>3</strong> finding(s) in total"));
+    assert!(h.contains("Confirmed: 1, Likely: 0, Potential: 0"));
+    assert!(h.contains("<h3>Nmap</h3>"));
+}
+
+#[test]
+fn import_only_assessment_has_its_own_methodology_line() {
+    let mut a = asm(vec![imported("A", Tool::Nessus, false)]);
+    a.import_only = true;
+    let h = render_imp(&a, Some(&imports("scan.nessus", None)));
+    assert!(h.contains("netsec ran no device assessment"));
+    assert!(!h.contains("Checks were run against that inventory"));
+    let h = render_imp(&asm(vec![]), None);
+    assert!(h.contains("Checks were run against that inventory"));
+}
+
+#[test]
+fn imported_results_table_lists_the_file() {
+    let a = asm(vec![imported("A", Tool::Nessus, false)]);
+    let h = render_imp(&a, Some(&imports("<b>.nessus", Some("10.7.<i>"))));
+    let auth = sect(&h, "Authorisation").unwrap();
+    assert!(auth.contains("Imported results"));
+    assert!(auth.contains("&lt;b&gt;.nessus"));
+    assert!(auth.contains("Nessus 10.7.&lt;i&gt;"));
+    assert!(auth.contains("0123456789abcdef<") && !auth.contains("0123456789abcdef0"));
+    assert!(auth.contains("2026-12-"));
+    assert!(auth.contains("<td>3</td><td>2</td><td>Medium</td>"));
+    assert!(!h.contains("<b>.nessus") && !h.contains("<i>"));
+}
+
+#[test]
+fn greek_file_name_is_shown_as_is() {
+    let name = "σάρωση-πελάτη<1>.nessus";
+    let mut s = imported("A", Tool::Nessus, false);
+    s.finding.evidence = format!("Reported by Nessus plugin 1 ({name}, scanned 2026-12-01).");
+    s.parts[0].finding = s.finding.clone();
+    let h = render_imp(&asm(vec![s]), Some(&imports(name, None)));
+    let auth = sect(&h, "Authorisation").unwrap();
+    assert!(auth.contains("σάρωση-πελάτη&lt;1&gt;.nessus"), "{auth}");
+    let other = sect(&h, "Reported by other tools").unwrap();
+    assert!(other.contains("σάρωση-πελάτη&lt;1&gt;.nessus"));
+    assert!(!h.contains("<1>"));
+}
+
+#[test]
+fn imported_finding_text_is_escaped() {
+    let mut s = imported("<script>alert(1)</script>", Tool::Nessus, false);
+    s.finding.evidence = "<img src=x>".into();
+    s.finding.cves = vec!["CVE-1<u>".into()];
+    s.finding.cve_id = None;
+    s.parts[0].finding = s.finding.clone();
+    let h = render_imp(&asm(vec![s]), Some(&imports("<b>.nessus", None)));
+    assert!(!h.contains("<script>alert") && !h.contains("<img src") && !h.contains("<b>.nessus"));
+    assert!(h.contains("CVE-1&lt;u&gt;") && !h.contains("<u>"));
+    assert!(h.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
+}
+
+#[test]
+fn report_without_imports_is_unchanged() {
+    let a = asm(vec![f(
+        "Old SSH",
+        Severity::High,
+        Confidence::Confirmed,
+        false,
+        None,
+    )]);
+    let none = render_imp(&a, None);
+    let empty = render_imp(&a, Some(&EngagementImports::default()));
+    assert_eq!(none, empty);
+    assert!(!none.contains("Imported results") && !none.contains("Reported by other tools"));
+    assert!(!none.contains("other tools and imported"));
+    assert!(none.contains("Checks were run against that inventory"));
 }
