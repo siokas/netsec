@@ -411,3 +411,37 @@ struct ImportModelFixTests {
         }
     }
 }
+
+@MainActor
+@Suite("Import texts")
+struct ImportTextTests {
+    @Test func sourceLabelForNessus() {
+        #expect(ImportModel.sourceLabel(["import.nessus"]) == "Nessus")
+        #expect(ImportModel.sourceLabel(["import.nmap"]) == "Nmap")
+    }
+
+    @Test func sourceLabelForBoth() {
+        #expect(ImportModel.sourceLabel(["import.nessus", "recog", "import.nmap"]) == "Nmap, Nessus")
+    }
+
+    @Test func sourceLabelNilForNetsecOnly() {
+        #expect(ImportModel.sourceLabel(["tcp.banner", "recog"]) == nil)
+        #expect(ImportModel.sourceLabel([]) == nil)
+    }
+
+    @Test func rowTextNamesFileAndDate() {
+        let c = ImportCounts(hostsKept: 12, hostsOutOfScope: 0, hostsIpv6: 0, ports: 0, findingsKept: 0, findingsBelowMin: 0)
+        let r = ImportRecordInfo(tool: .nessus, scanner: nil, fileName: "client.nessus", fileSha256: "",
+                                 scanStartedMs: nil, importedMs: 1_700_000_000_000, minSeverity: .low, counts: c)
+        let date = Date(timeIntervalSince1970: 1_700_000_000).formatted(date: .abbreviated, time: .shortened)
+        #expect(ImportModel.rowText(r) == "Nessus — 12 hosts — client.nessus, imported \(date)")
+        var one = r; one.tool = .nmap; one.counts.hostsKept = 1
+        #expect(ImportModel.rowText(one).hasPrefix("Nmap — 1 host — "))
+    }
+
+    @Test func resultTextCountsAll() {
+        let c = ImportCounts(hostsKept: 1, hostsOutOfScope: 0, hostsIpv6: 0, ports: 0, findingsKept: 0, findingsBelowMin: 0)
+        let r = ImportResult(id: nil, engagementId: "e", counts: c, added: 3, updated: 2, resolved: 1, removed: 0, warnings: nil)
+        #expect(ImportModel.resultText(r) == "3 added, 2 updated, 1 resolved, 0 removed")
+    }
+}

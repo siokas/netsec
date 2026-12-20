@@ -88,6 +88,36 @@ public final class ImportModel {
         }
     }
 
+    /// The name of a tool as the user reads it.
+    public nonisolated static func toolName(_ tool: ImportTool) -> String {
+        switch tool {
+        case .nmap: "Nmap"
+        case .nessus: "Nessus"
+        }
+    }
+
+    /// Which imported tools reported a finding: "Nessus", "Nmap", "Nmap, Nessus", or nil when
+    /// only netsec did.
+    public nonisolated static func sourceLabel(_ sources: [String]) -> String? {
+        let tools = [("import.nmap", "Nmap"), ("import.nessus", "Nessus")]
+            .filter { sources.contains($0.0) }
+            .map(\.1)
+        return tools.isEmpty ? nil : tools.joined(separator: ", ")
+    }
+
+    /// What a commit, Match Again or remove did: `{added} added, {updated} updated, ...`.
+    public nonisolated static func resultText(_ r: ImportResult) -> String {
+        "\(r.added) added, \(r.updated) updated, \(r.resolved) resolved, \(r.removed) removed"
+    }
+
+    /// One line of the card: `{Tool} — {n} hosts — {file name}, imported {date}`.
+    public nonisolated static func rowText(_ r: ImportRecordInfo) -> String {
+        let n = r.counts.hostsKept
+        let date = Date(timeIntervalSince1970: TimeInterval(r.importedMs) / 1000)
+            .formatted(date: .abbreviated, time: .shortened)
+        return "\(toolName(r.tool)) — \(n) \(n == 1 ? "host" : "hosts") — \(r.fileName), imported \(date)"
+    }
+
     // MARK: State
 
     /// Back to the start (a new connection, or the sheet closes). Stops a running read; sends nothing.
@@ -476,4 +506,9 @@ private final class Gate: @unchecked Sendable {
     private var flag = false
     var cancelled: Bool { lock.lock(); defer { lock.unlock() }; return flag }
     func cancel() { lock.lock(); flag = true; lock.unlock() }
+}
+
+extension AssessFinding {
+    /// "Nmap", "Nessus" or "Nmap, Nessus" when imported results reported this finding; else nil.
+    public var sourceLabel: String? { ImportModel.sourceLabel(sources) }
 }
