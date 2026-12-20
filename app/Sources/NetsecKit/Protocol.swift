@@ -729,6 +729,11 @@ public enum ServerMessage: Sendable {
     case intelStatus(IntelStatus)
     /// Reply to `start_external` / `get_external`; pushed on the `external` topic.
     case externalPosture(ExternalPosture)
+    /// Replies of the result import (`import_begin`, `import_finish`, `import_commit`, `get_imports`).
+    case importSession(ImportSession)
+    case importPreview(ImportPreview)
+    case importResult(ImportResult)
+    case imports(Imports)
     case ok(Pong)
     case pong(Pong)
     case error(ErrorMsg)
@@ -756,6 +761,10 @@ public enum ServerMessage: Sendable {
         case .headerValue(let m): m.id
         case .intelStatus(let m): m.id
         case .externalPosture(let m): m.id
+        case .importSession(let m): m.id
+        case .importPreview(let m): m.id
+        case .importResult(let m): m.id
+        case .imports(let m): m.id
         case .ok(let m), .pong(let m): m.id
         case .error(let m): m.id
         default: nil
@@ -800,6 +809,10 @@ extension ServerMessage: Decodable {
         case "header_value": self = .headerValue(try HeaderValue(from: decoder))
         case "intel_status": self = .intelStatus(try IntelStatus(from: decoder))
         case "external_posture": self = .externalPosture(try ExternalPosture(from: decoder))
+        case "import_session": self = .importSession(try ImportSession(from: decoder))
+        case "import_preview": self = .importPreview(try ImportPreview(from: decoder))
+        case "import_result": self = .importResult(try ImportResult(from: decoder))
+        case "imports": self = .imports(try Imports(from: decoder))
         case "ok": self = .ok(try Pong(from: decoder))
         case "pong": self = .pong(try Pong(from: decoder))
         case "error": self = .error(try ErrorMsg(from: decoder))
@@ -1575,4 +1588,63 @@ public struct ExternalPosture: Codable, Sendable, Hashable {
         crtsh = try c.decodeIfPresent(Bool.self, forKey: .crtsh) ?? true
         internetdb = try c.decodeIfPresent(Bool.self, forKey: .internetdb) ?? false
     }
+}
+
+// MARK: - Result import
+
+public enum ImportTool: String, Codable, Sendable, Hashable {
+    case nmap, nessus
+}
+
+public struct ImportCounts: Codable, Sendable, Hashable {
+    public var hostsKept: UInt32
+    public var hostsOutOfScope: UInt32
+    public var hostsIpv6: UInt32
+    public var ports: UInt32
+    public var findingsKept: UInt32
+    public var findingsBelowMin: UInt32
+}
+
+public struct ImportSession: Codable, Sendable, Hashable {
+    public var id: UInt64?
+    public var importId: UInt64
+}
+
+public struct ImportPreview: Codable, Sendable, Hashable {
+    public var id: UInt64?
+    public var importId: UInt64
+    public var counts: ImportCounts
+    /// Kept findings per severity: info, low, medium, high, critical.
+    public var bySeverity: [UInt32]
+    public var droppedSample: [String]
+    public var warnings: [String]
+}
+
+public struct ImportResult: Codable, Sendable, Hashable {
+    public var id: UInt64?
+    public var engagementId: String
+    public var counts: ImportCounts
+    public var added: UInt32
+    public var updated: UInt32
+    public var resolved: UInt32
+    public var removed: UInt32
+}
+
+public struct ImportRecordInfo: Codable, Sendable, Hashable {
+    public var tool: ImportTool
+    public var scanner: String?
+    public var fileName: String
+    public var fileSha256: String
+    public var scanStartedMs: Int64?
+    public var importedMs: Int64
+    public var minSeverity: Severity
+    public var counts: ImportCounts
+}
+
+public struct Imports: Codable, Sendable, Hashable {
+    public var id: UInt64?
+    public var engagementId: String
+    public var records: [ImportRecordInfo]
+    public var nmapHosts: UInt32
+    public var nessusHosts: UInt32
 }

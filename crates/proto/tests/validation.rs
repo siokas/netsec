@@ -1082,6 +1082,10 @@ mod import {
         let mut h = host();
         h["findings"][0]["title"] = json!("a".repeat(256));
         assert!(check(&batch(vec![h])));
+        // 129 two-byte characters are 258 bytes: over the limit though under 256 characters.
+        let mut h = host();
+        h["findings"][0]["title"] = json!("é".repeat(129));
+        assert!(!check(&batch(vec![h])));
     }
 
     #[test]

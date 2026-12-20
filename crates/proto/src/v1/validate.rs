@@ -323,10 +323,10 @@ impl ClientMessage {
     }
 }
 
-/// Optional text: at most `max` characters, no control or format characters.
+/// Optional text: at most `max` bytes, no control or format characters.
 fn opt_plain(field: &'static str, v: &Option<String>, max: usize) -> Result<(), ValidationError> {
     if let Some(v) = v
-        && (v.chars().count() > max || !printable(v) || v.chars().any(is_format_char))
+        && (v.len() > max || !printable(v) || v.chars().any(is_format_char))
     {
         return Err(err(field, "too long or not printable"));
     }
@@ -340,6 +340,7 @@ fn plain(field: &'static str, v: &str, max: usize) -> Result<(), ValidationError
 fn import_begin(b: &ImportBegin) -> Result<(), ValidationError> {
     engagement_id(&b.engagement_id)?;
     text("file_name", &b.file_name, 128)?;
+    plain("file_name", &b.file_name, 128)?;
     if b.file_sha256.len() != 64
         || !b
             .file_sha256
@@ -414,10 +415,6 @@ fn import_host(h: &ImportHost) -> Result<(), ValidationError> {
             return Err(err("title", "must not be empty"));
         }
         plain("title", &f.title, 256)?;
-        // The cap is in bytes for the title only; characters would let 4x through.
-        if f.title.len() > 256 {
-            return Err(err("title", "at most 256 bytes"));
-        }
         opt_plain("synopsis", &f.synopsis, 1024)?;
         opt_plain("solution", &f.solution, 1024)?;
         if let Some(c) = f.cvss
