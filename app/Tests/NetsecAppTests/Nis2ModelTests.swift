@@ -1,0 +1,207 @@
+// NIS2 model: wire format against the golden fixtures, replies for the engagement
+// shown, gap order, status labels. No daemon: replies are faked.
+
+import Foundation
+import Testing
+@testable import NetsecKit
+
+private func fixtureData(_ name: String) throws -> Data {
+    let url = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        .deletingLastPathComponent().deletingLastPathComponent()
+        .appendingPathComponent("schema/fixtures/\(name).json")
+    return try Data(contentsOf: url)
+}
+
+private func encodedObject(_ m: ClientMessage) throws -> NSDictionary {
+    NSDictionary(dictionary: try #require(JSONSerialization.jsonObject(with: m.encoded()) as? [String: Any]))
+}
+
+private func fixtureObject(_ name: String) throws -> NSDictionary {
+    try #require(JSONSerialization.jsonObject(with: fixtureData(name)) as? NSDictionary)
+}
+
+private func answer(_ status: String = "not_met", priority: String = "medium", target: String? = nil) -> Nis2Answer {
+    Nis2Answer(status: status, note: "", owner: "", priority: priority, targetDate: target, updatedMs: 0)
+}
+
+private func control(_ id: String, effective: String, answer: Nis2Answer? = nil, measure: String = "a") -> Nis2Control {
+    Nis2Control(id: id, measure: measure, kind: "manual", title: id, question: "q", effective: effective, answer: answer)
+}
+
+private func snapshot(_ eid: String = "e1", controls: [Nis2Control]) -> Nis2Snapshot {
+    Nis2Snapshot(engagementId: eid, catalogueVersion: "2026.1-draft", draft: true,
+                 measures: [Nis2Measure(id: "a", article: "21(2)(a)", title: "A"),
+                            Nis2Measure(id: "c", article: "21(2)(c)", title: "C")],
+                 controls: controls)
+}
+
+@MainActor
+private final class Harness {
+    let model = Nis2Model()
+    var sent: [ClientMessage] = []
+    var answerWith: (ClientMessage) -> ServerMessage? = { _ in nil }
+
+    init() {
+        model.supported = true
+        model.send = { [unowned self] make, reply in
+            let msg = make(1)
+            self.sent.append(msg)
+            if let r = self.answerWith(msg) { reply(r) }
+        }
+    }
+}
+
+@MainActor
+@Suite("NIS2 model")
+struct Nis2ModelTests {
+    @Test func decodesTheServerFixture() throws {
+        let msg = try ServerMessage.decode(fixtureData("server_nis2"))
+        guard case .nis2(let s) = msg else { Issue.record("not nis2"); return }
+        #expect(msg.replyID == 90)
+        #expect(s.engagementId == "0b9f3a52-6c1e-4f0e-9a39-2f4f5d6a7c11")
+        #expect(s.draft && s.catalogueVersion == "2026.1-draft")
+        #expect(s.measures.map(\.id) == ["a", "c"])
+        #expect(s.controls.count == 2)
+        let c = s.controls[0]
+        #expect(c.kind == "auto" && c.effective == "partly_met")
+        #expect(c.auto?.status == "not_met" && c.auto?.evidence.count == 1 && c.auto?.asOfMs == 1765900000000)
+        #expect(c.answer?.overrideReason == "Findings are on a lab host.")
+        #expect(c.answer?.targetDate == nil)
+        #expect(s.controls[1].guidance == "Ask for the date and result of the last test.")
+        #expect(s.controls[1].auto == nil && s.controls[1].answer == nil)
+    }
+
+    @Test func decodesTheReportFixture() throws {
+        let msg = try ServerMessage.decode(fixtureData("server_nis2_report"))
+        guard case .nis2Report(let r) = msg else { Issue.record("not nis2_report"); return }
+        #expect(msg.replyID == 93 && r.html.contains("NIS2 readiness"))
+    }
+
+    @Test func requestsMatchTheFixtures() throws {
+        let eid = "0b9f3a52-6c1e-4f0e-9a39-2f4f5d6a7c11"
+        #expect(try encodedObject(.getNis2(id: 90, engagementID: eid)) == fixtureObject("client_get_nis2"))
+        #expect(try encodedObject(.getNis2Report(id: 93, engagementID: eid)) == fixtureObject("client_get_nis2_report"))
+        let a = Nis2Answer(status: "partly_met", note: "Backups run nightly; restores are tested once a year.",
+                           owner: "IT manager", priority: "high", targetDate: "2027-03-31", updatedMs: 1765900000000)
+        #expect(try encodedObject(.setNis2Answer(id: 91, engagementID: eid, controlID: "backup.tested_restore", answer: a))
+                == fixtureObject("client_set_nis2_answer"))
+    }
+
+    @Test func clearEncodesANullAnswer() throws {
+        let m = ClientMessage.setNis2Answer(id: 92, engagementID: "0b9f3a52-6c1e-4f0e-9a39-2f4f5d6a7c11",
+                                            controlID: "backup.tested_restore", answer: nil)
+        let o = try #require(JSONSerialization.jsonObject(with: m.encoded()) as? [String: Any])
+        #expect(o["answer"] is NSNull)
+        #expect(try encodedObject(m) == fixtureObject("client_set_nis2_answer_clear"))
+    }
+
+    @Test func overrideReasonIsEncodedWhenSet() throws {
+        var a = answer("met"); a.overrideReason = "Lab host."
+        let o = try #require(JSONSerialization.jsonObject(
+            with: ClientMessage.setNis2Answer(id: 1, engagementID: "e", controlID: "c", answer: a).encoded()) as? [String: Any])
+        let inner = try #require(o["answer"] as? [String: Any])
+        #expect(inner["override_reason"] as? String == "Lab host.")
+        #expect(inner["target_date"] == nil)
+    }
+
+    @Test func applyOnlyTakesTheEngagementShown() {
+        let m = Nis2Model()
+        m.apply(.nis2(snapshot("e1", controls: [])))
+        #expect(m.snapshot == nil)
+        m.load("e1")
+        m.apply(.nis2(snapshot("e2", controls: [])))
+        #expect(m.snapshot == nil)
+        m.apply(.nis2(snapshot("e1", controls: [control("x", effective: "met")])))
+        #expect(m.snapshot?.controls.count == 1)
+    }
+
+    @Test func loadSendsAndAppliesAndErrorsLandInActionError() {
+        let h = Harness()
+        h.answerWith = { msg in
+            if case .getNis2 = msg { return .nis2(snapshot("e1", controls: [control("x", effective: "met")])) }
+            return nil
+        }
+        h.model.load("e1")
+        #expect(h.model.snapshot?.controls.count == 1 && h.model.actionError == nil)
+        h.answerWith = { _ in .error(ErrorMsg(id: nil, code: ErrorCode.unavailable.rawValue, message: "NIS2 store is damaged.")) }
+        h.model.load("e1")
+        #expect(h.model.actionError == "NIS2 store is damaged.")
+        h.model.save(controlID: "x", answer: answer())
+        #expect(h.model.actionError == "NIS2 store is damaged.")
+    }
+
+    @Test func switchingEngagementDropsTheOldSnapshot() {
+        let h = Harness()
+        h.model.load("e1")
+        h.model.apply(.nis2(snapshot("e1", controls: [control("x", effective: "met")])))
+        h.model.load("e2")
+        #expect(h.model.snapshot == nil && h.model.engagementID == "e2")
+    }
+
+    @Test func saveAndClearSendTheRightRequests() throws {
+        let h = Harness()
+        h.model.load("e1")
+        h.model.save(controlID: "x", answer: answer("met"))
+        h.model.clear(controlID: "x")
+        guard case .setNis2Answer(_, let e1, let c1, let a1) = h.sent[1],
+              case .setNis2Answer(_, _, let c2, let a2) = h.sent[2] else { Issue.record("wrong messages"); return }
+        #expect(e1 == "e1" && c1 == "x" && a1?.status == "met")
+        #expect(c2 == "x" && a2 == nil)
+    }
+
+    @Test func saveWithoutAnEngagementSetsAnError() {
+        let h = Harness()
+        h.model.save(controlID: "x", answer: answer())
+        #expect(h.sent.isEmpty && h.model.actionError != nil)
+    }
+
+    @Test func resetClearsEverything() {
+        let h = Harness()
+        h.model.load("e1")
+        h.model.apply(.nis2(snapshot("e1", controls: [control("x", effective: "met")])))
+        h.model.reset()
+        #expect(h.model.snapshot == nil && h.model.engagementID == nil && h.model.actionError == nil)
+    }
+
+    @Test func controlsInMeasureAndCounts() {
+        let m = Nis2Model()
+        m.load("e1")
+        m.apply(.nis2(snapshot(controls: [
+            control("a1", effective: "met"), control("c1", effective: "met", measure: "c"),
+            control("a2", effective: "not_met"), control("a3", effective: "not_answered"),
+        ])))
+        #expect(m.controls(in: "a").map(\.id) == ["a1", "a2", "a3"])
+        #expect(m.controls(in: "zz").isEmpty)
+        #expect(m.counts == ["met": 2, "not_met": 1, "not_answered": 1])
+    }
+
+    @Test func gapsFollowTheOrderRule() {
+        let m = Nis2Model()
+        m.load("e1")
+        m.apply(.nis2(snapshot(controls: [
+            control("done", effective: "met"),
+            control("na", effective: "not_applicable"),
+            control("unans1", effective: "not_answered"),
+            control("low", effective: "not_met", answer: answer(priority: "low", target: "2027-01-01")),
+            control("med-late", effective: "partly_met", answer: answer(priority: "medium", target: "2027-06-01")),
+            control("med-none", effective: "not_met", answer: answer(priority: "medium")),
+            control("high-none", effective: "not_met", answer: answer(priority: "high")),
+            control("med-early", effective: "not_met", answer: answer(priority: "medium", target: "2027-02-01")),
+            control("unans2", effective: "not_assessed"),
+            control("high-dated", effective: "not_met", answer: answer(priority: "high", target: "2027-09-01")),
+            control("med-early-2", effective: "not_met", answer: answer(priority: "medium", target: "2027-02-01")),
+        ])))
+        #expect(m.gaps.map(\.id) == ["high-dated", "high-none", "med-early", "med-early-2", "med-late", "med-none",
+                                      "low", "unans1", "unans2"])
+    }
+
+    @Test func statusLabels() {
+        #expect(Nis2Text.statusLabel("met") == "Met")
+        #expect(Nis2Text.statusLabel("partly_met") == "Partly met")
+        #expect(Nis2Text.statusLabel("not_met") == "Not met")
+        #expect(Nis2Text.statusLabel("not_applicable") == "Not applicable")
+        #expect(Nis2Text.statusLabel("not_assessed") == "Not assessed")
+        #expect(Nis2Text.statusLabel("not_answered") == "Not answered")
+        #expect(Nis2Text.statusLabel("weird") == "weird")
+    }
+}

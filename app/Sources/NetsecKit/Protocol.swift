@@ -729,6 +729,10 @@ public enum ServerMessage: Sendable {
     case intelStatus(IntelStatus)
     /// Reply to `start_external` / `get_external`; pushed on the `external` topic.
     case externalPosture(ExternalPosture)
+    /// Reply to `get_nis2` / `set_nis2_answer`.
+    case nis2(Nis2Snapshot)
+    /// Reply to `get_nis2_report`.
+    case nis2Report(ReportReply)
     /// Replies of the result import (`import_begin`, `import_finish`, `import_commit`, `get_imports`).
     case importSession(ImportSession)
     case importPreview(ImportPreview)
@@ -761,6 +765,8 @@ public enum ServerMessage: Sendable {
         case .headerValue(let m): m.id
         case .intelStatus(let m): m.id
         case .externalPosture(let m): m.id
+        case .nis2(let m): m.id
+        case .nis2Report(let m): m.id
         case .importSession(let m): m.id
         case .importPreview(let m): m.id
         case .importResult(let m): m.id
@@ -809,6 +815,8 @@ extension ServerMessage: Decodable {
         case "header_value": self = .headerValue(try HeaderValue(from: decoder))
         case "intel_status": self = .intelStatus(try IntelStatus(from: decoder))
         case "external_posture": self = .externalPosture(try ExternalPosture(from: decoder))
+        case "nis2": self = .nis2(try Nis2Snapshot(from: decoder))
+        case "nis2_report": self = .nis2Report(try ReportReply(from: decoder))
         case "import_session": self = .importSession(try ImportSession(from: decoder))
         case "import_preview": self = .importPreview(try ImportPreview(from: decoder))
         case "import_result": self = .importResult(try ImportResult(from: decoder))
@@ -887,6 +895,11 @@ public enum ClientMessage: Sendable {
     case updateExternalScope(id: UInt64, engagementId: String, domains: [String], publicAddresses: [String])
     // Import of Nmap and Nessus results. Send only to a daemon with the `import` capability.
     /// Opens a session for one file; replies `import_session`.
+    /// The NIS2 messages go only to a daemon with the `nis2` capability.
+    case getNis2(id: UInt64, engagementID: String)
+    /// `answer: nil` clears the answer (encoded as `"answer": null`).
+    case setNis2Answer(id: UInt64, engagementID: String, controlID: String, answer: Nis2Answer?)
+    case getNis2Report(id: UInt64, engagementID: String)
     case importBegin(id: UInt64, engagementId: String, tool: ImportTool, fileName: String, fileSha256: String,
                      minSeverity: Severity, scanner: String?, scanStartedMs: Int64?, scanEndedMs: Int64?)
     /// At most 512 hosts.
@@ -1008,6 +1021,13 @@ public enum ClientMessage: Sendable {
         case .updateExternalScope(let id, let eid, let domains, let addresses):
             ["type": "update_engagement", "id": id, "engagement_id": eid,
              "domains": domains, "public_addresses": addresses]
+        case .getNis2(let id, let eid):
+            ["type": "get_nis2", "id": id, "engagement_id": eid]
+        case .setNis2Answer(let id, let eid, let cid, let answer):
+            ["type": "set_nis2_answer", "id": id, "engagement_id": eid, "control_id": cid,
+             "answer": answer?.wireObject ?? NSNull()]
+        case .getNis2Report(let id, let eid):
+            ["type": "get_nis2_report", "id": id, "engagement_id": eid]
         case .importBegin(let id, let eid, let tool, let fileName, let sha, let minSeverity,
                           let scanner, let started, let ended):
             ["type": "import_begin", "id": id, "engagement_id": eid, "tool": tool.rawValue,

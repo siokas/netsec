@@ -36,6 +36,8 @@ public final class NetworkStore {
     public let intel = IntelModel()
     /// The Assessment page's External posture card.
     public let external = ExternalModel()
+    /// The NIS2 readiness page.
+    public let nis2 = Nis2Model()
     public let imports = ImportModel()
     /// Bumped on every change so views can animate or throttle.
     public private(set) var revision: UInt64 = 0
@@ -79,6 +81,14 @@ public final class NetworkStore {
             self.request(make, reply: reply)
         }
         external.send = { [weak self] make, reply in
+            guard let self else { return }
+            guard self.client.state.isConnected else {
+                reply(.error(ErrorMsg(id: nil, code: ErrorCode.unavailable.rawValue, message: "Not connected to the daemon.")))
+                return
+            }
+            self.request(make, reply: reply)
+        }
+        nis2.send = { [weak self] make, reply in
             guard let self else { return }
             guard self.client.state.isConnected else {
                 reply(.error(ErrorMsg(id: nil, code: ErrorCode.unavailable.rawValue, message: "Not connected to the daemon.")))
@@ -132,6 +142,10 @@ public final class NetworkStore {
         let externalEngagement = external.engagementID
         external.reset()
         external.supported = client.capabilities.contains("external")
+        // The page keeps showing the same engagement across a reconnect.
+        let nis2Engagement = nis2.engagementID
+        nis2.reset()
+        nis2.supported = client.capabilities.contains("nis2")
         var topics: [Topic] = [.flows, .apps, .dns, .status, .findings, .rules, .devices]
         if assess.supported == true { topics.append(.assess) }
         if tlsi.supported == true { topics.append(.tlsi) }
@@ -142,6 +156,7 @@ public final class NetworkStore {
         if assess.supported == true { assess.refresh() }
         if intel.supported == true { intel.refresh() }
         if external.supported == true, let id = externalEngagement { external.load(id) }
+        if nis2.supported == true, let id = nis2Engagement { nis2.load(id) }
     }
 
     private func failPending(_ message: String) {
@@ -425,6 +440,8 @@ public final class NetworkStore {
             intel.apply(msg)
         case .externalPosture:
             external.apply(msg)
+        case .nis2:
+            nis2.apply(msg)
         default:
             break
         }
