@@ -233,7 +233,7 @@ impl ClientMessage {
             }
             Self::StartExternal(s) => engagement_id(&s.engagement_id)?,
             Self::SetNis2Answer(s) => {
-                nis2_id("engagement_id", &s.engagement_id)?;
+                engagement_id(&s.engagement_id)?;
                 nis2_id("control_id", &s.control_id)?;
                 if let Some(a) = &s.answer {
                     nis2_text("note", &a.note, 2000)?;
@@ -500,7 +500,7 @@ fn opt_note(n: &Option<String>) -> Result<(), ValidationError> {
     Ok(())
 }
 
-/// NIS2 ids: non-empty, at most 128 characters (the assess crate checks the rest).
+/// NIS2 control ids: non-empty, at most 128 characters (the assess crate checks the rest).
 fn nis2_id(field: &'static str, v: &str) -> Result<(), ValidationError> {
     if v.is_empty() || v.chars().count() > 128 || !printable(v) {
         return Err(err(field, "must be 1..=128 printable characters"));

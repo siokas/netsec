@@ -1166,7 +1166,19 @@ fn nis2_messages_validate() {
         ),
         r#"{"type":"set_nis2_answer","engagement_id":"abc-1","control_id":"","answer":null}"#
             .to_string(),
-        format!(r#"{{"type":"get_nis2","engagement_id":"{long}"}}"#),
+        format!(
+            r#"{{"type":"get_nis2","engagement_id":"{}"}}"#,
+            "a".repeat(65)
+        ),
+        r#"{"type":"get_nis2","engagement_id":"a b"}"#.to_string(),
+        format!(
+            r#"{{"type":"get_nis2_report","engagement_id":"{}"}}"#,
+            "a".repeat(65)
+        ),
+        format!(
+            r#"{{"type":"set_nis2_answer","engagement_id":"{}","control_id":"x","answer":null}}"#,
+            "a".repeat(65)
+        ),
         r#"{"type":"get_nis2","engagement_id":""}"#.to_string(),
         ans(&"n".repeat(2001), "o", "r"),
         ans("n", &"o".repeat(121), "r"),

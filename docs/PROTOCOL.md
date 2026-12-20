@@ -190,7 +190,7 @@ Fields:
 - `kind` is `auto` or `manual`. `auto` (only on automatic controls) is `{status, evidence, as_of_ms?}`; `status` is `met`, `partly_met`, `not_met` or `not_assessed`, and `evidence` lists what it was computed from. With no data an automatic control is `not_assessed`, never `met`.
 - `answer` is `{status, note, owner, priority, target_date?, override_reason?, updated_ms}`. `status` is `met`, `partly_met`, `not_met` or `not_applicable`; `priority` is `high`, `medium` or `low`; `target_date` is `YYYY-MM-DD`. `updated_ms` is set by the daemon. An answer on an automatic control overrides the computed status and needs `override_reason`.
 - `effective` is the status that counts: the answer's status when there is one, otherwise the computed status, otherwise `not_answered` (manual) or `not_assessed` (automatic). Values: `met`, `partly_met`, `not_met`, `not_applicable`, `not_assessed`, `not_answered`.
-- Limits: `engagement_id` and `control_id` 1..=128 characters; `note` at most 2000 characters, `owner` 120, `override_reason` 500 (characters, not bytes). The daemon checks the rest.
+- Limits: `engagement_id` is checked like every other engagement request (letters, digits and hyphens, at most 64); `control_id` 1..=128 characters; `note` at most 2000 characters, `owner` 120, `override_reason` 500 (characters, not bytes). The daemon checks the rest.
 - Answers are never logged and never written to the audit log.
 
 Errors:
