@@ -432,7 +432,7 @@ struct SourceCapsule: View {
             .padding(.horizontal, 6)
             .padding(.vertical, 1)
             .background(.quaternary, in: Capsule())
-            .help("Reported by \(label) in an imported file. netsec did not check it.")
+            .help(ImportModel.sourceTooltip(label))
     }
 }
 

@@ -444,4 +444,13 @@ struct ImportTextTests {
         let r = ImportResult(id: nil, engagementId: "e", counts: c, added: 3, updated: 2, resolved: 1, removed: 0, warnings: nil)
         #expect(ImportModel.resultText(r) == "3 added, 2 updated, 1 resolved, 0 removed")
     }
+
+    @Test func sourceTooltipIsNeutral() {
+        #expect(ImportModel.sourceTooltip("Nmap, Nessus") == "Reported by Nmap, Nessus in an imported file.")
+    }
+
+    @Test func emptyFailureGetsAText() {
+        #expect(ImportModel.failureText("") == "The import was stopped.")
+        #expect(ImportModel.failureText("Boom") == "Boom")
+    }
 }

@@ -143,7 +143,17 @@ public final class ImportModel {
     }
 
     private func fail(_ message: String) {
-        phase = .failed(message)
+        phase = .failed(Self.failureText(message))
+    }
+
+    /// A failure is never shown empty.
+    public nonisolated static func failureText(_ message: String) -> String {
+        message.isEmpty ? "The import was stopped." : message
+    }
+
+    /// The tooltip of the source capsule. Neutral: a finding may also have been reported by netsec.
+    public nonisolated static func sourceTooltip(_ label: String) -> String {
+        "Reported by \(label) in an imported file."
     }
 
     // MARK: Requests
