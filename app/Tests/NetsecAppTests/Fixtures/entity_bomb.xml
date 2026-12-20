@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE nmaprun [
+<!ENTITY a "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa">
+<!ENTITY b "&a;&a;&a;&a;&a;&a;&a;&a;&a;&a;&a;&a;&a;&a;&a;&a;">
+<!ENTITY c "&b;&b;&b;&b;&b;&b;&b;&b;&b;&b;&b;&b;&b;&b;&b;&b;">
+<!ENTITY d "&c;&c;&c;&c;&c;&c;&c;&c;&c;&c;&c;&c;&c;&c;&c;&c;">
+<!ENTITY e "&d;&d;&d;&d;&d;&d;&d;&d;&d;&d;&d;&d;&d;&d;&d;&d;">
+<!ENTITY f "&e;&e;&e;&e;&e;&e;&e;&e;&e;&e;&e;&e;&e;&e;&e;&e;">
+<!ENTITY g "&f;&f;&f;&f;&f;&f;&f;&f;&f;&f;&f;&f;&f;&f;&f;&f;">
+<!ENTITY ext SYSTEM "file:///etc/passwd">
+]>
+<nmaprun scanner="nmap" version="7.95">
+<host><status state="up"/>
+<address addr="192.168.1.70" addrtype="ipv4"/>
+<ports><port protocol="tcp" portid="21"><state state="open"/><service name="ftp"/><script id="banner" output="&g;"/></port></ports>
+</host>
+<host><status state="up"/>
+<address addr="192.168.1.71" addrtype="ipv4"/>
+<ports><port protocol="tcp" portid="21"><state state="open"/><service name="ftp"/><script id="banner" output="&ext;"/></port></ports>
+</host>
+</nmaprun>

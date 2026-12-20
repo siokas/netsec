@@ -138,7 +138,7 @@ struct AssessModelTests {
         h.model.apply(.assessmentStatus(AssessmentStatus(engagementId: "e1", state: "done", deviceDone: 12, deviceTotal: 12, findingCount: 7)))
         #expect(!h.model.isRunning)
         #expect(h.sent.count == 1)
-        if case .getAssessFindings(_, let id) = h.sent[0] { #expect(id == "e1") } else { Issue.record("expected get_assess_findings") }
+        if case .getAssessFindings(_, let id, _, _) = h.sent[0] { #expect(id == "e1") } else { Issue.record("expected get_assess_findings") }
     }
 
     @Test func runIsBlockedWithAClearReason() {
