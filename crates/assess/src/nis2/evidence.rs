@@ -31,6 +31,9 @@ pub struct ScannedNetwork {
     pub scanned_ms: i64,
     pub devices: u32,
     pub risks: Vec<DeviceRisk>,
+    /// Every device's risks were read. `false` (a read failed, or the device list was cut):
+    /// a clean result for this network is not known, so the insecure-protocol rule is never met.
+    pub risks_complete: bool,
 }
 
 /// Everything the rules look at, assembled by the caller.
@@ -258,6 +261,21 @@ fn comms_insecure(s: &Snapshot) -> AutoResult {
         }
     }
     if hits.is_empty() {
+        let partial: Vec<String> = s
+            .networks
+            .iter()
+            .filter(|n| !n.risks_complete)
+            .map(|n| {
+                format!(
+                    "Devices scan of {} on {}: device risks could not be read in full",
+                    n.cidr,
+                    date(n.scanned_ms)
+                )
+            })
+            .collect();
+        if !partial.is_empty() {
+            return result(Status::NotAssessed, partial, Some(oldest));
+        }
         let line = format!(
             "Devices scan of {} network(s), oldest {}: no open insecure-protocol risks; {open_n} open of {total} risks",
             s.networks.len(),
@@ -349,6 +367,7 @@ mod tests {
             scanned_ms: NOW - age_days * DAY_MS,
             devices: 23,
             risks,
+            risks_complete: true,
         }
     }
 
@@ -562,6 +581,33 @@ mod tests {
             evaluate("access.default_creds", &with(&f, 40)).status,
             Status::PartlyMet
         );
+    }
+
+    #[test]
+    fn incomplete_risks_without_hits_are_not_assessed() {
+        let mut part = net(1, vec![]);
+        part.cidr = "192.168.1.0/24".into();
+        part.risks_complete = false;
+        let mut s = snap();
+        s.networks = vec![net(2, vec![]), part];
+        let r = evaluate("comms.insecure", &s);
+        assert_eq!(r.status, Status::NotAssessed);
+        assert_eq!(
+            r.evidence,
+            [format!(
+                "Devices scan of 192.168.1.0/24 on {}: device risks could not be read in full",
+                date(NOW - DAY_MS)
+            )]
+        );
+    }
+
+    #[test]
+    fn incomplete_risks_with_a_hit_are_not_met() {
+        let mut part = net(1, vec![risk("smb.v1", "open")]);
+        part.risks_complete = false;
+        let mut s = snap();
+        s.networks = vec![part];
+        assert_eq!(evaluate("comms.insecure", &s).status, Status::NotMet);
     }
 
     #[test]

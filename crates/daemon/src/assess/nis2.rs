@@ -18,7 +18,8 @@ use netsec_proto::v1::{self as p, ClientMessage, ErrorCode, ServerMessage};
 use std::path::Path;
 
 /// Devices read per network for their risks. The Devices actor's `max_hosts` is not known
-/// here; a network with more devices than this is read only in part (and a warning logged).
+/// here; a network with more devices than this is read only in part, marked incomplete
+/// (its insecure-protocol result is then never `met`) and a warning logged.
 const MAX_DEVICES_PER_NETWORK: usize = 1024;
 /// Evidence lines kept per control when a `nis2` reply would not fit in one frame.
 const EVIDENCE_LINES_SHORT: usize = 20;
@@ -96,6 +97,8 @@ impl Actor {
             }
             let scanned_ms = last.finished_ms.unwrap_or(last.started_ms);
             let mut risks = Vec::new();
+            // Any read that fails, or a cut list, leaves the network's risks incomplete.
+            let mut complete = false;
             match devices(ClientMessage::GetDevices(p::GetDevices {
                 id: None,
                 network: n.key.clone(),
@@ -104,7 +107,8 @@ impl Actor {
             {
                 ServerMessage::DevicesSnapshot(d) => {
                     let wanted: Vec<_> = d.devices.iter().filter(|d| !d.is_self).collect();
-                    if wanted.len() > MAX_DEVICES_PER_NETWORK {
+                    complete = wanted.len() <= MAX_DEVICES_PER_NETWORK;
+                    if !complete {
                         tracing::warn!(
                             network = %n.cidr,
                             devices = wanted.len(),
@@ -122,6 +126,7 @@ impl Actor {
                         {
                             ServerMessage::Device(r) => risks.extend(r.device.risks),
                             _ => {
+                                complete = false;
                                 tracing::warn!(device = %dev.ip, "device detail unavailable; skipped")
                             }
                         }
@@ -134,6 +139,7 @@ impl Actor {
                 scanned_ms,
                 devices: n.devices,
                 risks,
+                risks_complete: complete,
             });
         }
         out

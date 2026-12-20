@@ -911,7 +911,6 @@ fn parse_scope(items: &[String]) -> Result<Vec<Ipv4Net>, String> {
     Ok(out)
 }
 
-/// `id` is a check id (`verify.banner`) or a family (`verify`).
 /// A Devices network (`cidr`) that overlaps the engagement's private scope, either way round.
 fn overlaps_scope(eng: &Engagement, cidr: &str) -> bool {
     cidr.parse::<Ipv4Net>().is_ok_and(|c| {
@@ -921,6 +920,7 @@ fn overlaps_scope(eng: &Engagement, cidr: &str) -> bool {
     })
 }
 
+/// `id` is a check id (`verify.banner`) or a family (`verify`).
 fn known_check(id: &str, checks: &[Box<dyn Check>]) -> bool {
     checks
         .iter()
@@ -4739,6 +4739,48 @@ mod tests {
             r.handle.call(nis2_report(&eid)).await,
             ServerMessage::Nis2Report(_)
         ));
+    }
+
+    /// `two_networks`, except that the in-scope network's `GetDevices` fails (`fail_list`) or
+    /// its one device's `GetDevice` fails.
+    fn failing_devices(fail_list: bool) -> DeviceSource {
+        let inner = two_networks(Arc::new(Mutex::new(Vec::new())));
+        Arc::new(move |m| {
+            let fail = match &m {
+                ClientMessage::GetDevices(g) => fail_list && g.network == KEY,
+                ClientMessage::GetDevice(d) => {
+                    !fail_list && d.network == KEY && !d.mac.starts_with("ip:")
+                }
+                _ => false,
+            };
+            if fail {
+                Box::pin(async { error(None, ErrorCode::Unavailable, "devices busy") })
+            } else {
+                inner(m)
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn failed_device_reads_are_never_met() {
+        for fail_list in [true, false] {
+            let r = rig_nis2(Some(failing_devices(fail_list)), |_, _| {});
+            let eid = create(&r, NET, &[]).await;
+            let s = nis2_snap(r.handle.call(nis2_get(&eid)).await);
+            let auto = nis2_control(&s, "j.insecure_protocols")
+                .auto
+                .clone()
+                .unwrap();
+            assert_eq!(
+                auto.status, "not_assessed",
+                "fail_list {fail_list}: {auto:?}"
+            );
+            assert!(auto.evidence[0].contains(NET), "{auto:?}");
+            assert!(auto.evidence[0].contains("could not be read in full"));
+            // The scan itself still counts for the inventory.
+            let inv = nis2_control(&s, "i.assets").auto.clone().unwrap();
+            assert_ne!(inv.status, "not_assessed");
+        }
     }
 
     #[tokio::test]
