@@ -18,7 +18,19 @@ use crate::engagement::Engagement;
 use crate::error::AssessError;
 use crate::gate::{GateDecision, NetworkContext, gate};
 
-/// `open | acknowledged | resolved`.
+/// The party of netsec's own checks; imports are `import.<tool>`.
+pub const PARTY_NETSEC: &str = "netsec";
+
+/// What one reporting party says about a finding.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Part {
+    pub party: String,
+    pub finding: AssessFinding,
+}
+
+/// `state` is `open | acknowledged | resolved`. `finding` is derived from `parts` (one per
+/// reporting party); a finding that is not resolved has at least one part, a resolved one
+/// none, and then `finding` keeps the text it had when its last part went.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StoredFinding {
     #[serde(flatten)]
@@ -26,6 +38,93 @@ pub struct StoredFinding {
     pub state: String,
     pub first_seen_ms: i64,
     pub last_seen_ms: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub parts: Vec<Part>,
+}
+
+impl StoredFinding {
+    /// Sets (or replaces) `party`'s part and re-derives `finding`; reopens a resolved finding.
+    pub fn set_part(&mut self, party: &str, f: AssessFinding) {
+        match self.parts.iter_mut().find(|p| p.party == party) {
+            Some(p) => p.finding = f,
+            None => {
+                self.parts.push(Part {
+                    party: party.into(),
+                    finding: f,
+                });
+                self.parts.sort_by(|a, b| party_order(&a.party, &b.party));
+            }
+        }
+        self.finding = derive(&self.parts);
+        if self.state == "resolved" {
+            self.state = "open".into();
+        }
+    }
+
+    /// Takes `party`'s part out. With parts left `finding` is re-derived; with none left the
+    /// finding is resolved and `finding` stays as it was.
+    pub fn remove_part(&mut self, party: &str) -> Option<AssessFinding> {
+        let i = self.parts.iter().position(|p| p.party == party)?;
+        let gone = self.parts.remove(i).finding;
+        if self.parts.is_empty() {
+            self.state = "resolved".into();
+        } else {
+            self.finding = derive(&self.parts);
+        }
+        Some(gone)
+    }
+
+    pub fn has_part(&self, party: &str) -> bool {
+        self.parts.iter().any(|p| p.party == party)
+    }
+
+    /// Reported only by imported results, not by netsec's own checks.
+    pub fn only_imported(&self) -> bool {
+        !self.parts.is_empty() && !self.has_part(PARTY_NETSEC)
+    }
+
+    /// A finding from before parts existed that is not resolved becomes netsec's part.
+    fn normalise(&mut self) {
+        if self.parts.is_empty() && self.state != "resolved" {
+            self.parts.push(Part {
+                party: PARTY_NETSEC.into(),
+                finding: self.finding.clone(),
+            });
+        }
+    }
+}
+
+/// `netsec`, then `import.nmap`, then `import.nessus`, then any other party by name.
+fn party_order(a: &str, b: &str) -> std::cmp::Ordering {
+    fn rank(p: &str) -> u8 {
+        match p {
+            PARTY_NETSEC => 0,
+            "import.nmap" => 1,
+            "import.nessus" => 2,
+            _ => 3,
+        }
+    }
+    rank(a).cmp(&rank(b)).then_with(|| a.cmp(b))
+}
+
+/// The visible finding from its parts: the first party (in `party_order`) is the base and the
+/// others fold in. A part's own `check_id` joins `sources` only for the `netsec` part.
+///
+/// # Panics
+/// When `parts` is empty (a finding with no parts is resolved and is not derived).
+pub fn derive(parts: &[Part]) -> AssessFinding {
+    let mut sorted: Vec<&Part> = parts.iter().collect();
+    sorted.sort_by(|a, b| party_order(&a.party, &b.party));
+    let mut it = sorted.into_iter();
+    let first = it.next().expect("derive needs at least one part");
+    let mut base = first.finding.clone();
+    if first.party == PARTY_NETSEC && !base.sources.contains(&base.check_id) {
+        base.sources.push(base.check_id.clone());
+    }
+    for p in it {
+        fold_from(&mut base, p.finding.clone(), p.party == PARTY_NETSEC);
+    }
+    base
 }
 
 /// `state` is `running | done | cancelled`.
@@ -39,6 +138,13 @@ pub struct Assessment {
     /// Header line of the EPSS file the scores came from, when known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub epss_info: Option<String>,
+    /// Created by an import; no device run yet. Cleared by `merge`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub import_only: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// Persisted assessments, one per engagement.
@@ -48,14 +154,19 @@ pub struct Assessments {
 }
 
 impl Assessments {
-    /// A missing file yields an empty set.
+    /// A missing file yields an empty set. A finding written before parts existed that is not
+    /// resolved gets one `netsec` part equal to its finding.
     pub fn load(path: &Path) -> Result<Self, AssessError> {
-        match std::fs::read(path) {
+        let mut all: Self = match std::fs::read(path) {
             Ok(b) => serde_json::from_slice(&b)
-                .map_err(|e| AssessError::Parse(format!("assessments: {e}"))),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) => Err(e.into()),
+                .map_err(|e| AssessError::Parse(format!("assessments: {e}")))?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(e) => return Err(e.into()),
+        };
+        for a in &mut all.assessments {
+            a.findings.iter_mut().for_each(StoredFinding::normalise);
         }
+        Ok(all)
     }
 
     /// Atomic write (temp file + rename, mode 0600).
@@ -128,6 +239,11 @@ pub fn finding_key(f: &AssessFinding) -> String {
 /// sources unioned; title and remediation come from the higher-confidence finding when it
 /// has them (a verify check confirms a finding without restating either).
 fn fold(base: &mut AssessFinding, inc: AssessFinding) {
+    fold_from(base, inc, true);
+}
+
+/// `fold`, adding `inc.check_id` to `sources` only when `own_check_id` is set.
+fn fold_from(base: &mut AssessFinding, inc: AssessFinding, own_check_id: bool) {
     if inc.confidence > base.confidence {
         if !inc.title.is_empty() {
             base.title = inc.title.clone();
@@ -160,7 +276,12 @@ fn fold(base: &mut AssessFinding, inc: AssessFinding) {
             base.sources.push(s);
         }
     }
-    if !base.sources.contains(&inc.check_id) {
+    for c in inc.cves {
+        if !base.cves.contains(&c) {
+            base.cves.push(c);
+        }
+    }
+    if own_check_id && !base.sources.contains(&inc.check_id) {
         base.sources.push(inc.check_id);
     }
 }
@@ -193,10 +314,13 @@ fn base_check(f: &AssessFinding) -> &str {
     }
 }
 
-/// Pure merge of a fresh run into the previous assessment (or none). Prior findings seed the
-/// map and fresh ones fold in. A prior finding becomes `resolved` only when its base check ran
-/// for the same device and port (`ran`) without reproducing it; otherwise it is carried forward
-/// unchanged. Pass an empty `ran` for a cancelled run: it resolves nothing.
+/// Pure merge of a fresh run into the previous assessment (or none). The run's findings are
+/// netsec's part: each one folds, in order, into the previous `netsec` part of its key (or
+/// starts one) and is set with `set_part`. A prior `netsec` part that was not reproduced is
+/// removed only when its base check ran for the same device and port (`ran`), which resolves
+/// the finding when no other party reports it; otherwise it is carried forward unchanged. Parts
+/// of other parties are never touched. Pass an empty `ran` for a cancelled run: it resolves
+/// nothing.
 pub fn merge(
     engagement_id: &str,
     existing: Option<&Assessment>,
@@ -209,51 +333,76 @@ pub fn merge(
         .map(|a| {
             a.findings
                 .iter()
-                .map(|s| (finding_key(&s.finding), s.clone()))
+                .map(|s| {
+                    let mut s = s.clone();
+                    s.normalise();
+                    (finding_key(&s.finding), s)
+                })
                 .collect()
         })
         .unwrap_or_default();
-    let mut seen: BTreeSet<String> = BTreeSet::new();
+    // This run's part per key: the previous netsec part, with the run's findings folded in.
+    let mut ours: BTreeMap<String, AssessFinding> = BTreeMap::new();
     for f in fresh {
         let k = finding_key(&f);
-        seen.insert(k.clone());
-        match map.get_mut(&k) {
+        match ours.get_mut(&k) {
+            Some(base) => fold(base, f),
+            None => {
+                let prev = map
+                    .get(&k)
+                    .and_then(|s| s.parts.iter().find(|p| p.party == PARTY_NETSEC))
+                    .map(|p| p.finding.clone());
+                let base = match prev {
+                    Some(mut base) => {
+                        fold(&mut base, f);
+                        base
+                    }
+                    None => {
+                        let mut f = f;
+                        if !f.sources.contains(&f.check_id) {
+                            f.sources.push(f.check_id.clone());
+                        }
+                        f
+                    }
+                };
+                ours.insert(k, base);
+            }
+        }
+    }
+    for (k, f) in ours.iter() {
+        match map.get_mut(k) {
             Some(s) => {
-                fold(&mut s.finding, f);
+                s.set_part(PARTY_NETSEC, f.clone());
                 s.last_seen_ms = now_ms;
-                if s.state == "resolved" {
-                    s.state = "open".into();
-                }
             }
             None => {
-                let mut f = f;
-                if !f.sources.contains(&f.check_id) {
-                    f.sources.push(f.check_id.clone());
-                }
-                map.insert(
-                    k,
-                    StoredFinding {
-                        finding: f,
-                        state: "open".into(),
-                        first_seen_ms: now_ms,
-                        last_seen_ms: now_ms,
-                    },
-                );
+                let mut s = StoredFinding {
+                    finding: f.clone(),
+                    state: "open".into(),
+                    first_seen_ms: now_ms,
+                    last_seen_ms: now_ms,
+                    parts: vec![],
+                };
+                s.set_part(PARTY_NETSEC, f.clone());
+                map.insert(k.clone(), s);
             }
         }
     }
     for (k, s) in map.iter_mut() {
-        if seen.contains(k) {
+        if ours.contains_key(k) {
             continue;
         }
-        let f = &s.finding;
+        let Some(p) = s.parts.iter().find(|p| p.party == PARTY_NETSEC) else {
+            continue;
+        };
+        let f = &p.finding;
         let key = (
             f.device_ip.clone(),
             f.port.unwrap_or_default(),
             base_check(f).to_string(),
         );
         if ran.contains(&key) {
-            s.state = "resolved".into();
+            s.remove_part(PARTY_NETSEC);
         }
     }
     let mut findings: Vec<StoredFinding> = map.into_values().collect();
@@ -265,6 +414,7 @@ pub fn merge(
         state: "done".into(),
         findings,
         epss_info: None,
+        import_only: false,
     }
 }
 
@@ -390,6 +540,10 @@ pub async fn run_assessment_detailed(
         {
             s.finding.epss = row.epss;
             s.finding.epss_percentile = row.epss_percentile;
+            for p in &mut s.parts {
+                p.finding.epss = row.epss;
+                p.finding.epss_percentile = row.epss_percentile;
+            }
         }
     }
     a.epss_info = store
@@ -451,15 +605,26 @@ mod tests {
             sources: vec![check.into()],
             epss: None,
             epss_percentile: None,
+            cves: vec![],
         }
     }
 
+    /// A stored finding as `Assessments::load` gives it: one `netsec` part unless resolved.
     fn stored(f: AssessFinding, state: &str, first: i64, last: i64) -> StoredFinding {
+        let parts = if state == "resolved" {
+            vec![]
+        } else {
+            vec![Part {
+                party: PARTY_NETSEC.into(),
+                finding: f.clone(),
+            }]
+        };
         StoredFinding {
             finding: f,
             state: state.into(),
             first_seen_ms: first,
             last_seen_ms: last,
+            parts,
         }
     }
 
@@ -471,6 +636,7 @@ mod tests {
             state: "done".into(),
             findings,
             epss_info: None,
+            import_only: false,
         }
     }
 
@@ -1436,6 +1602,169 @@ mod tests {
         .await;
         assert_eq!(a.state, "cancelled");
         assert!(a.findings.is_empty());
+    }
+
+    // ---- findings stored per party ----
+
+    fn part(party: &str, f: AssessFinding) -> Part {
+        Part {
+            party: party.into(),
+            finding: f,
+        }
+    }
+
+    fn nmap_cve(cve: &str) -> AssessFinding {
+        let mut x = f("cve.match", 80, Some(cve), Confidence::Likely);
+        x.sources = vec!["import.nmap".into()];
+        x.evidence = "ev-nmap".into();
+        x
+    }
+
+    #[test]
+    fn current_assessments_json_loads() {
+        let json = r#"{"assessments":[{"engagement_id":"e1","started_ms":1,"finished_ms":2,
+            "state":"done","findings":[
+            {"check_id":"cve.match","port":80,"severity":"high","title":"open one",
+             "evidence":"e","remediation":"r","device_ip":"10.0.0.5","device_mac":"aa",
+             "cve_id":"CVE-1","cvss":7.5,"kev":false,"confidence":"potential",
+             "sources":["cve.match"],"epss":0.5,"epss_percentile":0.9,
+             "state":"open","first_seen_ms":1,"last_seen_ms":2},
+            {"check_id":"cred.exposure","port":21,"severity":"medium","title":"gone one",
+             "evidence":"e","remediation":"r","device_ip":"10.0.0.5","device_mac":"aa",
+             "cve_id":null,"cvss":null,"kev":false,"confidence":"likely",
+             "sources":["cred.exposure"],"state":"resolved","first_seen_ms":1,"last_seen_ms":2}
+            ],"epss_info":"x"}]}"#;
+        let env = Env::new("load-current");
+        let path = env.dir.join("assessments.json");
+        std::fs::write(&path, json).unwrap();
+        let a = Assessments::load(&path).unwrap();
+        let f = &a.get("e1").unwrap().findings;
+        assert_eq!(f[0].parts.len(), 1);
+        assert_eq!(f[0].parts[0].party, PARTY_NETSEC);
+        assert_eq!(f[0].parts[0].finding, f[0].finding);
+        assert!(f[0].finding.cves.is_empty());
+        assert!(f[1].parts.is_empty());
+        assert_eq!(f[1].state, "resolved");
+        assert!(!a.get("e1").unwrap().import_only);
+    }
+
+    #[test]
+    fn device_run_does_not_resolve_an_imported_part() {
+        let mut s = stored(
+            f("cve.match", 80, Some("CVE-1"), Confidence::Potential),
+            "open",
+            10,
+            20,
+        );
+        s.set_part("import.nmap", nmap_cve("CVE-1"));
+        assert!(s.has_part(PARTY_NETSEC) && s.has_part("import.nmap"));
+        let ran: RanSet = [("10.0.0.5".to_string(), 80, "cve.match".to_string())].into();
+        let a = merge("e1", Some(&prior(vec![s])), vec![], &ran, 100, 200);
+        assert_eq!(a.findings.len(), 1);
+        let s = &a.findings[0];
+        assert_eq!(s.state, "open");
+        assert!(!s.has_part(PARTY_NETSEC));
+        assert!(s.has_part("import.nmap"));
+        assert!(s.only_imported());
+        assert!(!s.finding.sources.contains(&"cve.match".to_string()));
+        assert_eq!(s.finding.evidence, "ev-nmap");
+        assert_eq!(s.last_seen_ms, 20);
+    }
+
+    #[test]
+    fn last_part_removed_resolves_and_keeps_the_text() {
+        let mut x = f("cred.exposure", 21, None, Confidence::Likely);
+        x.title = "kept title".into();
+        let mut s = stored(x.clone(), "open", 10, 20);
+        let before = s.finding.clone();
+        assert_eq!(s.remove_part(PARTY_NETSEC), Some(x));
+        assert_eq!(s.state, "resolved");
+        assert!(s.parts.is_empty());
+        assert_eq!(s.finding, before);
+        assert_eq!(s.finding.title, "kept title");
+        assert_eq!(s.remove_part(PARTY_NETSEC), None);
+        assert_eq!(s.state, "resolved");
+    }
+
+    #[test]
+    fn set_part_reopens_a_resolved_finding() {
+        let mut s = stored(
+            f("cve.match", 80, Some("CVE-1"), Confidence::Potential),
+            "resolved",
+            10,
+            20,
+        );
+        assert!(s.parts.is_empty());
+        s.set_part("import.nessus", nmap_cve("CVE-1"));
+        assert_eq!(s.state, "open");
+        assert_eq!(s.parts.len(), 1);
+        assert_eq!(s.finding.evidence, "ev-nmap");
+        assert!(s.only_imported());
+        // An acknowledged finding stays acknowledged.
+        let mut a = stored(
+            f("cve.match", 80, Some("CVE-1"), Confidence::Potential),
+            "acknowledged",
+            10,
+            20,
+        );
+        a.set_part("import.nmap", nmap_cve("CVE-1"));
+        assert_eq!(a.state, "acknowledged");
+        assert!(!a.only_imported());
+    }
+
+    #[test]
+    fn derive_takes_highest_severity_and_orders_evidence() {
+        let mut a = f("cve.match", 80, Some("CVE-1"), Confidence::Potential);
+        a.evidence = "A".into();
+        let mut b = nmap_cve("CVE-1");
+        b.severity = Severity::High;
+        b.evidence = "B".into();
+        // Order of the parts given does not matter: netsec is always the base.
+        let d = derive(&[part("import.nmap", b), part(PARTY_NETSEC, a)]);
+        assert_eq!(d.severity, Severity::High);
+        assert_eq!(d.confidence, Confidence::Likely);
+        assert_eq!(d.evidence, "A\nB");
+        assert_eq!(d.sources, ["cve.match", "import.nmap"]);
+    }
+
+    #[test]
+    fn derive_adds_check_id_to_sources_only_for_netsec() {
+        let mut x = f("import.nessus/19506", 0, None, Confidence::Likely);
+        x.sources = vec!["import.nessus".into()];
+        let parts = vec![part("import.nessus", x)];
+        assert_eq!(derive(&parts).sources, ["import.nessus"]);
+        let mut n = f("cred.exposure", 0, None, Confidence::Likely);
+        n.sources = vec![];
+        assert_eq!(derive(&[part(PARTY_NETSEC, n)]).sources, ["cred.exposure"]);
+    }
+
+    #[test]
+    fn merge_clears_import_only() {
+        let mut old = prior(vec![]);
+        old.import_only = true;
+        let a = merge("e1", Some(&old), vec![], &RanSet::new(), 100, 200);
+        assert!(!a.import_only);
+    }
+
+    #[test]
+    fn device_run_adds_its_part_next_to_an_import() {
+        let mut s = stored(nmap_cve("CVE-1"), "open", 10, 20);
+        s.parts = vec![part("import.nmap", nmap_cve("CVE-1"))];
+        let fresh = f("cve.match", 80, Some("CVE-1"), Confidence::Potential);
+        let a = merge(
+            "e1",
+            Some(&prior(vec![s])),
+            vec![fresh],
+            &RanSet::new(),
+            100,
+            200,
+        );
+        let s = &a.findings[0];
+        assert!(s.has_part(PARTY_NETSEC) && s.has_part("import.nmap"));
+        assert!(!s.only_imported());
+        assert_eq!(s.finding.evidence, "ev-cve.match\nev-nmap");
+        assert_eq!(s.finding.confidence, Confidence::Likely);
+        assert_eq!((s.first_seen_ms, s.last_seen_ms), (10, 200));
     }
 
     fn nuclei_checks() -> Vec<Box<dyn Check>> {

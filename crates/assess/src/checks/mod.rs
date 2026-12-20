@@ -97,6 +97,10 @@ pub struct AssessFinding {
     pub epss: Option<f32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub epss_percentile: Option<f32>,
+    /// CVE ids another tool reported for this finding (an imported Nessus plugin names
+    /// several); empty for netsec's own findings, whose one CVE is `cve_id`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cves: Vec<String>,
 }
 
 pub trait Check: Send + Sync {
@@ -159,6 +163,7 @@ impl AssessFinding {
             sources: vec![],
             epss: None,
             epss_percentile: None,
+            cves: vec![],
         }
     }
 }

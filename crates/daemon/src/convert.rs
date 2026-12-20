@@ -425,10 +425,12 @@ mod tests {
                 sources: vec![],
                 epss,
                 epss_percentile: pct,
+                cves: vec![],
             },
             state: "open".into(),
             first_seen_ms: 1,
             last_seen_ms: 2,
+            parts: vec![],
         };
         let f = assess_finding(&mk(Some(0.5), Some(0.9)));
         assert_eq!((f.epss, f.epss_percentile), (Some(0.5), Some(0.9)));

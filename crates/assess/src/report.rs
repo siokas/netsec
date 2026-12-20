@@ -724,10 +724,12 @@ mod tests {
                 sources: vec![],
                 epss,
                 epss_percentile: None,
+                cves: vec![],
             },
             state: "open".into(),
             first_seen_ms: 0,
             last_seen_ms: 0,
+            parts: vec![],
         }
     }
 

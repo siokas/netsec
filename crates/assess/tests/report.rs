@@ -49,10 +49,12 @@ fn f(title: &str, sev: Severity, conf: Confidence, kev: bool, cvss: Option<f32>)
             sources: vec!["cve-match".into(), "banner".into()],
             epss: None,
             epss_percentile: None,
+            cves: vec![],
         },
         state: "open".into(),
         first_seen_ms: 0,
         last_seen_ms: 0,
+        parts: vec![],
     }
 }
 
@@ -64,6 +66,7 @@ fn asm(findings: Vec<StoredFinding>) -> Assessment {
         state: "done".into(),
         findings,
         epss_info: None,
+        import_only: false,
     }
 }
 
