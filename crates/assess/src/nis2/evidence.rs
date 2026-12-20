@@ -64,10 +64,13 @@ fn not_assessed(why: &str) -> AutoResult {
     result(Status::NotAssessed, vec![why.into()], None)
 }
 
-fn finding_line(f: &StoredFinding) -> String {
+fn finding_line(f: &StoredFinding, at: i64) -> String {
     let mut s = format!(
-        "{} ({}) on {}",
-        f.finding.title, f.finding.check_id, f.finding.device_ip
+        "Assessment {}: {} ({}) on {}",
+        date(at),
+        f.finding.title,
+        f.finding.check_id,
+        f.finding.device_ip
     );
     if f.only_imported() {
         s.push_str(IMPORTED);
@@ -120,18 +123,25 @@ fn inventory(s: &Snapshot) -> AutoResult {
     let Some(n) = s.networks.iter().max_by_key(|n| n.scanned_ms) else {
         return not_assessed("no network scanned");
     };
-    let line = format!(
-        "{}: scanned {}, {} devices",
-        n.cidr,
-        date(n.scanned_ms),
-        n.devices
-    );
+    let mut nets: Vec<&ScannedNetwork> = s.networks.iter().collect();
+    nets.sort_by_key(|n| std::cmp::Reverse(n.scanned_ms));
+    let lines = nets
+        .iter()
+        .map(|n| {
+            format!(
+                "Devices scan of {} on {}: {} devices",
+                n.cidr,
+                date(n.scanned_ms),
+                n.devices
+            )
+        })
+        .collect();
     let status = if s.now_ms - n.scanned_ms <= INVENTORY_FRESH_MS {
         Status::Met
     } else {
         Status::PartlyMet
     };
-    result(status, vec![line], Some(n.scanned_ms))
+    result(status, lines, Some(n.scanned_ms))
 }
 
 /// Clean-result status from the age of the assessment.
@@ -143,8 +153,13 @@ fn fresh_status(s: &Snapshot, at: i64) -> Status {
     }
 }
 
-fn clean_line(at: i64) -> String {
-    format!("No open findings; assessment of {}", date(at))
+fn clean_line(s: &Snapshot, at: i64, what: &str) -> String {
+    let open_n = s.findings.iter().filter(open).count();
+    format!(
+        "Assessment {}: no open {what}; {open_n} open of {} findings",
+        date(at),
+        s.findings.len()
+    )
 }
 
 fn vuln_kev(s: &Snapshot) -> AutoResult {
@@ -156,17 +171,14 @@ fn vuln_kev(s: &Snapshot) -> AutoResult {
         .iter()
         .filter(open)
         .filter(|f| f.finding.kev)
-        .map(finding_line)
+        .map(|f| finding_line(f, at))
         .collect();
     if !hits.is_empty() {
         return result(Status::NotMet, hits, Some(at));
     }
     result(
         fresh_status(s, at),
-        vec![format!(
-            "No open known-exploited vulnerabilities; assessment of {}",
-            date(at)
-        )],
+        vec![clean_line(s, at, "known-exploited vulnerabilities")],
         Some(at),
     )
 }
@@ -185,7 +197,7 @@ fn vuln_high(s: &Snapshot) -> AutoResult {
         open_f
             .iter()
             .filter(|f| f.finding.severity >= min)
-            .map(|f| finding_line(f))
+            .map(|f| finding_line(f, at))
             .collect()
     };
     if open_f.iter().any(|f| f.finding.severity >= Severity::High) {
@@ -194,7 +206,11 @@ fn vuln_high(s: &Snapshot) -> AutoResult {
     if !open_f.is_empty() {
         return result(Status::PartlyMet, lines(Severity::Low), Some(at));
     }
-    result(fresh_status(s, at), vec![clean_line(at)], Some(at))
+    result(
+        fresh_status(s, at),
+        vec![clean_line(s, at, "findings of Low or higher")],
+        Some(at),
+    )
 }
 
 fn default_creds(s: &Snapshot) -> AutoResult {
@@ -206,44 +222,50 @@ fn default_creds(s: &Snapshot) -> AutoResult {
         .iter()
         .filter(open)
         .filter(|f| f.finding.check_id == "cred.exposure")
-        .map(finding_line)
+        .map(|f| finding_line(f, at))
         .collect();
     if !hits.is_empty() {
         return result(Status::NotMet, hits, Some(at));
     }
     result(
         fresh_status(s, at),
-        vec![format!(
-            "No open credential exposure; assessment of {}",
-            date(at)
-        )],
+        vec![clean_line(s, at, "credential exposure")],
         Some(at),
     )
 }
 
 fn comms_insecure(s: &Snapshot) -> AutoResult {
-    let Some(newest) = s.networks.iter().map(|n| n.scanned_ms).max() else {
+    // The result is only as fresh as the stalest scan it read.
+    let Some(oldest) = s.networks.iter().map(|n| n.scanned_ms).min() else {
         return not_assessed("no network scanned");
     };
     let mut hits = Vec::new();
+    let mut open_n = 0;
+    let mut total = 0;
     for n in &s.networks {
+        total += n.risks.len();
         for r in n.risks.iter().filter(|r| r.state != "resolved") {
+            open_n += 1;
             if is_insecure(&r.check_id) {
-                hits.push(format!("{} ({}) in {}", r.title, r.check_id, n.cidr));
+                hits.push(format!(
+                    "Devices scan of {} on {}: {} ({})",
+                    n.cidr,
+                    date(n.scanned_ms),
+                    r.title,
+                    r.check_id
+                ));
             }
         }
     }
     if hits.is_empty() {
-        result(
-            Status::Met,
-            vec![format!(
-                "No open insecure-protocol risks; scan of {}",
-                date(newest)
-            )],
-            Some(newest),
-        )
+        let line = format!(
+            "Devices scan of {} network(s), oldest {}: no open insecure-protocol risks; {open_n} open of {total} risks",
+            s.networks.len(),
+            date(oldest)
+        );
+        result(Status::Met, vec![line], Some(oldest))
     } else {
-        result(Status::NotMet, hits, Some(newest))
+        result(Status::NotMet, hits, Some(oldest))
     }
 }
 
@@ -271,13 +293,25 @@ fn external_rule(
     if hits.is_empty() {
         return result(
             Status::Met,
-            vec![format!("No open findings; external run of {}", date(at))],
+            vec![format!(
+                "External checks {}: no open findings; 0 open of {} external findings",
+                date(at),
+                run.findings.len()
+            )],
             Some(at),
         );
     }
     let lines = hits
         .iter()
-        .map(|f| format!("{} ({}) on {}", f.title, f.check_id, f.target))
+        .map(|f| {
+            format!(
+                "External checks {}: {} ({}) on {}",
+                date(at),
+                f.title,
+                f.check_id,
+                f.target
+            )
+        })
         .collect();
     let status = if high_is_not_met && hits.iter().any(|f| f.severity >= Severity::High) {
         Status::NotMet
@@ -415,6 +449,61 @@ mod tests {
         assert!(r.evidence[0].contains("10.0.0.0/24") && r.evidence[0].contains("23 devices"));
         s.networks = vec![net(91, vec![])];
         assert_eq!(evaluate("assets.inventory", &s).status, Status::PartlyMet);
+    }
+
+    #[test]
+    fn inventory_uses_newest_network_and_lists_all() {
+        let mut old = net(200, vec![]);
+        old.cidr = "192.168.1.0/24".into();
+        old.devices = 5;
+        let mut s = snap();
+        s.networks = vec![old, net(10, vec![])];
+        let r = evaluate("assets.inventory", &s);
+        assert_eq!(r.status, Status::Met);
+        assert_eq!(r.as_of_ms, Some(NOW - 10 * DAY_MS));
+        assert_eq!(r.evidence.len(), 2);
+        assert!(r.evidence[0].contains("10.0.0.0/24") && r.evidence[0].contains("23 devices"));
+        assert!(r.evidence[1].contains("192.168.1.0/24") && r.evidence[1].contains("5 devices"));
+    }
+
+    #[test]
+    fn insecure_risk_on_older_network_carries_its_own_date() {
+        let mut old = net(60, vec![risk("telnet.open", "open")]);
+        old.cidr = "192.168.1.0/24".into();
+        let mut s = snap();
+        s.networks = vec![net(1, vec![]), old];
+        let r = evaluate("comms.insecure", &s);
+        assert_eq!(r.status, Status::NotMet);
+        assert_eq!(r.as_of_ms, Some(NOW - 60 * DAY_MS));
+        assert!(r.evidence[0].contains("192.168.1.0/24"));
+        assert!(r.evidence[0].contains(&date(NOW - 60 * DAY_MS)));
+    }
+
+    #[test]
+    fn evidence_lines_carry_source_date_and_counts() {
+        let f = [
+            sf("a", Severity::Info, false, "open"),
+            sf("b", Severity::High, false, "resolved"),
+        ];
+        let r = evaluate("vuln.high", &with(&f, 1));
+        assert!(r.evidence[0].starts_with(&format!("Assessment {}:", date(NOW - DAY_MS))));
+        assert!(r.evidence[0].contains("1 open of 2 findings"));
+        let f = [sf("cve.match", Severity::High, true, "open")];
+        let r = evaluate("vuln.kev", &with(&f, 1));
+        assert!(r.evidence[0].starts_with(&format!("Assessment {}:", date(NOW - DAY_MS))));
+        let mut s = snap();
+        s.has_domains = true;
+        let rec = ext("done", vec![("ext.spf", Severity::Low, "open")]);
+        s.external = Some(&rec);
+        assert!(
+            evaluate("email.spoofing", &s).evidence[0]
+                .starts_with(&format!("External checks {}:", date(NOW - DAY_MS)))
+        );
+        let rec = ext("done", vec![]);
+        s.external = Some(&rec);
+        assert!(
+            evaluate("email.spoofing", &s).evidence[0].contains("0 open of 0 external findings")
+        );
     }
 
     #[test]
