@@ -187,17 +187,18 @@ NIS2 readiness is additive: nothing in v1 changed. It records, per engagement, h
 
 Fields:
 
-- `kind` is `auto` or `manual`. `auto` (only on automatic controls) is `{status, evidence, as_of_ms?}`; `status` is `met`, `partly_met`, `not_met` or `not_assessed`, and `evidence` lists what it was computed from. With no data an automatic control is `not_assessed`, never `met`.
+- `kind` is `auto` or `manual`. `auto` (only on automatic controls) is `{status, evidence, as_of_ms?}`; `status` is `met`, `partly_met`, `not_met` or `not_assessed`, and `evidence` lists what it was computed from. With no data an automatic control is `not_assessed`, never `met`. The daemon reads only the Devices networks the engagement's device assessments ran on (by inventory key) and only devices inside the scope; a clean result needs a finished assessment (with CVE and KEV data for the vulnerability controls), a completed scan with devices in scope, or an external step that ended `ok`. Open findings count from any source, including imports without a netsec run. Evidence lines are plain text and may repeat.
 - `answer` is `{status, note, owner, priority, target_date?, override_reason?, updated_ms}`. `status` is `met`, `partly_met`, `not_met` or `not_applicable`; `priority` is `high`, `medium` or `low`; `target_date` is `YYYY-MM-DD`. `updated_ms` is set by the daemon: the client's value is ignored and replaced by the daemon's time. An answer on an automatic control overrides the computed status and needs `override_reason`.
 - `effective` is the status that counts: the answer's status when there is one, otherwise the computed status, otherwise `not_answered` (manual) or `not_assessed` (automatic). Values: `met`, `partly_met`, `not_met`, `not_applicable`, `not_assessed`, `not_answered`.
-- Limits: `engagement_id` is checked like every other engagement request (letters, digits and hyphens, at most 64); `control_id` 1..=128 characters; `note` at most 2000 characters, `owner` 120, `override_reason` 500 (characters, not bytes). The daemon checks the rest.
+- Limits: `engagement_id` is checked like every other engagement request (letters, digits and hyphens, at most 64); `control_id` 1..=128 characters; `note` at most 2000 characters, `owner` 120, `override_reason` 500 (Unicode scalar values, not bytes). Control characters other than `\n` and `\t` (including `\r`) are refused; the app turns `\r\n` and `\r` into `\n` before sending. The daemon checks the rest.
+- Gap order (page and report): an answer's priority; an unanswered automatic control ranks by its computed status (`not_met` high, `partly_met` medium, `not_assessed` low); then target date, then catalogue order.
 - Answers are never logged and never written to the audit log.
 
 Errors:
 
 - `not_found`: unknown engagement.
 - `invalid_request`: a bad answer (status, priority or date not valid, a limit exceeded), an unknown `control_id`, or an override of an automatic control without `override_reason`.
-- `unavailable`: NIS2 is off (`--no-assess`, replay mode or `[nis2] enabled = false`), the stored `nis2.json` is damaged (the message says so; the file is never overwritten), or the report is too large for one frame. A `nis2` reply that would not fit in one frame has each `evidence` list cut to its first 20 lines plus a line saying how many more there are; if it still does not fit, `get_nis2` and `set_nis2_answer` answer `unavailable` (a saved answer stays saved).
+- `unavailable`: NIS2 is off (`--no-assess`, replay mode, `[assess] enabled = false` or `[nis2] enabled = false`), the stored `nis2.json` is damaged (the message says so; the file is never overwritten), or the report is too large for one frame. A `nis2` reply that would not fit in one frame has each `evidence` list cut to its first 20 lines plus a line saying how many more there are; if it still does not fit, `get_nis2` and `set_nis2_answer` answer `unavailable` (a saved answer stays saved).
 
 ### Imported results (still protocol 1)
 
