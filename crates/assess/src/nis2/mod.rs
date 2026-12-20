@@ -4,6 +4,7 @@
 use serde::{Deserialize, Serialize};
 
 pub mod catalogue;
+pub mod evidence;
 
 /// Where a control stands. Absent data is `NotAssessed` (automatic controls) or `NotAnswered`
 /// (manual controls), never `Met`.
