@@ -339,6 +339,7 @@ async fn run(cfg: Config, args: Args) -> anyhow::Result<()> {
         &assess_cfg,
         &cfg.external,
         &cfg.import,
+        &cfg.nis2,
         assess_allowed,
         devices.clone(),
         handle.clone(),

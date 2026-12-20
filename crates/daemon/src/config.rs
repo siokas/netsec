@@ -25,6 +25,7 @@ pub struct Config {
     pub intel: IntelConfig,
     pub external: ExternalConfig,
     pub import: ImportConfig,
+    pub nis2: Nis2Config,
 }
 
 /// Which dynamic-store key carries the temporary system proxy entry.
@@ -306,6 +307,26 @@ impl Default for ImportConfig {
         Self {
             enabled: true,
             path: PathBuf::from(CONF_DIR).join("imports.json"),
+        }
+    }
+}
+
+/// NIS2 readiness (run by the `assess` actor): workshop answers per engagement.
+/// Nothing is sent on the network.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Nis2Config {
+    /// `false`: NIS2 requests are refused.
+    pub enabled: bool,
+    /// Stored answers (root, mode 0600).
+    pub path: PathBuf,
+}
+
+impl Default for Nis2Config {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            path: PathBuf::from(CONF_DIR).join("nis2.json"),
         }
     }
 }
@@ -808,6 +829,7 @@ impl Config {
             self.import.path.is_absolute(),
             "import.path must be absolute"
         );
+        anyhow::ensure!(self.nis2.path.is_absolute(), "nis2.path must be absolute");
         Ok(())
     }
 }
@@ -916,6 +938,29 @@ mod tests {
         let cfg: Config = toml::from_str("[import]\nenabled = false").unwrap();
         cfg.validate().unwrap();
         assert!(!cfg.import.enabled);
+    }
+
+    #[test]
+    fn example_config_has_nis2_section() {
+        let text = include_str!("../../../packaging/netsecd.toml.example");
+        assert!(text.contains("[nis2]"));
+        let cfg: Config = toml::from_str(text).unwrap();
+        cfg.validate().unwrap();
+        let d = Nis2Config::default();
+        assert!(d.enabled);
+        assert_eq!(d.path, PathBuf::from("/usr/local/etc/netsec/nis2.json"));
+        assert_eq!(cfg.nis2.enabled, d.enabled);
+        assert_eq!(cfg.nis2.path, d.path);
+        assert!(toml::from_str::<Config>("[nis2]\nmax_hosts = 1").is_err());
+    }
+
+    #[test]
+    fn nis2_path_must_be_absolute() {
+        let cfg: Config = toml::from_str("[nis2]\npath = \"nis2.json\"").unwrap();
+        assert!(cfg.validate().is_err());
+        let cfg: Config = toml::from_str("[nis2]\nenabled = false").unwrap();
+        cfg.validate().unwrap();
+        assert!(!cfg.nis2.enabled);
     }
 
     #[test]

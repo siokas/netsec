@@ -1,6 +1,10 @@
 //! Core / procmap types → IPC protocol types.
 
 use crate::alerts::NewAlert;
+use netsec_assess::nis2::Status;
+use netsec_assess::nis2::answers::{Answer, Priority};
+use netsec_assess::nis2::catalogue::ControlKind;
+use netsec_assess::nis2::view::Nis2View;
 use netsec_core::analyzer::{self, DnsRecord};
 use netsec_core::flow::{Direction, FlowState, FlowView, L4Kind};
 use netsec_core::parse::dns::AnswerData;
@@ -346,6 +350,127 @@ pub fn external_posture(
     }
 }
 
+// ---- NIS2 ----
+// Statuses, kinds and priorities travel as snake_case strings (the proto layer does not check
+// them); these are the only places that spell them.
+
+pub fn nis2_status(s: Status) -> String {
+    match s {
+        Status::Met => "met",
+        Status::PartlyMet => "partly_met",
+        Status::NotMet => "not_met",
+        Status::NotApplicable => "not_applicable",
+        Status::NotAssessed => "not_assessed",
+        Status::NotAnswered => "not_answered",
+    }
+    .into()
+}
+
+/// Any status string; `answers::validate` decides which ones an answer may carry.
+pub fn nis2_status_from(s: &str) -> Option<Status> {
+    Some(match s {
+        "met" => Status::Met,
+        "partly_met" => Status::PartlyMet,
+        "not_met" => Status::NotMet,
+        "not_applicable" => Status::NotApplicable,
+        "not_assessed" => Status::NotAssessed,
+        "not_answered" => Status::NotAnswered,
+        _ => return None,
+    })
+}
+
+pub fn nis2_kind(k: ControlKind) -> String {
+    match k {
+        ControlKind::Auto => "auto",
+        ControlKind::Manual => "manual",
+    }
+    .into()
+}
+
+pub fn nis2_priority(p: Priority) -> String {
+    match p {
+        Priority::High => "high",
+        Priority::Medium => "medium",
+        Priority::Low => "low",
+    }
+    .into()
+}
+
+pub fn nis2_priority_from(s: &str) -> Option<Priority> {
+    Some(match s {
+        "high" => Priority::High,
+        "medium" => Priority::Medium,
+        "low" => Priority::Low,
+        _ => return None,
+    })
+}
+
+pub fn nis2_answer(a: &Answer) -> p::Nis2Answer {
+    p::Nis2Answer {
+        status: nis2_status(a.status),
+        note: a.note.clone(),
+        owner: a.owner.clone(),
+        priority: nis2_priority(a.priority),
+        target_date: a.target_date.clone(),
+        override_reason: a.override_reason.clone(),
+        updated_ms: a.updated_ms,
+    }
+}
+
+/// The client's answer with the daemon's `updated_ms`. Only the strings are checked here;
+/// the rest is `answers::validate`'s job.
+pub fn nis2_answer_from(a: &p::Nis2Answer, updated_ms: i64) -> Result<Answer, String> {
+    let status = nis2_status_from(&a.status)
+        .ok_or("status must be met, partly_met, not_met or not_applicable")?;
+    let priority = nis2_priority_from(&a.priority).ok_or("priority must be high, medium or low")?;
+    Ok(Answer {
+        status,
+        note: a.note.clone(),
+        owner: a.owner.clone(),
+        priority,
+        target_date: a.target_date.clone(),
+        override_reason: a.override_reason.clone(),
+        updated_ms,
+    })
+}
+
+pub fn nis2_snapshot(id: Option<u64>, engagement_id: &str, v: &Nis2View) -> p::Nis2Snapshot {
+    p::Nis2Snapshot {
+        id,
+        engagement_id: engagement_id.into(),
+        catalogue_version: v.catalogue_version.clone(),
+        draft: v.draft,
+        measures: v
+            .measures
+            .iter()
+            .map(|m| p::Nis2Measure {
+                id: m.id.clone(),
+                article: m.article.clone(),
+                title: m.title.clone(),
+            })
+            .collect(),
+        controls: v
+            .controls
+            .iter()
+            .map(|c| p::Nis2Control {
+                id: c.control.id.clone(),
+                measure: c.control.measure.clone(),
+                kind: nis2_kind(c.control.kind),
+                title: c.control.title.clone(),
+                question: c.control.question.clone(),
+                guidance: c.control.guidance.clone(),
+                auto: c.auto.as_ref().map(|r| p::Nis2Auto {
+                    status: nis2_status(r.status),
+                    evidence: r.evidence.clone(),
+                    as_of_ms: r.as_of_ms,
+                }),
+                answer: c.answer.as_ref().map(nis2_answer),
+                effective: nis2_status(c.effective),
+            })
+            .collect(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -365,6 +490,77 @@ mod tests {
             },
             details,
         }
+    }
+
+    #[test]
+    fn nis2_enums_map_to_exact_proto_strings() {
+        use netsec_assess::nis2::Status;
+        use netsec_assess::nis2::answers::Priority;
+        use netsec_assess::nis2::catalogue::ControlKind;
+        let json = |v: serde_json::Value| v.as_str().unwrap().to_string();
+        for (s, want) in [
+            (Status::Met, "met"),
+            (Status::PartlyMet, "partly_met"),
+            (Status::NotMet, "not_met"),
+            (Status::NotApplicable, "not_applicable"),
+            (Status::NotAssessed, "not_assessed"),
+            (Status::NotAnswered, "not_answered"),
+        ] {
+            assert_eq!(nis2_status(s), want);
+            assert_eq!(nis2_status(s), json(serde_json::to_value(s).unwrap()));
+            assert_eq!(nis2_status_from(want), Some(s));
+        }
+        for (k, want) in [(ControlKind::Auto, "auto"), (ControlKind::Manual, "manual")] {
+            assert_eq!(nis2_kind(k), want);
+            assert_eq!(nis2_kind(k), json(serde_json::to_value(k).unwrap()));
+        }
+        for (pr, want) in [
+            (Priority::High, "high"),
+            (Priority::Medium, "medium"),
+            (Priority::Low, "low"),
+        ] {
+            assert_eq!(nis2_priority(pr), want);
+            assert_eq!(nis2_priority(pr), json(serde_json::to_value(pr).unwrap()));
+            assert_eq!(nis2_priority_from(want), Some(pr));
+        }
+        for bad in ["", "Met", "MET", "partly-met", "great", " met"] {
+            assert_eq!(nis2_status_from(bad), None);
+        }
+        for bad in ["", "High", "urgent", "low "] {
+            assert_eq!(nis2_priority_from(bad), None);
+        }
+    }
+
+    #[test]
+    fn nis2_answer_round_trips_and_takes_the_daemon_time() {
+        let wire = p::Nis2Answer {
+            status: "not_applicable".into(),
+            note: "n".into(),
+            owner: "o".into(),
+            priority: "low".into(),
+            target_date: Some("2027-01-31".into()),
+            override_reason: Some("r".into()),
+            updated_ms: 5,
+        };
+        let a = nis2_answer_from(&wire, 99).unwrap();
+        assert_eq!(a.updated_ms, 99);
+        assert_eq!(
+            nis2_answer(&a),
+            p::Nis2Answer {
+                updated_ms: 99,
+                ..wire.clone()
+            }
+        );
+        let bad = p::Nis2Answer {
+            status: "great".into(),
+            ..wire.clone()
+        };
+        assert!(nis2_answer_from(&bad, 1).unwrap_err().contains("status"));
+        let bad = p::Nis2Answer {
+            priority: "urgent".into(),
+            ..wire
+        };
+        assert!(nis2_answer_from(&bad, 1).unwrap_err().contains("priority"));
     }
 
     #[test]

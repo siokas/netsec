@@ -27,7 +27,7 @@
 //! than one frame is shrunk by trimming the audit appendix; if it still does
 //! not fit, the reply is an `internal` error.
 
-use crate::config::{AssessConfig, ExternalConfig, ImportConfig};
+use crate::config::{AssessConfig, ExternalConfig, ImportConfig, Nis2Config};
 use crate::convert;
 use crate::frames::{FRAME_BUDGET, encoded_len};
 use crate::hub::{Event, HubHandle};
@@ -62,6 +62,7 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 mod import;
+mod nis2;
 
 const OFF: &str = "assessment is off";
 /// An inventory scanned longer ago than this is reported as stale.
@@ -164,6 +165,8 @@ pub struct AssessHandle {
     pub external_enabled: bool,
     /// Imports are allowed (reported by `get_tools` as `assess.import`).
     pub import_enabled: bool,
+    /// NIS2 requests are allowed (the `nis2` capability is advertised).
+    pub nis2_enabled: bool,
 }
 
 fn error(id: Option<u64>, code: ErrorCode, message: impl Into<String>) -> ServerMessage {
@@ -266,10 +269,12 @@ impl Fetch for NoFetch {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn start(
     cfg: &AssessConfig,
     ext: &ExternalConfig,
     imp: &ImportConfig,
+    nis2: &Nis2Config,
     allowed: Result<(), String>,
     devices: crate::devices::DevicesHandle,
     hub: HubHandle,
@@ -303,6 +308,7 @@ pub fn start(
         cfg,
         ext,
         imp,
+        nis2,
         allowed,
         hub,
         Seams {
@@ -328,6 +334,7 @@ pub fn start_with(
     cfg: &AssessConfig,
     ext: &ExternalConfig,
     imp: &ImportConfig,
+    nis2_cfg: &Nis2Config,
     allowed: Result<(), String>,
     hub: HubHandle,
     seams: Seams,
@@ -367,6 +374,7 @@ pub fn start_with(
         }
     };
     let (imports, imports_damaged) = import::load(&imp.path);
+    let (nis2, nis2_damaged) = nis2::load(&nis2_cfg.path);
     let (tx, rx) = mpsc::channel(32);
     let (jobs_tx, jobs_rx) = mpsc::unbounded_channel();
     let handle = AssessHandle {
@@ -374,6 +382,8 @@ pub fn start_with(
         enabled: allowed.is_ok(),
         external_enabled: allowed.is_ok() && ext.enabled && ext_damaged.is_none(),
         import_enabled: allowed.is_ok() && imp.enabled && imports_damaged.is_none(),
+        // A damaged file is still advertised, so the app can show why requests are refused.
+        nis2_enabled: allowed.is_ok() && nis2_cfg.enabled,
     };
     let import_allowed = imp.enabled;
     let nvd_key = (!cfg.nvd_api_key.is_empty()).then(|| cfg.nvd_api_key.clone());
@@ -409,6 +419,9 @@ pub fn start_with(
         import_allowed,
         imp: None,
         next_import_id: 1,
+        nis2,
+        nis2_damaged,
+        nis2_cfg: nis2_cfg.clone(),
     };
     (handle, tokio::spawn(actor.run(rx, jobs_rx)))
 }
@@ -862,6 +875,11 @@ struct Actor {
     /// The one open import session.
     imp: Option<import::Session>,
     next_import_id: u64,
+    /// `nis2.json`: workshop answers per engagement. Never logged.
+    nis2: netsec_assess::nis2::answers::Nis2Store,
+    /// Set when `nis2.json` could not be read: NIS2 requests are refused and it is never saved.
+    nis2_damaged: Option<String>,
+    nis2_cfg: Nis2Config,
 }
 
 const UNSCOPED: &str = "the engagement needs at least one private range, domain or public address";
@@ -894,6 +912,15 @@ fn parse_scope(items: &[String]) -> Result<Vec<Ipv4Net>, String> {
 }
 
 /// `id` is a check id (`verify.banner`) or a family (`verify`).
+/// A Devices network (`cidr`) that overlaps the engagement's private scope, either way round.
+fn overlaps_scope(eng: &Engagement, cidr: &str) -> bool {
+    cidr.parse::<Ipv4Net>().is_ok_and(|c| {
+        eng.scope
+            .iter()
+            .any(|s| s.contains_net(&c) || c.contains_net(s))
+    })
+}
+
 fn known_check(id: &str, checks: &[Box<dyn Check>]) -> bool {
     checks
         .iter()
@@ -1249,6 +1276,9 @@ impl Actor {
                 ServerMessage::Ok(p::Simple { id })
             }
             ClientMessage::GetExternal(r) => self.get_external(id, &r.engagement_id),
+            ClientMessage::GetNis2(r) => self.get_nis2(id, &r.engagement_id).await,
+            ClientMessage::SetNis2Answer(s) => self.set_nis2_answer(id, *s).await,
+            ClientMessage::GetNis2Report(r) => self.get_nis2_report(id, &r.engagement_id).await,
             m @ (ClientMessage::ImportBegin(_)
             | ClientMessage::ImportBatch(_)
             | ClientMessage::ImportFinish(_)
@@ -1293,11 +1323,7 @@ impl Actor {
             | ClientMessage::ClearExchanges(_)
             | ClientMessage::GetIntelStatus(_)
             | ClientMessage::UpdateIntel(_)
-            | ClientMessage::CancelIntelUpdate(_)
-            // Task 7: NIS2 handlers land here.
-            | ClientMessage::GetNis2(_)
-            | ClientMessage::SetNis2Answer(_)
-            | ClientMessage::GetNis2Report(_) => {
+            | ClientMessage::CancelIntelUpdate(_) => {
                 error(id, ErrorCode::Internal, "not an assessment request")
             }
         }
@@ -1631,13 +1657,7 @@ impl Actor {
         };
         s.networks
             .iter()
-            .filter(|n| {
-                n.cidr.parse::<Ipv4Net>().is_ok_and(|c| {
-                    eng.scope
-                        .iter()
-                        .any(|s| s.contains_net(&c) || c.contains_net(s))
-                })
-            })
+            .filter(|n| overlaps_scope(eng, &n.cidr))
             .filter_map(|n| n.last_scan.as_ref())
             .map(|l| l.finished_ms.unwrap_or(l.started_ms))
             .max()
@@ -2610,6 +2630,53 @@ mod tests {
         dns_hold: Option<Arc<Semaphore>>,
         files: impl FnOnce(&Path, &mut AssessConfig, &mut ImportConfig),
     ) -> Rig {
+        rig_core(
+            allowed,
+            inv,
+            env,
+            hold,
+            nvd_key,
+            tweak,
+            dns_hold,
+            files,
+            None,
+            |_, _| {},
+        )
+    }
+
+    /// The default rig with an optional device source in place of `two_devices()`, and the
+    /// NIS2 configuration (and directory) open to change before the actor starts.
+    pub(super) fn rig_nis2(
+        devices: Option<DeviceSource>,
+        nis2: impl FnOnce(&Path, &mut Nis2Config),
+    ) -> Rig {
+        rig_core(
+            Ok(()),
+            two_devices(),
+            FakeEnv::new(),
+            None,
+            "",
+            |_| {},
+            None,
+            |_, _, _| {},
+            devices,
+            nis2,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rig_core(
+        allowed: Result<(), String>,
+        inv: Inventory,
+        env: Arc<FakeEnv>,
+        hold: Option<Arc<Semaphore>>,
+        nvd_key: &str,
+        tweak: impl FnOnce(&mut ExternalConfig),
+        dns_hold: Option<Arc<Semaphore>>,
+        files: impl FnOnce(&Path, &mut AssessConfig, &mut ImportConfig),
+        devices: Option<DeviceSource>,
+        nis2: impl FnOnce(&Path, &mut Nis2Config),
+    ) -> Rig {
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path();
         seed_cve_db(&d.join("cve.db"));
@@ -2669,6 +2736,11 @@ mod tests {
             path: d.join("imports.json"),
         };
         files(d, &mut cfg, &mut imp);
+        let mut nis2_cfg = Nis2Config {
+            enabled: true,
+            path: d.join("nis2.json"),
+        };
+        nis2(d, &mut nis2_cfg);
         let resolver = Arc::new(FakeResolver {
             asked: Mutex::new(Vec::new()),
             hold: dns_hold,
@@ -2686,7 +2758,7 @@ mod tests {
         };
         let seams = Seams {
             env: env.clone(),
-            devices: device_source(inv),
+            devices: devices.unwrap_or_else(|| device_source(inv)),
             connector: conn.clone(),
             now: Arc::new(|| NOW),
             updater,
@@ -2707,7 +2779,7 @@ mod tests {
             }),
             make_resolver,
         };
-        let (handle, task) = start_with(&cfg, &ext, &imp, allowed, hub, seams);
+        let (handle, task) = start_with(&cfg, &ext, &imp, &nis2_cfg, allowed, hub, seams);
         Rig {
             handle,
             task,
@@ -3394,7 +3466,11 @@ mod tests {
             enabled: true,
             path: dir.path().join("imports.json"),
         };
-        let (h, _t) = start_with(&cfg, &ext, &imp, Ok(()), hub, seams);
+        let nis2 = Nis2Config {
+            enabled: true,
+            path: dir.path().join("nis2.json"),
+        };
+        let (h, _t) = start_with(&cfg, &ext, &imp, &nis2, Ok(()), hub, seams);
         assert!(!h.enabled);
         let m = h.call(start_msg("x", &[])).await;
         assert_eq!(code(&m), ErrorCode::Unavailable);
@@ -4200,5 +4276,498 @@ mod tests {
         assert!(rep.html.contains("domains example.com"));
         // The run's audit entries are in the appendix.
         assert!(rep.html.contains("ext.spf"));
+    }
+
+    // ---- NIS2 ----
+
+    fn nis2_get(eid: &str) -> ClientMessage {
+        ClientMessage::GetNis2(p::EngagementRef {
+            id: Some(81),
+            engagement_id: eid.into(),
+        })
+    }
+
+    fn nis2_set(eid: &str, control: &str, answer: Option<p::Nis2Answer>) -> ClientMessage {
+        ClientMessage::SetNis2Answer(Box::new(p::SetNis2Answer {
+            id: Some(82),
+            engagement_id: eid.into(),
+            control_id: control.into(),
+            answer,
+        }))
+    }
+
+    fn nis2_report(eid: &str) -> ClientMessage {
+        ClientMessage::GetNis2Report(p::EngagementRef {
+            id: Some(83),
+            engagement_id: eid.into(),
+        })
+    }
+
+    fn nis2_answer(status: &str) -> p::Nis2Answer {
+        p::Nis2Answer {
+            status: status.into(),
+            note: "Policy signed in March".into(),
+            owner: "IT Manager".into(),
+            priority: "high".into(),
+            target_date: Some("2027-03-31".into()),
+            override_reason: None,
+            updated_ms: 5,
+        }
+    }
+
+    fn nis2_snap(m: ServerMessage) -> p::Nis2Snapshot {
+        match m {
+            ServerMessage::Nis2(s) => s,
+            other => panic!("expected nis2, got {other:?}"),
+        }
+    }
+
+    fn nis2_control<'a>(s: &'a p::Nis2Snapshot, id: &str) -> &'a p::Nis2Control {
+        s.controls.iter().find(|c| c.id == id).unwrap()
+    }
+
+    fn err_text(m: &ServerMessage) -> String {
+        match m {
+            ServerMessage::Error(e) => e.message.clone(),
+            other => panic!("expected an error, got {other:?}"),
+        }
+    }
+
+    /// A Devices actor that has never scanned anything.
+    fn no_networks() -> DeviceSource {
+        Arc::new(|m| {
+            Box::pin(async move {
+                match m {
+                    ClientMessage::GetNetworks(_) => {
+                        ServerMessage::NetworksSnapshot(p::NetworksSnapshot {
+                            id: None,
+                            networks: vec![],
+                            active_scan: None,
+                        })
+                    }
+                    _ => error(None, ErrorCode::NotFound, "unknown network"),
+                }
+            })
+        })
+    }
+
+    fn scan_network(key: &str, cidr: &str, scanned: Option<i64>) -> p::ScanNetwork {
+        p::ScanNetwork {
+            key: key.into(),
+            name: "Wi-Fi".into(),
+            iface: "en0".into(),
+            kind: "wifi".into(),
+            cidr: cidr.into(),
+            address: "192.168.77.20".into(),
+            hosts: 254,
+            attached: true,
+            devices: 2,
+            open_risks: 1,
+            last_scan: scanned.map(|ms| p::ScanSummary {
+                scan_id: 1,
+                target: cidr.into(),
+                profile: "quick".into(),
+                started_ms: ms - 1000,
+                finished_ms: Some(ms),
+                status: "completed".into(),
+                message: None,
+                hosts_up: 2,
+                open_ports: 2,
+            }),
+        }
+    }
+
+    fn device_risk(check: &str, title: &str) -> p::DeviceRisk {
+        p::DeviceRisk {
+            check_id: check.into(),
+            port: Some(445),
+            severity: Severity::High,
+            title: title.into(),
+            evidence: "x".into(),
+            remediation: "y".into(),
+            state: "open".into(),
+            first_seen_ms: 1,
+            last_seen_ms: 2,
+        }
+    }
+
+    /// Two scanned networks, one inside the engagement's scope (`NET`) and one outside, plus an
+    /// in-scope network never scanned. Each scanned network has one device with SMB v1 open
+    /// and this Mac, whose (fake) telnet risk must be skipped.
+    fn two_networks(asked: Arc<Mutex<Vec<String>>>) -> DeviceSource {
+        const OUT_KEY: &str = "10.9.9.0/24@en1";
+        Arc::new(move |m| {
+            let asked = Arc::clone(&asked);
+            Box::pin(async move {
+                match m {
+                    ClientMessage::GetNetworks(_) => {
+                        ServerMessage::NetworksSnapshot(p::NetworksSnapshot {
+                            id: None,
+                            networks: vec![
+                                scan_network(KEY, NET, Some(NOW - 60_000)),
+                                scan_network(OUT_KEY, "10.9.9.0/24", Some(NOW - 60_000)),
+                                scan_network("192.168.77.128/25@en2", "192.168.77.128/25", None),
+                            ],
+                            active_scan: None,
+                        })
+                    }
+                    ClientMessage::GetDevices(g) => {
+                        asked.lock().unwrap().push(format!("devices {}", g.network));
+                        let ip = if g.network == KEY {
+                            IN_SCOPE
+                        } else {
+                            "10.9.9.5"
+                        };
+                        let mut me = summary("192.168.77.20", "ip:192.168.77.20");
+                        me.is_self = true;
+                        ServerMessage::DevicesSnapshot(p::DevicesSnapshot {
+                            id: None,
+                            network: g.network,
+                            devices: vec![summary(ip, "aa:aa:aa:aa:aa:05"), me],
+                        })
+                    }
+                    ClientMessage::GetDevice(d) => {
+                        asked
+                            .lock()
+                            .unwrap()
+                            .push(format!("device {} {}", d.network, d.mac));
+                        let mut dev = detail("192.168.77.5", &d.mac);
+                        dev.risks = if d.mac.starts_with("ip:") {
+                            vec![device_risk("telnet.open", "Telnet on this Mac")]
+                        } else {
+                            vec![device_risk("smb.v1", "SMB version 1 enabled")]
+                        };
+                        ServerMessage::Device(p::DeviceReply {
+                            id: None,
+                            network: d.network,
+                            device: dev,
+                        })
+                    }
+                    _ => error(None, ErrorCode::Internal, "unexpected"),
+                }
+            })
+        })
+    }
+
+    #[tokio::test]
+    async fn get_nis2_unknown_engagement_not_found() {
+        let r = rig();
+        for m in [
+            nis2_get("eng-nope"),
+            nis2_set("eng-nope", "a.policy", Some(nis2_answer("met"))),
+            nis2_report("eng-nope"),
+        ] {
+            assert_eq!(code(&r.handle.call(m).await), ErrorCode::NotFound);
+        }
+        assert!(!r.path("nis2.json").exists());
+    }
+
+    #[tokio::test]
+    async fn get_nis2_without_data_all_auto_not_assessed() {
+        let r = rig_nis2(Some(no_networks()), |_, _| {});
+        assert!(r.handle.nis2_enabled);
+        let eid = create(&r, NET, &[]).await;
+        let s = nis2_snap(r.handle.call(nis2_get(&eid)).await);
+        assert_eq!(s.id, Some(81));
+        assert_eq!(s.engagement_id, eid);
+        assert_eq!(s.catalogue_version, "2026.1");
+        assert!(s.draft);
+        assert_eq!(s.measures.len(), 10);
+        assert!(s.controls.iter().any(|c| c.kind == "auto"));
+        for c in &s.controls {
+            assert!(c.answer.is_none());
+            match c.kind.as_str() {
+                "auto" => {
+                    assert_eq!(c.effective, "not_assessed", "{}", c.id);
+                    assert_eq!(c.auto.as_ref().unwrap().status, "not_assessed");
+                }
+                "manual" => {
+                    assert_eq!(c.effective, "not_answered", "{}", c.id);
+                    assert!(c.auto.is_none());
+                }
+                k => panic!("unexpected kind {k}"),
+            }
+        }
+        // Reading writes nothing.
+        assert!(!r.path("nis2.json").exists());
+    }
+
+    #[tokio::test]
+    async fn set_answer_then_get_returns_it_and_file_is_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let r = rig();
+        let eid = create(&r, NET, &[]).await;
+        let s = nis2_snap(
+            r.handle
+                .call(nis2_set(&eid, "a.policy", Some(nis2_answer("partly_met"))))
+                .await,
+        );
+        assert_eq!(s.id, Some(82));
+        let c = nis2_control(&s, "a.policy");
+        assert_eq!(c.effective, "partly_met");
+        let a = c.answer.as_ref().unwrap();
+        // The daemon stamps its own time; the client's `updated_ms` is ignored.
+        assert_eq!(a.updated_ms, NOW);
+        assert_eq!(
+            p::Nis2Answer {
+                updated_ms: 5,
+                ..a.clone()
+            },
+            nis2_answer("partly_met")
+        );
+        let again = nis2_snap(r.handle.call(nis2_get(&eid)).await);
+        assert_eq!(nis2_control(&again, "a.policy"), c);
+        let path = r.path("nis2.json");
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let stored = netsec_assess::nis2::answers::Nis2Store::load(&path).unwrap();
+        assert_eq!(stored.answers(&eid).unwrap()["a.policy"].updated_ms, NOW);
+    }
+
+    #[tokio::test]
+    async fn set_answer_unknown_control_invalid_request() {
+        let r = rig();
+        let eid = create(&r, NET, &[]).await;
+        let m = r
+            .handle
+            .call(nis2_set(&eid, "z.nope", Some(nis2_answer("met"))))
+            .await;
+        assert_eq!(code(&m), ErrorCode::InvalidRequest);
+        assert!(err_text(&m).contains("z.nope"), "{m:?}");
+        // Clearing an unknown control is refused too.
+        let m = r.handle.call(nis2_set(&eid, "z.nope", None)).await;
+        assert_eq!(code(&m), ErrorCode::InvalidRequest);
+        // Strings the proto layer passes through are checked here.
+        let mut bad = nis2_answer("great");
+        let m = r
+            .handle
+            .call(nis2_set(&eid, "a.policy", Some(bad.clone())))
+            .await;
+        assert_eq!(code(&m), ErrorCode::InvalidRequest);
+        bad.status = "not_answered".into();
+        let m = r.handle.call(nis2_set(&eid, "a.policy", Some(bad))).await;
+        assert_eq!(code(&m), ErrorCode::InvalidRequest);
+        let mut bad = nis2_answer("met");
+        bad.priority = "urgent".into();
+        let m = r.handle.call(nis2_set(&eid, "a.policy", Some(bad))).await;
+        assert_eq!(code(&m), ErrorCode::InvalidRequest);
+        let mut bad = nis2_answer("met");
+        bad.target_date = Some("2027-02-30".into());
+        let m = r.handle.call(nis2_set(&eid, "a.policy", Some(bad))).await;
+        assert_eq!(code(&m), ErrorCode::InvalidRequest);
+        assert!(err_text(&m).contains("target_date"), "{m:?}");
+        assert!(!r.path("nis2.json").exists());
+    }
+
+    #[tokio::test]
+    async fn override_without_reason_invalid_request() {
+        let r = rig();
+        let eid = create(&r, NET, &[]).await;
+        let m = r
+            .handle
+            .call(nis2_set(
+                &eid,
+                "j.insecure_protocols",
+                Some(nis2_answer("met")),
+            ))
+            .await;
+        assert_eq!(code(&m), ErrorCode::InvalidRequest);
+        assert!(err_text(&m).contains("override_reason"), "{m:?}");
+        let mut a = nis2_answer("not_applicable");
+        a.override_reason = Some("No Windows hosts; SMB is not used".into());
+        let s = nis2_snap(
+            r.handle
+                .call(nis2_set(&eid, "j.insecure_protocols", Some(a)))
+                .await,
+        );
+        let c = nis2_control(&s, "j.insecure_protocols");
+        assert_eq!(c.effective, "not_applicable");
+        // The computed result is still shown next to the override.
+        assert!(c.auto.is_some());
+    }
+
+    #[tokio::test]
+    async fn clear_answer_with_null() {
+        let r = rig();
+        let eid = create(&r, NET, &[]).await;
+        let before = nis2_snap(r.handle.call(nis2_get(&eid)).await);
+        let computed = nis2_control(&before, "j.insecure_protocols")
+            .effective
+            .clone();
+        let mut a = nis2_answer("not_met");
+        a.override_reason = Some("Telnet seen on the printer during the workshop".into());
+        r.handle
+            .call(nis2_set(&eid, "j.insecure_protocols", Some(a)))
+            .await;
+        r.handle
+            .call(nis2_set(&eid, "a.policy", Some(nis2_answer("met"))))
+            .await;
+        let s = nis2_snap(
+            r.handle
+                .call(nis2_set(&eid, "j.insecure_protocols", None))
+                .await,
+        );
+        let c = nis2_control(&s, "j.insecure_protocols");
+        assert!(c.answer.is_none());
+        assert_eq!(c.effective, computed);
+        let s = nis2_snap(r.handle.call(nis2_set(&eid, "a.policy", None)).await);
+        let c = nis2_control(&s, "a.policy");
+        assert!(c.answer.is_none());
+        assert_eq!(c.effective, "not_answered");
+        // Clearing what is not there is fine.
+        let s = nis2_snap(r.handle.call(nis2_set(&eid, "a.policy", None)).await);
+        assert_eq!(nis2_control(&s, "a.policy").effective, "not_answered");
+        let stored = netsec_assess::nis2::answers::Nis2Store::load(&r.path("nis2.json")).unwrap();
+        assert!(stored.answers(&eid).is_none());
+    }
+
+    #[tokio::test]
+    async fn damaged_nis2_file_refuses_and_is_not_overwritten() {
+        let r = rig_nis2(None, |d, _| {
+            std::fs::write(d.join("nis2.json"), b"{").unwrap()
+        });
+        let eid = create(&r, NET, &[]).await;
+        for m in [
+            nis2_set(&eid, "a.policy", Some(nis2_answer("met"))),
+            nis2_set(&eid, "a.policy", None),
+            nis2_get(&eid),
+            nis2_report(&eid),
+        ] {
+            let reply = r.handle.call(m).await;
+            assert_eq!(code(&reply), ErrorCode::Unavailable);
+            assert!(
+                err_text(&reply).contains("nis2.json is damaged"),
+                "{reply:?}"
+            );
+        }
+        assert_eq!(std::fs::read(r.path("nis2.json")).unwrap(), b"{");
+    }
+
+    #[tokio::test]
+    async fn nis2_report_contains_client_and_statement() {
+        let r = rig();
+        let eid = create(&r, NET, &[]).await;
+        r.handle
+            .call(nis2_set(&eid, "a.policy", Some(nis2_answer("met"))))
+            .await;
+        let ServerMessage::Nis2Report(rep) = r.handle.call(nis2_report(&eid)).await else {
+            panic!("expected a NIS2 report")
+        };
+        assert_eq!(rep.id, Some(83));
+        assert!(rep.html.starts_with("<!DOCTYPE html><html lang=\"en\">"));
+        assert!(rep.html.contains("NIS2 readiness assessment"));
+        assert!(rep.html.contains("Acme Ltd"));
+        assert!(rep.html.contains("It is not a certification"));
+        assert!(rep.html.contains("Article 20"));
+        assert!(rep.html.contains("Policy signed in March"));
+        // A report is not activity against client hosts: nothing in the audit log.
+        assert!(!r.path("audit.log").exists());
+    }
+
+    #[tokio::test]
+    async fn nis2_disabled_unavailable() {
+        let r = rig_nis2(None, |_, c| c.enabled = false);
+        assert!(!r.handle.nis2_enabled);
+        let eid = create(&r, NET, &[]).await;
+        for m in [
+            nis2_get(&eid),
+            nis2_set(&eid, "a.policy", Some(nis2_answer("met"))),
+            nis2_report(&eid),
+        ] {
+            let reply = r.handle.call(m).await;
+            assert_eq!(code(&reply), ErrorCode::Unavailable);
+            assert!(
+                err_text(&reply).contains("nis2.enabled = false"),
+                "{reply:?}"
+            );
+        }
+        assert!(!r.path("nis2.json").exists());
+        // Assessment off (`--no-assess`, replay): NIS2 is off too.
+        let r = rig_with(
+            Err("replay mode".into()),
+            two_devices(),
+            FakeEnv::new(),
+            None,
+            "",
+        );
+        assert!(!r.handle.nis2_enabled);
+        let reply = r.handle.call(nis2_get("eng-x")).await;
+        assert_eq!(code(&reply), ErrorCode::Unavailable);
+    }
+
+    #[tokio::test]
+    async fn nis2_save_failure_is_internal_and_memory_unchanged() {
+        // The directory of the file does not exist: every save fails.
+        let r = rig_nis2(None, |d, c| c.path = d.join("missing").join("nis2.json"));
+        let eid = create(&r, NET, &[]).await;
+        let m = r
+            .handle
+            .call(nis2_set(&eid, "a.policy", Some(nis2_answer("met"))))
+            .await;
+        assert_eq!(code(&m), ErrorCode::Internal);
+        // The message is generic: nothing of the answer or the path.
+        let text = err_text(&m);
+        assert!(
+            !text.contains("Policy signed") && !text.contains("missing"),
+            "{text}"
+        );
+        let s = nis2_snap(r.handle.call(nis2_get(&eid)).await);
+        let c = nis2_control(&s, "a.policy");
+        assert!(c.answer.is_none());
+        assert_eq!(c.effective, "not_answered");
+    }
+
+    #[tokio::test]
+    async fn nis2_works_on_a_closed_engagement() {
+        let r = rig();
+        let eid = create(&r, NET, &[]).await;
+        let closed = r
+            .handle
+            .call(ClientMessage::CloseEngagement(p::EngagementRef {
+                id: None,
+                engagement_id: eid.clone(),
+            }))
+            .await;
+        assert!(!matches!(closed, ServerMessage::Error(_)), "{closed:?}");
+        let s = nis2_snap(
+            r.handle
+                .call(nis2_set(&eid, "a.policy", Some(nis2_answer("met"))))
+                .await,
+        );
+        assert_eq!(nis2_control(&s, "a.policy").effective, "met");
+        assert!(matches!(
+            r.handle.call(nis2_report(&eid)).await,
+            ServerMessage::Nis2Report(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn snapshot_reads_risks_from_in_scope_network_only() {
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let r = rig_nis2(Some(two_networks(Arc::clone(&asked))), |_, _| {});
+        let eid = create(&r, NET, &[]).await;
+        let s = nis2_snap(r.handle.call(nis2_get(&eid)).await);
+        let c = nis2_control(&s, "j.insecure_protocols");
+        let auto = c.auto.as_ref().unwrap();
+        assert_eq!(auto.status, "not_met");
+        assert_eq!(auto.evidence.len(), 1, "{:?}", auto.evidence);
+        assert!(auto.evidence[0].contains(NET));
+        assert!(auto.evidence[0].contains("smb.v1"));
+        assert!(auto.evidence.iter().all(|l| !l.contains("10.9.9.0")));
+        // This Mac is not one of the client's devices.
+        assert!(auto.evidence.iter().all(|l| !l.contains("telnet")));
+        assert_eq!(auto.as_of_ms, Some(NOW - 60_000));
+        // Only the scanned in-scope network makes the inventory.
+        let inv = nis2_control(&s, "i.assets").auto.as_ref().unwrap();
+        assert_eq!(inv.evidence.len(), 1, "{:?}", inv.evidence);
+        assert!(inv.evidence[0].contains(NET));
+        let asked = asked.lock().unwrap().clone();
+        assert_eq!(
+            asked,
+            [
+                format!("devices {KEY}"),
+                format!("device {KEY} aa:aa:aa:aa:aa:05")
+            ]
+        );
     }
 }

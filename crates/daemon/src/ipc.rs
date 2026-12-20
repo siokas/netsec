@@ -167,7 +167,8 @@ fn error(id: Option<u64>, code: ErrorCode, message: impl Into<String>) -> Server
     })
 }
 
-async fn handshake(conn: &mut Conn) -> anyhow::Result<()> {
+/// `nis2`: advertise the `nis2` capability (assessment runs and `[nis2] enabled`).
+async fn handshake(conn: &mut Conn, nis2: bool) -> anyhow::Result<()> {
     let frame = tokio::time::timeout(HANDSHAKE_TIMEOUT, conn.next())
         .await
         .map_err(|_| anyhow::anyhow!("handshake timeout"))?
@@ -220,25 +221,29 @@ async fn handshake(conn: &mut Conn) -> anyhow::Result<()> {
         anyhow::bail!("no common encoding");
     };
     tracing::info!(client = %hello.client, "client connected");
+    let mut capabilities: Vec<String> = vec![
+        "flows".into(),
+        "apps".into(),
+        "dns".into(),
+        "tools".into(),
+        "findings".into(),
+        "rules".into(),
+        "devices".into(),
+        "resolver".into(),
+        "assess".into(),
+        "tlsi".into(),
+        "intel".into(),
+        "external".into(),
+        "import".into(),
+    ];
+    if nis2 {
+        capabilities.push("nis2".into());
+    }
     let welcome = ServerMessage::Welcome(p::Welcome {
         protocol: PROTOCOL_VERSION,
         encoding: enc.clone(),
         daemon: env!("CARGO_PKG_VERSION").into(),
-        capabilities: vec![
-            "flows".into(),
-            "apps".into(),
-            "dns".into(),
-            "tools".into(),
-            "findings".into(),
-            "rules".into(),
-            "devices".into(),
-            "resolver".into(),
-            "assess".into(),
-            "tlsi".into(),
-            "intel".into(),
-            "external".into(),
-            "import".into(),
-        ],
+        capabilities,
     });
     send_msg(conn, &welcome).await
 }
@@ -393,7 +398,7 @@ async fn session(
     conn_id: u64,
 ) -> anyhow::Result<()> {
     let mut conn = Framed::new(stream, codec());
-    handshake(&mut conn).await?;
+    handshake(&mut conn, actors.assess.nis2_enabled).await?;
     // Subscribe to the broadcast before any snapshot so no update is missed
     // (a duplicate upsert is harmless).
     let mut events = hub.events.subscribe();
@@ -603,7 +608,6 @@ async fn handle(
         | ClientMessage::StartExternal(_)
         | ClientMessage::CancelExternal(_)
         | ClientMessage::GetExternal(_)
-        // Task 7: the assess actor does not handle NIS2 yet.
         | ClientMessage::GetNis2(_)
         | ClientMessage::SetNis2Answer(_)
         | ClientMessage::GetNis2Report(_)) => send_msg(conn, &assess.call(m).await).await,

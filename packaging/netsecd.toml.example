@@ -146,6 +146,17 @@ enabled = true
 # Findings are stored with the assessments.
 path = "/usr/local/etc/netsec/imports.json"
 
+[nis2]
+# NIS2 readiness: per engagement, the Article 21(2) measures as controls,
+# filled from stored results and from workshop answers. A readiness
+# assessment, not a certification. Nothing is sent on the network; answers
+# are never logged or written to the audit log. Not available when assessment
+# is off (see [assess]).
+# false: NIS2 requests are refused.
+enabled = true
+# Workshop answers, written by the daemon (root-only, 0600).
+path = "/usr/local/etc/netsec/nis2.json"
+
 [tlsi]
 # TLS inspection: a watch-only HTTPS proxy on 127.0.0.1 and ::1 for the apps
 # you select in the app, using a local CA you trust yourself. It stays off

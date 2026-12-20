@@ -451,6 +451,8 @@ fn devices_refused_in_replay() {
     });
     assert!(w.capabilities.iter().any(|c| c == "devices"), "{w:?}");
     assert!(w.capabilities.iter().any(|c| c == "external"), "{w:?}");
+    // Replay turns assessment off, and NIS2 with it.
+    assert!(!w.capabilities.iter().any(|c| c == "nis2"), "{w:?}");
 
     // Subscribing to devices sends the networks snapshot, with no scan.
     send_raw(
