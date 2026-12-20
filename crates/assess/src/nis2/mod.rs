@@ -3,6 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod answers;
 pub mod catalogue;
 pub mod evidence;
 
