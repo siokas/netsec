@@ -84,7 +84,7 @@ impl StoredFinding {
     }
 
     /// A finding from before parts existed that is not resolved becomes netsec's part.
-    fn normalise(&mut self) {
+    pub(crate) fn normalise(&mut self) {
         if self.parts.is_empty() && self.state != "resolved" {
             self.parts.push(Part {
                 party: PARTY_NETSEC.into(),
@@ -286,7 +286,7 @@ fn fold_from(base: &mut AssessFinding, inc: AssessFinding, own_check_id: bool) {
     }
 }
 
-fn sort_findings(v: &mut [StoredFinding]) {
+pub(crate) fn sort_findings(v: &mut [StoredFinding]) {
     v.sort_by(|a, b| {
         b.finding
             .severity
