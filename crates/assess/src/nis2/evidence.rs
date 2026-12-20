@@ -306,6 +306,16 @@ fn clean_result(s: &Snapshot, what: &str, needs_cve: bool) -> AutoResult {
             Some(at),
         );
     }
+    if a.devices_assessed == Some(0) {
+        return result(
+            Status::NotAssessed,
+            vec![format!(
+                "Assessment {}: the run covered no devices inside the scope; no clean result",
+                date(at)
+            )],
+            Some(at),
+        );
+    }
     let findings = s.findings();
     let open_n = findings.iter().filter(open).count();
     let coverage = match (a.devices_assessed, s.in_scope_devices()) {
@@ -988,6 +998,21 @@ mod tests {
         );
         assert_eq!(evaluate("vuln.kev", &with(&a)).status, Status::NotMet);
         assert_eq!(evaluate("vuln.high", &with(&a)).status, Status::NotMet);
+    }
+
+    #[test]
+    fn run_that_assessed_no_devices_is_never_clean() {
+        // A finished run over 0 in-scope devices read nothing.
+        let mut a = asm(vec![], 1, "done");
+        a.devices_assessed = Some(0);
+        for rule in ["vuln.kev", "vuln.high", "access.default_creds"] {
+            let r = evaluate(rule, &with(&a));
+            assert_eq!(r.status, Status::NotAssessed, "{rule}: {r:?}");
+            assert!(
+                r.evidence[0].contains("covered no devices inside the scope"),
+                "{r:?}"
+            );
+        }
     }
 
     #[test]
