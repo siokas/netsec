@@ -79,6 +79,11 @@ pub enum ClientMessage {
     StartExternal(StartExternal),
     CancelExternal(Simple),
     GetExternal(EngagementRef),
+    // NIS2 readiness (see `docs/PROTOCOL.md`, "NIS2 readiness"). Capability `nis2`.
+    GetNis2(EngagementRef),
+    /// Boxed: the answer would otherwise make every `ClientMessage` larger.
+    SetNis2Answer(Box<SetNis2Answer>),
+    GetNis2Report(EngagementRef),
     // Import of Nmap and Nessus results (see `docs/PROTOCOL.md`). Capability `import`.
     ImportBegin(ImportBegin),
     ImportBatch(ImportBatch),
@@ -335,6 +340,10 @@ pub enum ServerMessage {
     IntelStatus(IntelStatus),
     /// Reply to `start_external` and `get_external`; pushed on the `external` topic.
     ExternalPosture(ExternalPosture),
+    /// Reply to `get_nis2` and `set_nis2_answer`.
+    Nis2(Nis2Snapshot),
+    /// Reply to `get_nis2_report`.
+    Nis2Report(Report),
     /// Reply to `import_begin`.
     ImportSession(ImportSession),
     /// Reply to `import_finish`.
@@ -629,7 +638,12 @@ impl ClientMessage {
             Self::UpdateIntel(m) => m.id,
             Self::StartExternal(m) => m.id,
             Self::CancelExternal(m) => m.id,
-            Self::GetExternal(m) | Self::RematchImports(m) | Self::GetImports(m) => m.id,
+            Self::GetExternal(m)
+            | Self::GetNis2(m)
+            | Self::GetNis2Report(m)
+            | Self::RematchImports(m)
+            | Self::GetImports(m) => m.id,
+            Self::SetNis2Answer(m) => m.id,
             Self::ImportBegin(m) => m.id,
             Self::ImportBatch(m) => m.id,
             Self::ImportFinish(m) => m.id,

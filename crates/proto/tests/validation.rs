@@ -1141,3 +1141,46 @@ mod import {
         assert!(!on_disk.contains("cves"));
     }
 }
+
+#[test]
+fn nis2_messages_validate() {
+    let ok = |s: &str| {
+        parse(s)
+            .unwrap()
+            .validate()
+            .unwrap_or_else(|e| panic!("{s}: {e}"))
+    };
+    ok(r#"{"type":"get_nis2","engagement_id":"abc-1"}"#);
+    ok(r#"{"type":"get_nis2_report","engagement_id":"abc-1"}"#);
+    ok(r#"{"type":"set_nis2_answer","engagement_id":"abc-1","control_id":"x.y","answer":null}"#);
+
+    let long = "a".repeat(129);
+    let ans = |note: &str, owner: &str, reason: &str| {
+        format!(
+            r#"{{"type":"set_nis2_answer","engagement_id":"abc-1","control_id":"x","answer":{{"status":"met","note":"{note}","owner":"{owner}","priority":"low","override_reason":"{reason}","updated_ms":1}}}}"#
+        )
+    };
+    let bad = [
+        format!(
+            r#"{{"type":"set_nis2_answer","engagement_id":"abc-1","control_id":"{long}","answer":null}}"#
+        ),
+        r#"{"type":"set_nis2_answer","engagement_id":"abc-1","control_id":"","answer":null}"#
+            .to_string(),
+        format!(r#"{{"type":"get_nis2","engagement_id":"{long}"}}"#),
+        r#"{"type":"get_nis2","engagement_id":""}"#.to_string(),
+        ans(&"n".repeat(2001), "o", "r"),
+        ans("n", &"o".repeat(121), "r"),
+        ans("n", "o", &"r".repeat(501)),
+    ];
+    for b in &bad {
+        assert!(
+            parse(b).unwrap().validate().is_err(),
+            "{b} should be rejected"
+        );
+    }
+    // Limits count characters, not bytes: 2000 two-byte characters pass.
+    parse(&ans(&"é".repeat(2000), &"é".repeat(120), &"é".repeat(500)))
+        .unwrap()
+        .validate()
+        .unwrap();
+}

@@ -201,6 +201,8 @@ impl ClientMessage {
             Self::CloseEngagement(r)
             | Self::GetReport(r)
             | Self::GetExternal(r)
+            | Self::GetNis2(r)
+            | Self::GetNis2Report(r)
             | Self::RematchImports(r)
             | Self::GetImports(r) => {
                 engagement_id(&r.engagement_id)?;
@@ -230,6 +232,17 @@ impl ClientMessage {
                 checks(&s.checks)?;
             }
             Self::StartExternal(s) => engagement_id(&s.engagement_id)?,
+            Self::SetNis2Answer(s) => {
+                nis2_id("engagement_id", &s.engagement_id)?;
+                nis2_id("control_id", &s.control_id)?;
+                if let Some(a) = &s.answer {
+                    nis2_text("note", &a.note, 2000)?;
+                    nis2_text("owner", &a.owner, 120)?;
+                    if let Some(r) = &a.override_reason {
+                        nis2_text("override_reason", r, 500)?;
+                    }
+                }
+            }
             Self::StartAssessment(s) => {
                 engagement_id(&s.engagement_id)?;
                 if s.devices.len() > MAX_DEVICES
@@ -483,6 +496,25 @@ fn opt_note(n: &Option<String>) -> Result<(), ValidationError> {
         && (n.chars().count() > limits::MAX_NOTE || !printable(n))
     {
         return Err(err("note", "too long or not printable"));
+    }
+    Ok(())
+}
+
+/// NIS2 ids: non-empty, at most 128 characters (the assess crate checks the rest).
+fn nis2_id(field: &'static str, v: &str) -> Result<(), ValidationError> {
+    if v.is_empty() || v.chars().count() > 128 || !printable(v) {
+        return Err(err(field, "must be 1..=128 printable characters"));
+    }
+    Ok(())
+}
+
+/// NIS2 free text: at most `max` characters; line breaks and tabs are allowed.
+fn nis2_text(field: &'static str, v: &str, max: usize) -> Result<(), ValidationError> {
+    if v.chars().count() > max
+        || v.chars()
+            .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+    {
+        return Err(err(field, "too long or not printable"));
     }
     Ok(())
 }

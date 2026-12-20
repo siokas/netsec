@@ -170,6 +170,35 @@ A posture too large for one frame is shortened: evidence first, then each hostna
 
 The window is checked once, when the run starts; each target is checked against the engagement again inside the run. Each check of each target writes one audit entry (`ext.spf`, `ext.dmarc`, `ext.dkim`, `ext.ct` per domain, `ext.exposure` per address) with `intrusive: false` and the destination and amount sent, for example `14 DNS queries to 192.0.2.53` or `1 HTTPS request to crt.sh`. The `get_report` HTML gains an External posture section when the engagement has a stored external result, and `get_report` answers `not_found` only when neither a device assessment nor an external result exists. `get_tools` lists `assess.external`, enabled when assessment is allowed, `external.enabled` is true, `external.json` is not damaged and an HTTPS client could be built when the daemon started (each run then builds its own).
 
+### NIS2 readiness (still protocol 1)
+
+NIS2 readiness is additive: nothing in v1 changed. It records, per engagement, how the client stands against the measures of Article 21(2) of the NIS2 Directive. Technical controls are filled from results netsec already holds (device assessment, external posture, inventory); the rest are workshop answers entered by the user. Nothing is sent to client hosts, so `get_nis2*` and `set_nis2_answer` work on an engagement in any state (active or closed, inside or outside its window). The capability string is `nis2`; clients check `welcome.capabilities`. The result is a readiness assessment, not a certification.
+
+| Request | Notes |
+|---|---|
+| `get_nis2` `{engagement_id}` | replies `nis2` |
+| `set_nis2_answer` `{engagement_id, control_id, answer}` | `answer` is an object or `null`. An object records or replaces the answer; `null` clears it (an overridden automatic control returns to its computed status, a manual control to `not_answered`). Replies `nis2` with the refreshed snapshot |
+| `get_nis2_report` `{engagement_id}` | replies `nis2_report` |
+
+| Reply | Notes |
+|---|---|
+| `nis2` `{engagement_id, catalogue_version, draft, measures, controls}` | `draft` is true while the control catalogue has not been reviewed; clients show it. `measures`: `{id, article, title}`. `controls`: `{id, measure, kind, title, question, guidance?, auto?, answer?, effective}` |
+| `nis2_report` `{html}` | the same `Report` shape as `get_report`: one frame holding a complete HTML page. English, `<html lang="en">` |
+
+Fields:
+
+- `kind` is `auto` or `manual`. `auto` (only on automatic controls) is `{status, evidence, as_of_ms?}`; `status` is `met`, `partly_met`, `not_met` or `not_assessed`, and `evidence` lists what it was computed from. With no data an automatic control is `not_assessed`, never `met`.
+- `answer` is `{status, note, owner, priority, target_date?, override_reason?, updated_ms}`. `status` is `met`, `partly_met`, `not_met` or `not_applicable`; `priority` is `high`, `medium` or `low`; `target_date` is `YYYY-MM-DD`. `updated_ms` is set by the daemon. An answer on an automatic control overrides the computed status and needs `override_reason`.
+- `effective` is the status that counts: the answer's status when there is one, otherwise the computed status, otherwise `not_answered` (manual) or `not_assessed` (automatic). Values: `met`, `partly_met`, `not_met`, `not_applicable`, `not_assessed`, `not_answered`.
+- Limits: `engagement_id` and `control_id` 1..=128 characters; `note` at most 2000 characters, `owner` 120, `override_reason` 500 (characters, not bytes). The daemon checks the rest.
+- Answers are never logged and never written to the audit log.
+
+Errors:
+
+- `not_found`: unknown engagement.
+- `invalid_request`: a bad answer (status, priority or date not valid, a limit exceeded), an unknown `control_id`, or an override of an automatic control without `override_reason`.
+- `unavailable`: NIS2 is off (`--no-assess`, replay mode or `[nis2] enabled = false`), the stored `nis2.json` is damaged (the message says so; the file is never overwritten), or the report is too large for one frame.
+
 ### Imported results (still protocol 1)
 
 Import is additive: nothing in v1 changed. It stores what an Nmap XML file or a Nessus `.nessus` file says about the hosts of an engagement's scope. The app parses the file and sends bounded records; the daemon never reads a file, never runs a program and sends nothing on the network. The capability string is `import` and is always advertised; `get_tools` lists `assess.import`, enabled when assessment is allowed, `import.enabled` is true and `imports.json` is not damaged. An app that talks to a daemon without `import` does not send these messages, and does not send `offset` or `limit` (see below). There is no import topic. A commit, `rematch_imports` and `remove_import` push `assessment_status` on the `assess` topic (`state` `done`, `device_done` and `device_total` 0, `finding_count` the open findings).

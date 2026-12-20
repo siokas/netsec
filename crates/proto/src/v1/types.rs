@@ -1550,3 +1550,89 @@ pub struct Imports {
     pub nmap_hosts: u32,
     pub nessus_hosts: u32,
 }
+
+// ---------------------------------------------------------------- NIS2 readiness
+
+/// Records, replaces or (with `answer: null`) clears one workshop answer.
+/// Replies `nis2` with the refreshed snapshot.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetNis2Answer {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub engagement_id: String,
+    pub control_id: String,
+    /// `null` clears the answer.
+    pub answer: Option<Nis2Answer>,
+}
+
+/// A workshop answer. Statuses and priorities travel as snake_case strings:
+/// `status` is `met`, `partly_met`, `not_met` or `not_applicable`; `priority` is
+/// `high`, `medium` or `low`. The daemon converts and checks them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Nis2Answer {
+    pub status: String,
+    pub note: String,
+    pub owner: String,
+    pub priority: String,
+    /// `YYYY-MM-DD`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_date: Option<String>,
+    /// Required when the answer overrides an automatic control.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub override_reason: Option<String>,
+    pub updated_ms: i64,
+}
+
+/// One Article 21(2) measure.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Nis2Measure {
+    pub id: String,
+    pub article: String,
+    pub title: String,
+}
+
+/// What netsec's stored results say about an automatic control. `status` is
+/// `met`, `partly_met`, `not_met` or `not_assessed`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Nis2Auto {
+    pub status: String,
+    #[serde(default)]
+    pub evidence: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_of_ms: Option<i64>,
+}
+
+/// One control with its computed result, its answer and the status that counts.
+/// `kind` is `auto` or `manual`; `effective` is `met`, `partly_met`, `not_met`,
+/// `not_applicable`, `not_assessed` or `not_answered`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Nis2Control {
+    pub id: String,
+    pub measure: String,
+    pub kind: String,
+    pub title: String,
+    pub question: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guidance: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto: Option<Nis2Auto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<Nis2Answer>,
+    pub effective: String,
+}
+
+/// An engagement's NIS2 readiness: the catalogue merged with automatic results
+/// and answers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Nis2Snapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub engagement_id: String,
+    pub catalogue_version: String,
+    /// The catalogue has not been reviewed yet; clients show it.
+    pub draft: bool,
+    pub measures: Vec<Nis2Measure>,
+    pub controls: Vec<Nis2Control>,
+}

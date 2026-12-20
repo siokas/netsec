@@ -602,7 +602,11 @@ async fn handle(
         | ClientMessage::GetReport(_)
         | ClientMessage::StartExternal(_)
         | ClientMessage::CancelExternal(_)
-        | ClientMessage::GetExternal(_)) => send_msg(conn, &assess.call(m).await).await,
+        | ClientMessage::GetExternal(_)
+        // Task 7: the assess actor does not handle NIS2 yet.
+        | ClientMessage::GetNis2(_)
+        | ClientMessage::SetNis2Answer(_)
+        | ClientMessage::GetNis2Report(_)) => send_msg(conn, &assess.call(m).await).await,
         // Import sessions belong to the connection that began them.
         m @ (ClientMessage::ImportBegin(_)
         | ClientMessage::ImportBatch(_)

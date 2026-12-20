@@ -1846,6 +1846,99 @@
           ]
         },
         {
+          "description": "Names one engagement (`close_engagement`, `get_assess_findings`, `get_report`).",
+          "type": "object",
+          "properties": {
+            "engagement_id": {
+              "type": "string"
+            },
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "get_nis2"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "engagement_id"
+          ]
+        },
+        {
+          "description": "Boxed: the answer would otherwise make every `ClientMessage` larger.",
+          "type": "object",
+          "properties": {
+            "answer": {
+              "description": "`null` clears the answer.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Nis2Answer"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "control_id": {
+              "type": "string"
+            },
+            "engagement_id": {
+              "type": "string"
+            },
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "set_nis2_answer"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "engagement_id",
+            "control_id"
+          ]
+        },
+        {
+          "description": "Names one engagement (`close_engagement`, `get_assess_findings`, `get_report`).",
+          "type": "object",
+          "properties": {
+            "engagement_id": {
+              "type": "string"
+            },
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "get_nis2_report"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "engagement_id"
+          ]
+        },
+        {
           "description": "Opens an import session for one file. Replies `import_session`.",
           "type": "object",
           "properties": {
@@ -4107,6 +4200,197 @@
         "networks"
       ]
     },
+    "Nis2Answer": {
+      "description": "A workshop answer. Statuses and priorities travel as snake_case strings:\n`status` is `met`, `partly_met`, `not_met` or `not_applicable`; `priority` is\n`high`, `medium` or `low`. The daemon converts and checks them.",
+      "type": "object",
+      "properties": {
+        "note": {
+          "type": "string"
+        },
+        "override_reason": {
+          "description": "Required when the answer overrides an automatic control.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "owner": {
+          "type": "string"
+        },
+        "priority": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        },
+        "target_date": {
+          "description": "`YYYY-MM-DD`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "updated_ms": {
+          "type": "integer",
+          "format": "int64"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "status",
+        "note",
+        "owner",
+        "priority",
+        "updated_ms"
+      ]
+    },
+    "Nis2Auto": {
+      "description": "What netsec's stored results say about an automatic control. `status` is\n`met`, `partly_met`, `not_met` or `not_assessed`.",
+      "type": "object",
+      "properties": {
+        "as_of_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "evidence": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "status": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "status"
+      ]
+    },
+    "Nis2Control": {
+      "description": "One control with its computed result, its answer and the status that counts.\n`kind` is `auto` or `manual`; `effective` is `met`, `partly_met`, `not_met`,\n`not_applicable`, `not_assessed` or `not_answered`.",
+      "type": "object",
+      "properties": {
+        "answer": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Nis2Answer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "auto": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Nis2Auto"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "effective": {
+          "type": "string"
+        },
+        "guidance": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "measure": {
+          "type": "string"
+        },
+        "question": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "measure",
+        "kind",
+        "title",
+        "question",
+        "effective"
+      ]
+    },
+    "Nis2Measure": {
+      "description": "One Article 21(2) measure.",
+      "type": "object",
+      "properties": {
+        "article": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "article",
+        "title"
+      ]
+    },
+    "Nis2Snapshot": {
+      "description": "An engagement's NIS2 readiness: the catalogue merged with automatic results\nand answers.",
+      "type": "object",
+      "properties": {
+        "catalogue_version": {
+          "type": "string"
+        },
+        "controls": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Nis2Control"
+          }
+        },
+        "draft": {
+          "description": "The catalogue has not been reviewed yet; clients show it.",
+          "type": "boolean"
+        },
+        "engagement_id": {
+          "type": "string"
+        },
+        "id": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "measures": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Nis2Measure"
+          }
+        }
+      },
+      "required": [
+        "engagement_id",
+        "catalogue_version",
+        "draft",
+        "measures",
+        "controls"
+      ]
+    },
     "PinnedHost": {
       "description": "A host the proxy relays untouched for one app (certificate pinning or a\nserver that cannot speak HTTP/1.1 through the proxy).",
       "type": "object",
@@ -5827,6 +6111,34 @@
             }
           },
           "$ref": "#/$defs/ExternalPosture",
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Reply to `get_nis2` and `set_nis2_answer`.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "nis2"
+            }
+          },
+          "$ref": "#/$defs/Nis2Snapshot",
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Reply to `get_nis2_report`.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "nis2_report"
+            }
+          },
+          "$ref": "#/$defs/Report",
           "required": [
             "type"
           ]

@@ -627,6 +627,46 @@ pub fn client_messages() -> Vec<(&'static str, ClientMessage)> {
             }),
         ),
         (
+            "client_get_nis2",
+            ClientMessage::GetNis2(EngagementRef {
+                id: Some(90),
+                engagement_id: ENGAGEMENT_ID.into(),
+            }),
+        ),
+        (
+            "client_set_nis2_answer",
+            ClientMessage::SetNis2Answer(Box::new(SetNis2Answer {
+                id: Some(91),
+                engagement_id: ENGAGEMENT_ID.into(),
+                control_id: "backup.tested_restore".into(),
+                answer: Some(Nis2Answer {
+                    status: "partly_met".into(),
+                    note: "Backups run nightly; restores are tested once a year.".into(),
+                    owner: "IT manager".into(),
+                    priority: "high".into(),
+                    target_date: Some("2027-03-31".into()),
+                    override_reason: None,
+                    updated_ms: 1_765_900_000_000,
+                }),
+            })),
+        ),
+        (
+            "client_set_nis2_answer_clear",
+            ClientMessage::SetNis2Answer(Box::new(SetNis2Answer {
+                id: Some(92),
+                engagement_id: ENGAGEMENT_ID.into(),
+                control_id: "backup.tested_restore".into(),
+                answer: None,
+            })),
+        ),
+        (
+            "client_get_nis2_report",
+            ClientMessage::GetNis2Report(EngagementRef {
+                id: Some(93),
+                engagement_id: ENGAGEMENT_ID.into(),
+            }),
+        ),
+        (
             "client_import_begin",
             ClientMessage::ImportBegin(ImportBegin {
                 id: Some(80),
@@ -1375,6 +1415,72 @@ pub fn server_messages() -> Vec<(&'static str, ServerMessage)> {
                 }],
                 crtsh: true,
                 internetdb: false,
+            }),
+        ),
+        (
+            "server_nis2",
+            ServerMessage::Nis2(Nis2Snapshot {
+                id: Some(90),
+                engagement_id: ENGAGEMENT_ID.into(),
+                catalogue_version: "2026.1-draft".into(),
+                draft: true,
+                measures: vec![
+                    Nis2Measure {
+                        id: "a".into(),
+                        article: "21(2)(a)".into(),
+                        title: "Risk analysis and information system security policies".into(),
+                    },
+                    Nis2Measure {
+                        id: "c".into(),
+                        article: "21(2)(c)".into(),
+                        title: "Business continuity and backup management".into(),
+                    },
+                ],
+                controls: vec![
+                    Nis2Control {
+                        id: "net.exposure".into(),
+                        measure: "a".into(),
+                        kind: "auto".into(),
+                        title: "Exposed services are known and justified".into(),
+                        question: "Are services exposed to the internet known and justified?".into(),
+                        guidance: None,
+                        auto: Some(Nis2Auto {
+                            status: "not_met".into(),
+                            evidence: vec![
+                                "Device assessment 2026-12-18: 2 high findings open".into(),
+                            ],
+                            as_of_ms: Some(1_765_900_000_000),
+                        }),
+                        answer: Some(Nis2Answer {
+                            status: "partly_met".into(),
+                            note: "Both services are being retired.".into(),
+                            owner: "IT manager".into(),
+                            priority: "medium".into(),
+                            target_date: None,
+                            override_reason: Some("Findings are on a lab host.".into()),
+                            updated_ms: 1_765_900_100_000,
+                        }),
+                        effective: "partly_met".into(),
+                    },
+                    Nis2Control {
+                        id: "backup.tested_restore".into(),
+                        measure: "c".into(),
+                        kind: "manual".into(),
+                        title: "Restores are tested".into(),
+                        question: "Is a restore from backup tested at least yearly?".into(),
+                        guidance: Some("Ask for the date and result of the last test.".into()),
+                        auto: None,
+                        answer: None,
+                        effective: "not_answered".into(),
+                    },
+                ],
+            }),
+        ),
+        (
+            "server_nis2_report",
+            ServerMessage::Nis2Report(Report {
+                id: Some(93),
+                html: "<!doctype html><html lang=\"en\"><body><h1>NIS2 readiness: Acme Ltd</h1></body></html>".into(),
             }),
         ),
         (

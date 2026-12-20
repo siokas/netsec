@@ -1293,7 +1293,11 @@ impl Actor {
             | ClientMessage::ClearExchanges(_)
             | ClientMessage::GetIntelStatus(_)
             | ClientMessage::UpdateIntel(_)
-            | ClientMessage::CancelIntelUpdate(_) => {
+            | ClientMessage::CancelIntelUpdate(_)
+            // Task 7: NIS2 handlers land here.
+            | ClientMessage::GetNis2(_)
+            | ClientMessage::SetNis2Answer(_)
+            | ClientMessage::GetNis2Report(_) => {
                 error(id, ErrorCode::Internal, "not an assessment request")
             }
         }
