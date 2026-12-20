@@ -338,6 +338,7 @@ async fn run(cfg: Config, args: Args) -> anyhow::Result<()> {
     let (assess, assess_task) = assess::start(
         &assess_cfg,
         &cfg.external,
+        &cfg.import,
         assess_allowed,
         devices.clone(),
         handle.clone(),

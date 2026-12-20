@@ -27,7 +27,7 @@
 //! than one frame is shrunk by trimming the audit appendix; if it still does
 //! not fit, the reply is an `internal` error.
 
-use crate::config::{AssessConfig, ExternalConfig};
+use crate::config::{AssessConfig, ExternalConfig, ImportConfig};
 use crate::convert;
 use crate::frames::{FRAME_BUDGET, encoded_len};
 use crate::hub::{Event, HubHandle};
@@ -61,6 +61,8 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+mod import;
+
 const OFF: &str = "assessment is off";
 /// An inventory scanned longer ago than this is reported as stale.
 const STALE_MS: i64 = 24 * 60 * 60 * 1000;
@@ -68,6 +70,8 @@ const STALE_MS: i64 = 24 * 60 * 60 * 1000;
 const GATEWAY_ARP_TIMEOUT: Duration = Duration::from_secs(3);
 /// Live attachment re-check while a run is active.
 const NET_POLL: Duration = Duration::from_secs(1);
+/// Most findings in one page of `get_assess_findings`, and the page size when none is asked.
+const PAGE_MAX: u32 = 200;
 /// Evidence is cut to this when a findings reply would not fit in a frame.
 const EVIDENCE_SHORT: usize = 512;
 /// Hostnames kept per domain when an external posture would not fit in a frame.
@@ -129,7 +133,10 @@ pub struct Seams {
 
 pub enum Req {
     Call {
-        msg: ClientMessage,
+        /// The IPC connection that sent it (0: none); an import session belongs to one.
+        conn: u64,
+        /// Boxed: a request is far larger than the other variants.
+        msg: Box<ClientMessage>,
         reply: oneshot::Sender<ServerMessage>,
     },
     /// What a new `assess` subscriber is sent first.
@@ -142,6 +149,8 @@ pub enum Req {
         id: Option<u64>,
         reply: oneshot::Sender<Vec<ServerMessage>>,
     },
+    /// An IPC connection ended: its import session, if any, is dropped.
+    ConnClosed { conn: u64 },
     /// Cancels any job and waits briefly for it to save. Replies when done.
     Shutdown { reply: oneshot::Sender<()> },
 }
@@ -153,6 +162,8 @@ pub struct AssessHandle {
     pub enabled: bool,
     /// External runs are allowed (reported by `get_tools` as `assess.external`).
     pub external_enabled: bool,
+    /// Imports are allowed (reported by `get_tools` as `assess.import`).
+    pub import_enabled: bool,
 }
 
 fn error(id: Option<u64>, code: ErrorCode, message: impl Into<String>) -> ServerMessage {
@@ -165,9 +176,23 @@ fn error(id: Option<u64>, code: ErrorCode, message: impl Into<String>) -> Server
 
 impl AssessHandle {
     pub async fn call(&self, msg: ClientMessage) -> ServerMessage {
+        self.call_from(0, msg).await
+    }
+
+    /// A request from IPC connection `conn` (an import session belongs to its connection).
+    pub async fn call_from(&self, conn: u64, msg: ClientMessage) -> ServerMessage {
         let id = msg.id();
         let (reply, rx) = oneshot::channel();
-        if self.tx.send(Req::Call { msg, reply }).await.is_err() {
+        if self
+            .tx
+            .send(Req::Call {
+                conn,
+                msg: Box::new(msg),
+                reply,
+            })
+            .await
+            .is_err()
+        {
             return error(id, ErrorCode::Unavailable, "assessment stopped");
         }
         rx.await
@@ -197,6 +222,27 @@ impl AssessHandle {
         rx.await.unwrap_or_default()
     }
 
+    /// Tells the actor that connection `conn` ended. Never blocks (callable from `Drop`):
+    /// when the queue is full the notice is sent from a task.
+    pub fn connection_closed(&self, conn: u64) {
+        match self.tx.try_send(Req::ConnClosed { conn }) {
+            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
+            Err(mpsc::error::TrySendError::Full(req)) => {
+                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                    let tx = self.tx.clone();
+                    rt.spawn(async move {
+                        let _ = tx.send(req).await;
+                    });
+                } else {
+                    tracing::warn!(
+                        conn,
+                        "cannot report a closed connection; its import session ends when idle"
+                    );
+                }
+            }
+        }
+    }
+
     pub async fn shutdown(&self) {
         let (reply, rx) = oneshot::channel();
         if self.tx.send(Req::Shutdown { reply }).await.is_ok() {
@@ -223,6 +269,7 @@ impl Fetch for NoFetch {
 pub fn start(
     cfg: &AssessConfig,
     ext: &ExternalConfig,
+    imp: &ImportConfig,
     allowed: Result<(), String>,
     devices: crate::devices::DevicesHandle,
     hub: HubHandle,
@@ -255,6 +302,7 @@ pub fn start(
     let (mut handle, task) = start_with(
         cfg,
         ext,
+        imp,
         allowed,
         hub,
         Seams {
@@ -279,6 +327,7 @@ pub fn start(
 pub fn start_with(
     cfg: &AssessConfig,
     ext: &ExternalConfig,
+    imp: &ImportConfig,
     allowed: Result<(), String>,
     hub: HubHandle,
     seams: Seams,
@@ -317,13 +366,16 @@ pub fn start_with(
             )
         }
     };
+    let (imports, imports_damaged) = import::load(&imp.path);
     let (tx, rx) = mpsc::channel(32);
     let (jobs_tx, jobs_rx) = mpsc::unbounded_channel();
     let handle = AssessHandle {
         tx,
         enabled: allowed.is_ok(),
         external_enabled: allowed.is_ok() && ext.enabled && ext_damaged.is_none(),
+        import_enabled: allowed.is_ok() && imp.enabled && imports_damaged.is_none(),
     };
+    let import_allowed = imp.enabled;
     let nvd_key = (!cfg.nvd_api_key.is_empty()).then(|| cfg.nvd_api_key.clone());
     let actor = Actor {
         allowed,
@@ -351,6 +403,12 @@ pub fn start_with(
         external,
         ext_damaged,
         ext: None,
+        imports_path: imp.path.clone(),
+        imports,
+        imports_damaged,
+        import_allowed,
+        imp: None,
+        next_import_id: 1,
     };
     (handle, tokio::spawn(actor.run(rx, jobs_rx)))
 }
@@ -794,6 +852,16 @@ struct Actor {
     /// Set when `external.json` could not be read: runs are refused and it is never saved.
     ext_damaged: Option<String>,
     ext: Option<ExtJob>,
+    imports_path: PathBuf,
+    /// `imports.json`: imported hosts and import records per engagement.
+    imports: netsec_assess::import::ImportStore,
+    /// Set when `imports.json` could not be read: imports are refused and it is never saved.
+    imports_damaged: Option<String>,
+    /// `[import] enabled`.
+    import_allowed: bool,
+    /// The one open import session.
+    imp: Option<import::Session>,
+    next_import_id: u64,
 }
 
 const UNSCOPED: &str = "the engagement needs at least one private range, domain or public address";
@@ -905,6 +973,8 @@ fn fit_external(mut p: p::ExternalPosture) -> p::ExternalPosture {
 
 /// Fits a findings list in one frame: evidence is shortened first, then the
 /// lowest-severity findings (the list is sorted most severe first) are dropped.
+/// A page (`total` set) is cut from its end the same way; the client advances by
+/// the number of items it received, so nothing is lost and nothing is logged.
 fn fit_findings(mut r: p::AssessFindings) -> p::AssessFindings {
     let fits =
         |r: &p::AssessFindings| encoded_len(&ServerMessage::Findings(r.clone())) <= FRAME_BUDGET;
@@ -925,7 +995,7 @@ fn fit_findings(mut r: p::AssessFindings) -> p::AssessFindings {
         let keep = r.items.len() * 7 / 8;
         r.items.truncate(keep);
     }
-    if r.items.len() < total {
+    if r.items.len() < total && r.total.is_none() {
         tracing::warn!(engagement = %r.engagement_id, total, sent = r.items.len(), "findings too large for one frame; truncated");
     }
     r
@@ -942,10 +1012,11 @@ impl Actor {
             tokio::select! {
                 biased;
                 r = reqs.recv() => match r {
-                    Some(Req::Call { msg, reply }) => {
-                        let m = self.call(msg).await;
+                    Some(Req::Call { conn, msg, reply }) => {
+                        let m = self.call(conn, *msg).await;
                         let _ = reply.send(m);
                     }
+                    Some(Req::ConnClosed { conn }) => self.connection_closed(conn),
                     Some(Req::Snapshot { id, reply }) => {
                         let _ = reply.send(self.snapshot(id));
                     }
@@ -1109,7 +1180,7 @@ impl Actor {
     // ---- requests ----
 
     /// Every assessment request is listed here: a new variant is a compile error, not a no-op.
-    async fn call(&mut self, msg: ClientMessage) -> ServerMessage {
+    async fn call(&mut self, conn: u64, msg: ClientMessage) -> ServerMessage {
         let id = msg.id();
         match msg {
             ClientMessage::ListEngagements(_) => self.engagements_reply(id),
@@ -1147,7 +1218,7 @@ impl Actor {
                 }
                 ServerMessage::Ok(p::Simple { id })
             }
-            ClientMessage::GetAssessFindings(r) => self.get_findings(id, &r.engagement_id),
+            ClientMessage::GetAssessFindings(r) => self.get_findings(id, &r),
             ClientMessage::AcknowledgeFinding(a) => self.acknowledge(id, &a),
             ClientMessage::UpdateCveDb(u) => {
                 if let Some(e) = self.refused(id) {
@@ -1178,6 +1249,14 @@ impl Actor {
                 ServerMessage::Ok(p::Simple { id })
             }
             ClientMessage::GetExternal(r) => self.get_external(id, &r.engagement_id),
+            m @ (ClientMessage::ImportBegin(_)
+            | ClientMessage::ImportBatch(_)
+            | ClientMessage::ImportFinish(_)
+            | ClientMessage::ImportCommit(_)
+            | ClientMessage::ImportCancel(_)
+            | ClientMessage::RematchImports(_)
+            | ClientMessage::RemoveImport(_)
+            | ClientMessage::GetImports(_)) => self.import_call(conn, m),
             // The rest belong to other actors; the router never sends them here.
             ClientMessage::Hello(_)
             | ClientMessage::Subscribe(_)
@@ -1214,16 +1293,7 @@ impl Actor {
             | ClientMessage::ClearExchanges(_)
             | ClientMessage::GetIntelStatus(_)
             | ClientMessage::UpdateIntel(_)
-            | ClientMessage::CancelIntelUpdate(_)
-            // Replaced by the import handlers (Task 6).
-            | ClientMessage::ImportBegin(_)
-            | ClientMessage::ImportBatch(_)
-            | ClientMessage::ImportFinish(_)
-            | ClientMessage::ImportCommit(_)
-            | ClientMessage::ImportCancel(_)
-            | ClientMessage::RematchImports(_)
-            | ClientMessage::RemoveImport(_)
-            | ClientMessage::GetImports(_) => {
+            | ClientMessage::CancelIntelUpdate(_) => {
                 error(id, ErrorCode::Internal, "not an assessment request")
             }
         }
@@ -1415,6 +1485,7 @@ impl Actor {
         if let Some(x) = self.ext.as_ref().filter(|x| x.engagement_id == eid) {
             x.cancel.cancel();
         }
+        self.drop_import_of(eid);
         tracing::info!(engagement = %eid, "engagement closed");
         if let Some(e) = self.save_engs(id) {
             return e;
@@ -1448,20 +1519,36 @@ impl Actor {
         self.engagements_reply(id)
     }
 
-    fn get_findings(&self, id: Option<u64>, eid: &str) -> ServerMessage {
+    /// Without `offset` and `limit`: the whole list, as before paging existed. With either:
+    /// items `offset..offset + limit` (limit 200 when absent) and the full count in `total`.
+    fn get_findings(&self, id: Option<u64>, g: &p::GetAssessFindings) -> ServerMessage {
+        let eid = g.engagement_id.as_str();
         if self.engs.get(eid).is_none() {
             return error(id, ErrorCode::NotFound, "unknown engagement");
         }
-        let items = self
+        let all: &[netsec_assess::StoredFinding] = self
             .assessments
             .get(eid)
-            .map(|a| a.findings.iter().map(convert::assess_finding).collect())
+            .map(|a| a.findings.as_slice())
             .unwrap_or_default();
+        let (items, total) = if g.offset.is_none() && g.limit.is_none() {
+            (all.iter().map(convert::assess_finding).collect(), None)
+        } else {
+            let offset = usize::try_from(g.offset.unwrap_or(0)).unwrap_or(usize::MAX);
+            let limit = g.limit.unwrap_or(PAGE_MAX).clamp(1, PAGE_MAX);
+            let items = all
+                .iter()
+                .skip(offset)
+                .take(usize::try_from(limit).unwrap_or(1))
+                .map(convert::assess_finding)
+                .collect();
+            (items, Some(to_u32(all.len())))
+        };
         ServerMessage::Findings(fit_findings(p::AssessFindings {
             id,
             engagement_id: eid.into(),
             items,
-            total: None,
+            total,
         }))
     }
 
@@ -2108,11 +2195,11 @@ mod tests {
     use tokio::sync::{Semaphore, broadcast};
     use tokio::time::timeout;
 
-    const NOW: i64 = 1_800_000_000_000;
-    const NET: &str = "192.168.77.0/24";
+    pub(super) const NOW: i64 = 1_800_000_000_000;
+    pub(super) const NET: &str = "192.168.77.0/24";
     const GW_MAC: [u8; 6] = [0xa4, 0x91, 0xb1, 0x0c, 0x22, 0x01];
     const KEY: &str = "192.168.77.0/24@a4:91:b1:0c:22:01";
-    const IN_SCOPE: &str = "192.168.77.5";
+    pub(super) const IN_SCOPE: &str = "192.168.77.5";
     const OUT_OF_SCOPE: &str = "192.168.77.50";
     const SECRET: &str = "NVD-KEY-DO-NOT-LEAK";
 
@@ -2137,7 +2224,7 @@ mod tests {
         assert_eq!(u.progress, "NVD 4000/10000");
     }
 
-    struct FakeEnv {
+    pub(super) struct FakeEnv {
         attached: bool,
         /// The default gateway changed.
         moved: AtomicBool,
@@ -2146,7 +2233,7 @@ mod tests {
     }
 
     impl FakeEnv {
-        fn new() -> Arc<Self> {
+        pub(super) fn new() -> Arc<Self> {
             Arc::new(Self {
                 attached: true,
                 moved: AtomicBool::new(false),
@@ -2284,7 +2371,7 @@ mod tests {
     }
 
     /// What the Devices actor would answer.
-    struct Inventory {
+    pub(super) struct Inventory {
         devices: Vec<(String, String)>,
         /// `None`: the network was never scanned.
         scanned_ms: Option<i64>,
@@ -2349,7 +2436,7 @@ mod tests {
         })
     }
 
-    fn two_devices() -> Inventory {
+    pub(super) fn two_devices() -> Inventory {
         Inventory {
             devices: vec![
                 (IN_SCOPE.into(), "aa:aa:aa:aa:aa:05".into()),
@@ -2423,11 +2510,11 @@ mod tests {
         }
     }
 
-    struct Rig {
-        handle: AssessHandle,
+    pub(super) struct Rig {
+        pub(super) handle: AssessHandle,
         task: JoinHandle<()>,
-        events: broadcast::Receiver<Event>,
-        dir: tempfile::TempDir,
+        pub(super) events: broadcast::Receiver<Event>,
+        pub(super) dir: tempfile::TempDir,
         conn: Arc<FakeConnector>,
         env: Arc<FakeEnv>,
         key_seen: Arc<Mutex<Option<String>>>,
@@ -2441,7 +2528,7 @@ mod tests {
     }
 
     impl Rig {
-        fn path(&self, f: &str) -> PathBuf {
+        pub(super) fn path(&self, f: &str) -> PathBuf {
             self.dir.path().join(f)
         }
     }
@@ -2474,7 +2561,7 @@ mod tests {
         .unwrap();
     }
 
-    fn rig_with(
+    pub(super) fn rig_with(
         allowed: Result<(), String>,
         inv: Inventory,
         env: Arc<FakeEnv>,
@@ -2492,6 +2579,31 @@ mod tests {
         nvd_key: &str,
         tweak: impl FnOnce(&mut ExternalConfig),
         dns_hold: Option<Arc<Semaphore>>,
+    ) -> Rig {
+        rig_full(
+            allowed,
+            inv,
+            env,
+            hold,
+            nvd_key,
+            tweak,
+            dns_hold,
+            |_, _, _| {},
+        )
+    }
+
+    /// Like `rig_ext`; `files` may change the assess and import configuration (and the
+    /// directory) before the actor starts.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn rig_full(
+        allowed: Result<(), String>,
+        inv: Inventory,
+        env: Arc<FakeEnv>,
+        hold: Option<Arc<Semaphore>>,
+        nvd_key: &str,
+        tweak: impl FnOnce(&mut ExternalConfig),
+        dns_hold: Option<Arc<Semaphore>>,
+        files: impl FnOnce(&Path, &mut AssessConfig, &mut ImportConfig),
     ) -> Rig {
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path();
@@ -2546,6 +2658,12 @@ mod tests {
             ..ExternalConfig::default()
         };
         tweak(&mut ext);
+        let mut cfg = cfg;
+        let mut imp = ImportConfig {
+            enabled: true,
+            path: d.join("imports.json"),
+        };
+        files(d, &mut cfg, &mut imp);
         let resolver = Arc::new(FakeResolver {
             asked: Mutex::new(Vec::new()),
             hold: dns_hold,
@@ -2584,7 +2702,7 @@ mod tests {
             }),
             make_resolver,
         };
-        let (handle, task) = start_with(&cfg, &ext, allowed, hub, seams);
+        let (handle, task) = start_with(&cfg, &ext, &imp, allowed, hub, seams);
         Rig {
             handle,
             task,
@@ -2601,11 +2719,11 @@ mod tests {
         }
     }
 
-    fn rig() -> Rig {
+    pub(super) fn rig() -> Rig {
         rig_with(Ok(()), two_devices(), FakeEnv::new(), None, "")
     }
 
-    async fn create(r: &Rig, scope: &str, intrusive: &[&str]) -> String {
+    pub(super) async fn create(r: &Rig, scope: &str, intrusive: &[&str]) -> String {
         let msg = ClientMessage::CreateEngagement(p::CreateEngagement {
             id: None,
             client: "Acme Ltd".into(),
@@ -2624,7 +2742,7 @@ mod tests {
         }
     }
 
-    fn start_msg(eid: &str, devices: &[&str]) -> ClientMessage {
+    pub(super) fn start_msg(eid: &str, devices: &[&str]) -> ClientMessage {
         ClientMessage::StartAssessment(p::StartAssessment {
             id: Some(7),
             engagement_id: eid.into(),
@@ -2632,7 +2750,7 @@ mod tests {
         })
     }
 
-    fn code(m: &ServerMessage) -> ErrorCode {
+    pub(super) fn code(m: &ServerMessage) -> ErrorCode {
         match m {
             ServerMessage::Error(e) => e.code,
             other => panic!("expected an error, got {other:?}"),
@@ -2640,7 +2758,7 @@ mod tests {
     }
 
     /// Waits for an `assess` push matching `f`.
-    async fn push<T>(
+    pub(super) async fn push<T>(
         events: &mut broadcast::Receiver<Event>,
         mut f: impl FnMut(&ServerMessage) -> Option<T>,
     ) -> T {
@@ -2658,7 +2776,7 @@ mod tests {
         .expect("push in time")
     }
 
-    async fn wait_done(events: &mut broadcast::Receiver<Event>) -> p::AssessmentStatus {
+    pub(super) async fn wait_done(events: &mut broadcast::Receiver<Event>) -> p::AssessmentStatus {
         push(events, |m| match m {
             ServerMessage::AssessmentStatus(s) if s.state != "running" => Some(s.clone()),
             _ => None,
@@ -2666,14 +2784,14 @@ mod tests {
         .await
     }
 
-    fn findings(m: ServerMessage) -> Vec<p::ProtoFinding> {
+    pub(super) fn findings(m: ServerMessage) -> Vec<p::ProtoFinding> {
         match m {
             ServerMessage::Findings(f) => f.items,
             other => panic!("expected findings, got {other:?}"),
         }
     }
 
-    fn get_findings(eid: &str) -> ClientMessage {
+    pub(super) fn get_findings(eid: &str) -> ClientMessage {
         ClientMessage::GetAssessFindings(p::GetAssessFindings {
             id: None,
             engagement_id: eid.into(),
@@ -3267,7 +3385,11 @@ mod tests {
             path: dir.path().join("external.json"),
             ..ExternalConfig::default()
         };
-        let (h, _t) = start_with(&cfg, &ext, Ok(()), hub, seams);
+        let imp = ImportConfig {
+            enabled: true,
+            path: dir.path().join("imports.json"),
+        };
+        let (h, _t) = start_with(&cfg, &ext, &imp, Ok(()), hub, seams);
         assert!(!h.enabled);
         let m = h.call(start_msg("x", &[])).await;
         assert_eq!(code(&m), ErrorCode::Unavailable);

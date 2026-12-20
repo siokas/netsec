@@ -254,6 +254,25 @@ pub fn assess_finding(s: &netsec_assess::StoredFinding) -> p::ProtoFinding {
     }
 }
 
+/// What an import kept and left out, as the protocol sends it.
+pub fn import_counts(c: netsec_assess::import::Counts) -> p::ImportCounts {
+    c.into()
+}
+
+/// One stored import record, as `get_imports` lists it.
+pub fn import_record(r: &netsec_assess::import::ImportRecord) -> p::ImportRecordInfo {
+    p::ImportRecordInfo {
+        tool: r.label.tool.into(),
+        scanner: r.label.scanner.clone(),
+        file_name: r.label.file_name.clone(),
+        file_sha256: r.label.file_sha256.clone(),
+        scan_started_ms: r.label.scan_started_ms,
+        imported_ms: r.imported_ms,
+        min_severity: r.min_severity,
+        counts: import_counts(r.counts),
+    }
+}
+
 /// An engagement's external posture: its stored record (if any) plus the
 /// run in progress (`progress` is `Some` while one runs).
 pub fn external_posture(

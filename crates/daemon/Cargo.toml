@@ -36,6 +36,8 @@ tracing-appender.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+# Paused time for the import session's idle limit (a feature, no new package).
+tokio = { workspace = true, features = ["test-util"] }
 pcap-file.workspace = true
 etherparse.workspace = true
 # Test-only constructors for the loopback proxy test (dev builds only).
