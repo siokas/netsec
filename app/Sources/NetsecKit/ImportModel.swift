@@ -61,6 +61,8 @@ public final class ImportModel {
     var hostByteLimit = 1_000_000
 
     private var session: UInt64?
+    private var nextCall = 0
+    private var waiting: [Int: CheckedContinuation<Result<ServerMessage, RequestError>, Never>] = [:]
     @ObservationIgnored private var savedPreview: ImportPreview?
     private var generation = 0
     private var gate = Gate()
@@ -107,6 +109,7 @@ public final class ImportModel {
         generation += 1
         gate.cancel()
         session = nil
+        endWaiting("The import was stopped.")
     }
 
     private func fail(_ message: String) {
@@ -116,13 +119,20 @@ public final class ImportModel {
     // MARK: Requests
 
     /// Sends a request; the result is the reply, or the daemon's error.
-    private func call(_ make: @escaping (UInt64) -> ClientMessage) async -> Result<ServerMessage, RequestError> {
+    /// `late` gets a reply that arrives after the call was ended (connection lost, cancel).
+    private func call(late: (@MainActor (ServerMessage) -> Void)? = nil,
+                      _ make: @escaping (UInt64) -> ClientMessage) async -> Result<ServerMessage, RequestError> {
         await withCheckedContinuation { cont in
             guard let send else {
                 cont.resume(returning: .failure(RequestError(message: "Not connected to the daemon.")))
                 return
             }
-            send(make) { reply in
+            nextCall += 1
+            let key = nextCall
+            waiting[key] = cont
+            send(make) { [weak self] reply in
+                // The reply may come after the call was ended (connection lost, cancel): it is dropped.
+                guard let cont = self?.waiting.removeValue(forKey: key) else { late?(reply); return }
                 if case .error(let e) = reply {
                     cont.resume(returning: .failure(RequestError(message: e.message, code: e.errorCode)))
                 } else {
@@ -130,6 +140,14 @@ public final class ImportModel {
                 }
             }
         }
+    }
+
+    /// Ends every request still waiting for a reply, so the parser's thread never waits for one that
+    /// will not come.
+    private func endWaiting(_ message: String) {
+        let all = waiting
+        waiting = [:]
+        for (_, cont) in all { cont.resume(returning: .failure(RequestError(message: message))) }
     }
 
     private func perform(_ make: @escaping (UInt64) -> ClientMessage,
@@ -246,12 +264,21 @@ public final class ImportModel {
                        minSeverity: Severity) async -> UInt64? {
         guard gen == generation else { return nil }
         fileSha256 = hash
-        let r = await call {
+        let r = await call(late: { [weak self] reply in
+            // Cancelled while the request was out: the daemon opened a session nobody will use.
+            if case .importSession(let s) = reply { self?.send?({ .importCancel(id: $0, importId: s.importId) }, { _ in }) }
+        }) {
             .importBegin(id: $0, engagementId: engagementID, tool: head.tool, fileName: name, fileSha256: hash,
                          minSeverity: minSeverity, scanner: head.scanner, scanStartedMs: head.scanStartedMs,
                          scanEndedMs: head.scanEndedMs)
         }
-        guard gen == generation else { return nil }
+        guard gen == generation else {
+            // Cancelled while the request was out: the daemon opened a session nobody will use.
+            if case .success(.importSession(let s)) = r {
+                send?({ .importCancel(id: $0, importId: s.importId) }, { _ in })
+            }
+            return nil
+        }
         switch r {
         case .success(.importSession(let s)):
             session = s.importId
@@ -274,7 +301,7 @@ public final class ImportModel {
             abandon(importId, "The host \(e.ip) has too much data to send. Import a file without it.")
             return false
         } catch {
-            abandon(importId, "The batch could not be prepared.")
+            abandon(importId, "The hosts could not be encoded for the daemon.")
             return false
         }
         for piece in pieces {
@@ -296,7 +323,8 @@ public final class ImportModel {
     private func finishReading(gen: Int, importId: UInt64, info finished: ImportFileInfo) async {
         guard gen == generation else { return }
         info = finished
-        let r = await call { .importFinish(id: $0, importId: importId, hostsIpv6: finished.hostsIPv6) }
+        let r = await call { .importFinish(id: $0, importId: importId, hostsIpv6: finished.hostsIPv6, scanner: finished.scanner,
+                      scanStartedMs: finished.scanStartedMs, scanEndedMs: finished.scanEndedMs) }
         guard gen == generation else { return }
         switch r {
         case .success(.importPreview(let p)):
@@ -400,15 +428,15 @@ public final class ImportModel {
     struct OversizedHost: Error { var ip: String }
 
     /// The encoded size of a batch message.
-    private static func size(_ hosts: [ImportHost], importId: UInt64) -> Int {
-        (try? ClientMessage.importBatch(id: 0, importId: importId, hosts: hosts).encoded().count) ?? Int.max
+    private static func size(_ hosts: [ImportHost], importId: UInt64) throws -> Int {
+        try ClientMessage.importBatch(id: 0, importId: importId, hosts: hosts).encoded().count
     }
 
     /// Halves `hosts` until each piece's message is within `batchLimit`. A single host may use up to
     /// `hostLimit`; above that it throws `OversizedHost`.
     static func split(_ hosts: [ImportHost], importId: UInt64, batchLimit: Int, hostLimit: Int) throws -> [[ImportHost]] {
         if hosts.isEmpty { return [] }
-        let n = size(hosts, importId: importId)
+        let n = try size(hosts, importId: importId)
         if n <= batchLimit { return [hosts] }
         if hosts.count == 1 {
             if n <= hostLimit { return [hosts] }

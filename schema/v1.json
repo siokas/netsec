@@ -1966,6 +1966,27 @@
               "format": "uint64",
               "minimum": 0
             },
+            "scan_ended_ms": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            },
+            "scan_started_ms": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            },
+            "scanner": {
+              "description": "What the full pass over the file found; each one that is present replaces the value\nfrom `import_begin` (which only knew the file's header).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "type": {
               "type": "string",
               "const": "import_finish"

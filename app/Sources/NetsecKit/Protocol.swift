@@ -892,7 +892,9 @@ public enum ClientMessage: Sendable {
     /// At most 512 hosts.
     case importBatch(id: UInt64, importId: UInt64, hosts: [ImportHost])
     /// Ends the batches; replies `import_preview`.
-    case importFinish(id: UInt64, importId: UInt64, hostsIpv6: UInt32)
+    /// The scanner and times are what the full pass found; each present one replaces the value from `importBegin`.
+    case importFinish(id: UInt64, importId: UInt64, hostsIpv6: UInt32,
+                      scanner: String? = nil, scanStartedMs: Int64? = nil, scanEndedMs: Int64? = nil)
     case importCommit(id: UInt64, importId: UInt64)
     case importCancel(id: UInt64, importId: UInt64)
     case rematchImports(id: UInt64, engagementId: String)
@@ -1016,8 +1018,11 @@ public enum ClientMessage: Sendable {
         case .importBatch(let id, let importId, let hosts):
             ["type": "import_batch", "id": id, "import_id": importId,
              "hosts": try JSONSerialization.jsonObject(with: JSONEncoder().encode(hosts))]
-        case .importFinish(let id, let importId, let ipv6):
+        case .importFinish(let id, let importId, let ipv6, let scanner, let started, let ended):
             ["type": "import_finish", "id": id, "import_id": importId, "hosts_ipv6": ipv6]
+                .merging(scanner.map { ["scanner": $0] } ?? [:]) { a, _ in a }
+                .merging(started.map { ["scan_started_ms": $0] } ?? [:]) { a, _ in a }
+                .merging(ended.map { ["scan_ended_ms": $0] } ?? [:]) { a, _ in a }
         case .importCommit(let id, let importId):
             ["type": "import_commit", "id": id, "import_id": importId]
         case .importCancel(let id, let importId):

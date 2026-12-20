@@ -2,5 +2,8 @@
   "type": "import_finish",
   "id": 82,
   "import_id": 3,
-  "hosts_ipv6": 2
+  "hosts_ipv6": 2,
+  "scanner": "Nessus 10.7.0",
+  "scan_started_ms": 1765820000000,
+  "scan_ended_ms": 1765823000000
 }

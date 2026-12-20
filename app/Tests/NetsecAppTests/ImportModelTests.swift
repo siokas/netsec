@@ -121,7 +121,7 @@ struct ImportModelTests {
         var sizes: [Int] = []
         for m in h.sent { if case .importBatch(_, let id, let hosts) = m { #expect(id == 5); sizes.append(hosts.count) } }
         #expect(sizes == [64, 64, 2])
-        if case .importFinish(_, let id, let v6) = h.sent[4] { #expect(id == 5 && v6 == 0) } else { Issue.record("expected finish") }
+        if case .importFinish(_, let id, let v6, _, _, _) = h.sent[4] { #expect(id == 5 && v6 == 0) } else { Issue.record("expected finish") }
         #expect(h.model.info?.tool == .nmap)
         #expect(h.model.fileName == "scan.xml" && h.model.fileSha256?.count == 64)
     }
@@ -352,5 +352,62 @@ struct ImportModelTests {
         #expect(h.model.imports?.nmapHosts == 2)
         h.model.apply(.imports(Imports(id: nil, engagementId: "e2", records: [], nmapHosts: 9, nessusHosts: 0)))
         #expect(h.model.imports?.nmapHosts == 2)
+    }
+}
+
+@MainActor
+@Suite("Import model, round 1")
+struct ImportModelFixTests {
+    @Test func finishCarriesTheFullPassTimes() async throws {
+        let h = Harness()
+        let url = Bundle.module.url(forResource: "nessus_small", withExtension: "nessus", subdirectory: "Fixtures")
+            ?? URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Fixtures/nessus_small.nessus")
+        h.model.start(url: url, engagementID: "e1", minSeverity: .low)
+        await until("preview") { isPreview(h.model.phase) }
+        guard case .importBegin(_, _, _, _, _, _, _, let bs, let be) = h.sent[0],
+              case .importFinish(_, _, _, let scanner, let started, let ended) = h.sent.last! else {
+            Issue.record("expected begin and finish"); return
+        }
+        #expect(bs == nil && be == nil)
+        #expect(started != nil && ended != nil)
+        #expect(started == h.model.info?.scanStartedMs && ended == h.model.info?.scanEndedMs)
+        #expect(scanner == h.model.info?.scanner)
+    }
+
+    @Test func cancelDuringBeginClosesTheSession() async throws {
+        let h = Harness()
+        h.hold = { if case .importBegin = $0 { true } else { false } }
+        h.model.start(url: try nmapFile(hosts: 3), engagementID: "e1", minSeverity: .low)
+        await until("begin sent") { h.held.count == 1 }
+        h.model.cancel()
+        h.held.removeFirst()(.importSession(ImportSession(id: nil, importId: 9)))
+        await until("cancel sent") { h.kinds.last == "cancel" }
+        #expect(h.kinds == ["begin", "cancel"])
+        if case .importCancel(_, let id) = h.sent.last! { #expect(id == 9) }
+        #expect(h.model.phase == .idle)
+    }
+
+    @Test func lostConnectionEndsTheParserEvenWithoutAReply() async throws {
+        let h = Harness()
+        h.hold = { if case .importBatch = $0 { true } else { false } }
+        h.model.start(url: try nmapFile(hosts: 130), engagementID: "e1", minSeverity: .low)
+        await until("first batch") { h.held.count == 1 }
+        h.model.connectionLost()
+        try await Task.sleep(for: .milliseconds(200))
+        // The reply never comes; no further message was attempted and the state is failed.
+        #expect(h.kinds == ["begin", "batch"])
+        #expect(isFailed(h.model.phase))
+    }
+
+    @Test func encodingFailureIsNotAnOversizedHost() {
+        let bad = ImportPort(port: 1, proto: .tcp, service: "x", banner: nil)
+        var host = ImportHost(ip: "10.0.0.1", ports: [bad])
+        host.findings = [ImportFinding(ref: "r", title: "t", severity: .low, confidence: .likely, cvss: .nan)]
+        do {
+            _ = try ImportModel.split([host], importId: 1, batchLimit: 10, hostLimit: 10)
+            Issue.record("expected an error")
+        } catch {
+            #expect(!(error is ImportModel.OversizedHost))
+        }
     }
 }

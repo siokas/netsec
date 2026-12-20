@@ -682,6 +682,9 @@ pub fn client_messages() -> Vec<(&'static str, ClientMessage)> {
                 id: Some(82),
                 import_id: 3,
                 hosts_ipv6: 2,
+                scanner: Some("Nessus 10.7.0".into()),
+                scan_started_ms: Some(1_765_820_000_000),
+                scan_ended_ms: Some(1_765_823_000_000),
             }),
         ),
         (

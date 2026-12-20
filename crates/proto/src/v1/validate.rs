@@ -222,7 +222,8 @@ impl ClientMessage {
                     import_host(h)?;
                 }
             }
-            Self::ImportFinish(_) | Self::ImportCommit(_) | Self::ImportCancel(_) => {}
+            Self::ImportFinish(f) => opt_plain("scanner", &f.scanner, 64)?,
+            Self::ImportCommit(_) | Self::ImportCancel(_) => {}
             Self::RemoveImport(r) => engagement_id(&r.engagement_id)?,
             Self::SetIntrusive(s) => {
                 engagement_id(&s.engagement_id)?;

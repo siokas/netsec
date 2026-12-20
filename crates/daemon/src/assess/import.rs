@@ -217,6 +217,16 @@ impl Actor {
             return error(id, ErrorCode::NotFound, NO_SESSION);
         };
         s.staging.finish(f.hosts_ipv6);
+        // The full pass knows more than the header `import_begin` was sent from.
+        if let Some(sc) = f.scanner.as_deref() {
+            s.staging.label.scanner = Some(printable(sc, MAX_SCANNER)).filter(|x| !x.is_empty());
+        }
+        if f.scan_started_ms.is_some() {
+            s.staging.label.scan_started_ms = f.scan_started_ms;
+        }
+        if f.scan_ended_ms.is_some() {
+            s.staging.label.scan_ended_ms = f.scan_ended_ms;
+        }
         let eid = s.staging.engagement_id.clone();
         let label = s.staging.label.clone();
         let counts = s.staging.counts();
@@ -702,6 +712,9 @@ mod tests {
             id: Some(3),
             import_id,
             hosts_ipv6: 2,
+            scanner: None,
+            scan_started_ms: None,
+            scan_ended_ms: None,
         })
     }
 
@@ -896,6 +909,46 @@ mod tests {
                 "The CVE database is empty: Nmap hosts will be matched after you update it and press Match Again.".to_string(),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn times_and_scanner_sent_with_finish_replace_the_begin_values() {
+        let r = rig();
+        let eid = create(&r, SCOPE, &[]).await;
+        let id = session(
+            r.handle
+                .call_from(1, begin(&eid, p::ImportTool::Nessus))
+                .await,
+        );
+        assert!(is_ok(
+            &r.handle
+                .call_from(
+                    1,
+                    batch(
+                        id,
+                        vec![host("192.168.1.5", vec![finding("1", Severity::High)])]
+                    )
+                )
+                .await
+        ));
+        let mut f = finish(id);
+        if let ClientMessage::ImportFinish(x) = &mut f {
+            x.scanner = Some("Nessus 10.8\u{1b}[0m".into());
+            x.scan_started_ms = Some(NOW - 10_000);
+            x.scan_ended_ms = Some(NOW - 5_000);
+        }
+        let pv = preview(r.handle.call_from(1, f).await);
+        assert_eq!(
+            pv.warnings,
+            vec!["The scan was taken outside the engagement's time window.".to_string()]
+        );
+        result(r.handle.call_from(1, commit(id)).await);
+        let rec = &imports(r.handle.call(ClientMessage::GetImports(eref(&eid))).await).records[0];
+        assert_eq!(rec.scan_started_ms, Some(NOW - 10_000));
+        assert_eq!(rec.scanner.as_deref(), Some("Nessus 10.8[0m"));
+        // Absent fields leave the begin values.
+        let stored = read(&r, "imports.json");
+        assert!(stored.contains(&(NOW - 5_000).to_string()));
     }
 
     #[tokio::test]

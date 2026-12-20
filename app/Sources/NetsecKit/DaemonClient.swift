@@ -58,6 +58,7 @@ public final class DaemonClient {
         connection?.cancel()
         connection = nil
         state = .disconnected(reason: nil)
+        onDisconnected?()
     }
 
     public func makeID() -> UInt64 {

@@ -1388,6 +1388,14 @@ pub struct ImportFinish {
     pub import_id: u64,
     /// Hosts the app skipped because they have no IPv4 address.
     pub hosts_ipv6: u32,
+    /// What the full pass over the file found; each one that is present replaces the value
+    /// from `import_begin` (which only knew the file's header).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scanner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_started_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_ended_ms: Option<i64>,
 }
 
 /// `import_commit` and `import_cancel`.
