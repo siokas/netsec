@@ -178,12 +178,12 @@ A session has four steps: `import_begin`, `import_batch` (repeated), `import_fin
 
 | Client → daemon | Notes |
 |---|---|
-| `import_begin` `{engagement_id, tool, file_name, file_sha256, min_severity, scanner?, scan_started_ms?, scan_ended_ms?}` | `tool` is `nmap` or `nessus`. `file_name` is at most 128 bytes, printable. `file_sha256` is 64 lower-case hex characters, computed by the app and kept as a label (the daemon cannot check it). `min_severity` is `info`, `low`, `medium`, `high` or `critical`. `scanner` is at most 64 bytes (for example `Nmap 7.95`). Replies `import_session` |
+| `import_begin` `{engagement_id, tool, file_name, file_sha256, min_severity, scanner?, scan_started_ms?, scan_ended_ms?}` | `tool` is `nmap` or `nessus`. `file_name` is 1 to 128 bytes, not blank, with no control or format characters; the daemon keeps its Unicode characters. `file_sha256` is 64 lower-case hex characters, computed by the app and kept as a label (the daemon cannot check it). `min_severity` is `info`, `low`, `medium`, `high` or `critical`. `scanner` is at most 64 bytes (for example `Nmap 7.95`). Replies `import_session` |
 | `import_batch` `{import_id, hosts}` | at most 512 hosts. Replies `ok`. See the host record below |
 | `import_finish` `{import_id, hosts_ipv6, scanner?, scan_started_ms?, scan_ended_ms?}` | ends the batches. `hosts_ipv6` counts the hosts the app skipped for lack of an IPv4 address. `scanner`, `scan_started_ms` and `scan_ended_ms`, when present, replace the values of `import_begin`: the app knows the scan times only after it has read the whole file. Replies `import_preview` |
 | `import_commit` `{import_id}` | stores the staged import. Replies `import_result` |
 | `import_cancel` `{import_id}` | drops the session. Replies `ok` |
-| `rematch_imports` `{engagement_id}` | matches the stored Nmap hosts against the CVE database again and refreshes known-exploited, EPSS and the severity of Nmap script findings on imported findings. Replies `imports` |
+| `rematch_imports` `{engagement_id}` | matches the stored Nmap hosts against the CVE database again and refreshes known-exploited, EPSS and the severity of Nmap script findings on imported findings. Each stored host is matched with the file and minimum severity of the import it came from; hosts now outside the scope are skipped. Replies `import_result` (`counts` all 0; `warnings` says when the vulnerability database could not be read) |
 | `remove_import` `{engagement_id, tool}` | forgets everything that tool imported into the engagement. Replies `import_result` (`counts` all 0, `added` 0) |
 | `get_imports` `{engagement_id}` | replies `imports` |
 
@@ -191,22 +191,25 @@ A session has four steps: `import_begin`, `import_batch` (repeated), `import_fin
 - `ip` (dotted IPv4), `mac?`, `names` (at most 8), `ports` (at most 1024), `findings` (at most 2000).
 - port: `port`, `proto` (`tcp` or `udp`), `service` (at most 32 bytes), `product?` and `version?` (at most 128), `cpes` (at most 8, each at most 128), `banner?` (at most 1024), `http_server?` and `http_title?` (at most 256).
 - finding: `port?`, `proto?`, `ref` (1 to 64 characters from `a-z 0-9 -`: the tool's own id, a plugin id or a script name), `title` (at most 256 bytes), `severity`, `confidence`, `cvss?` (0 to 10), `cves` (at most 100, each like `CVE-2021-41773`), `synopsis?` and `solution?` (at most 1024).
-- Text must be printable and within these limits, or the request is `invalid_request`. The daemon reduces text to printable ASCII again when it stages it.
+- Text must be printable and within these limits, or the request is `invalid_request`. The daemon reduces text to printable ASCII again when it stages it (the file name of `import_begin` excepted).
+- `confidence` is the tool's: the daemon stores a Nessus finding as `likely` whatever is sent, and an Nmap finding as `potential` when sent so, else `likely`.
+- The daemon drops Nessus findings below `min_severity` when it stages them. Nmap findings are staged whatever their severity and checked against `min_severity` at commit, once known-exploited CVEs have raised them to `high`.
+- A client should leave about 100 ms between the requests of a session: the daemon allows 20 requests a second per connection (a burst of 40), and a request over the limit is answered `rate_limited` without an `id`.
 
 | Daemon → client | When |
 |---|---|
 | `import_session` `{import_id}` | reply to `import_begin` |
 | `import_preview` `{import_id, counts, by_severity, dropped_sample, warnings}` | reply to `import_finish`: what a commit would store. `by_severity` has five numbers: info, low, medium, high, critical. `dropped_sample` is at most 20 dropped addresses, for the screen only. `warnings` are texts for the user |
-| `import_result` `{engagement_id, counts, added, updated, resolved, removed, warnings?}` | reply to `import_commit` and `remove_import`. `added`, `updated`, `resolved` and `removed` count findings. `warnings` (at most 8, each at most 256 bytes) is absent when empty; for example, that the vulnerability database could not be read, so known-vulnerability matching was skipped |
-| `imports` `{engagement_id, records, nmap_hosts, nessus_hosts}` | reply to `get_imports` and `rematch_imports`. Each record: `tool`, `scanner?`, `file_name`, `file_sha256`, `scan_started_ms?`, `imported_ms`, `min_severity`, `counts`. The newest 20 records are kept; `nmap_hosts` and `nessus_hosts` count the stored hosts per tool |
+| `import_result` `{engagement_id, counts, added, updated, resolved, removed, warnings?}` | reply to `import_commit`, `rematch_imports` and `remove_import`. `added`, `updated`, `resolved` and `removed` count findings. `warnings` (at most 8, each at most 256 bytes) is absent when empty; for example, that the vulnerability database could not be read, so known-vulnerability matching was skipped |
+| `imports` `{engagement_id, records, nmap_hosts, nessus_hosts}` | reply to `get_imports`. Each record: `tool`, `scanner?`, `file_name`, `file_sha256`, `scan_started_ms?`, `imported_ms`, `min_severity`, `counts`. At most 20 records are kept; the oldest record that is not the newest of its tool goes first, so a tool with stored hosts always keeps its newest record; `nmap_hosts` and `nessus_hosts` count the stored hosts per tool |
 
 `counts` is `{hosts_kept, hosts_out_of_scope, hosts_ipv6, ports, findings_kept, findings_below_min}`.
 
-**Preview warnings.** In this order: `The scan was taken outside the engagement's time window.`, `This file was imported before.`, `The CVE database is empty: Nmap hosts will be matched after you update it and press Match Again.` (Nmap only). A `rematch_imports` that meets a vulnerability-database error has no place for a warning in `imports`; it is written to the daemon's log only.
+**Preview warnings.** In this order: `The scan was taken outside the engagement's time window.`, `This file was imported before.`, `The CVE database is empty: Nmap hosts will be matched after you update it and press Match Again.` (Nmap only). A `rematch_imports` that meets a vulnerability-database error says so in the `warnings` of its `import_result`, as a commit does.
 
 **Scope.** A host is kept when its address is inside one of the engagement's private ranges or is exactly one of its public addresses. The scope is read again at `import_commit`. Hosts outside it are counted, never stored, and never written to `imports.json`, `assessments.json` or the audit log.
 
-**Caps and refusals.** A staged import holds at most 4,096 hosts, 5,000 findings and 65,536 open ports; past one of them the session is dropped and the request is `invalid_request`. `import_commit` is also `invalid_request` when it would leave more than 4,096 stored hosts for one tool in the engagement; the session is kept, so the client can `remove_import` and commit again.
+**Caps and refusals.** A staged import holds at most 4,096 hosts, 5,000 findings and 65,536 open ports; past one of them the session is dropped and the request is `invalid_request`. `import_commit` is also `invalid_request` when it would leave more than 4,096 stored hosts, or more than 262,144 stored open ports, for one tool in the engagement; the session is kept, so the client can `remove_import` and commit again.
 
 **Audit.** `import_commit` writes one audit entry (`check_id` `import.nmap` or `import.nessus`, `intrusive` false, `sent` "nothing (imported N hosts and M findings from a file; K hosts outside the scope were dropped)") before it stores anything; `remove_import` writes one with target `removed`. If the entry cannot be written the reply is `internal` and nothing is stored. If saving fails after the entry was written, a second entry records that nothing was stored.
 
@@ -237,7 +240,7 @@ A session has four steps: `import_begin`, `import_batch` (repeated), `import_fin
 
 `remove_import` is allowed on a closed engagement, so that the way out of a wrong import does not depend on the engagement's state. `rematch_imports` and `import_commit` run inside the daemon's assessment actor and nothing else starts while they run.
 
-**Removal and resolution.** `import_commit` replaces what the tool said about each host in the file; other hosts of that tool stay. A device run never resolves a finding that an import reported. A finding left out of a file only by `min_severity` is deleted, not resolved, when a newer file covers the host with a higher minimum. `remove_import` also deletes the tool's already-resolved findings. `rematch_imports` uses the minimum severity of the newest Nmap record, and a vulnerability-database error never resolves or changes existing findings.
+**Removal and resolution.** `import_commit` replaces what the tool said about each host in the file; other hosts of that tool stay. A device run never resolves a finding that an import reported. A finding left out of a file only by `min_severity` is deleted, not resolved, when a newer file covers the host with a higher minimum. `remove_import` also deletes the tool's already-resolved findings. `rematch_imports` uses, for each stored Nmap host, the minimum severity of the import it came from (of the newest Nmap record for a host stored by an earlier build): an Nmap CVE finding no longer matched is deleted when below it, else resolved. An Nmap commit while the CVE database holds no CVE keeps the existing Nmap CVE findings. A vulnerability-database error never resolves existing findings.
 
 ### TLS inspection (Phase 5, still protocol 1)
 
