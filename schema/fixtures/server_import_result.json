@@ -1,0 +1,17 @@
+{
+  "type": "import_result",
+  "id": 83,
+  "engagement_id": "0b9f3a52-6c1e-4f0e-9a39-2f4f5d6a7c11",
+  "counts": {
+    "hosts_kept": 14,
+    "hosts_out_of_scope": 1,
+    "hosts_ipv6": 2,
+    "ports": 61,
+    "findings_kept": 15,
+    "findings_below_min": 20
+  },
+  "added": 12,
+  "updated": 3,
+  "resolved": 1,
+  "removed": 0
+}

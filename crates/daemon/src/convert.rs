@@ -250,6 +250,7 @@ pub fn assess_finding(s: &netsec_assess::StoredFinding) -> p::ProtoFinding {
         first_seen_ms: s.first_seen_ms,
         last_seen_ms: s.last_seen_ms,
         sources: f.sources.clone(),
+        cves: f.cves.clone(),
     }
 }
 

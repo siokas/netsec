@@ -1,0 +1,44 @@
+{
+  "type": "import_batch",
+  "id": 81,
+  "import_id": 3,
+  "hosts": [
+    {
+      "ip": "192.168.1.40",
+      "mac": "aa:bb:cc:00:11:22",
+      "names": [
+        "nas.local"
+      ],
+      "ports": [
+        {
+          "port": 443,
+          "proto": "tcp",
+          "service": "https",
+          "product": "nginx",
+          "version": "1.24.0",
+          "cpes": [
+            "cpe:/a:nginx:nginx:1.24.0"
+          ],
+          "http_server": "nginx/1.24.0",
+          "http_title": "Welcome"
+        }
+      ],
+      "findings": [
+        {
+          "port": 443,
+          "proto": "tcp",
+          "ref": "12345",
+          "title": "TLS certificate has expired",
+          "severity": "medium",
+          "confidence": "confirmed",
+          "cvss": 5.3,
+          "cves": [
+            "CVE-2021-41773"
+          ],
+          "synopsis": "The certificate is past its end date.",
+          "solution": "Install a valid certificate."
+        }
+      ]
+    }
+  ]
+}

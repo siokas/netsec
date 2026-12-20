@@ -569,6 +569,21 @@ async fn handle(
         | ClientMessage::StartExternal(_)
         | ClientMessage::CancelExternal(_)
         | ClientMessage::GetExternal(_)) => send_msg(conn, &assess.call(m).await).await,
+        // Replaced by the import handlers (Task 6).
+        m @ (ClientMessage::ImportBegin(_)
+        | ClientMessage::ImportBatch(_)
+        | ClientMessage::ImportFinish(_)
+        | ClientMessage::ImportCommit(_)
+        | ClientMessage::ImportCancel(_)
+        | ClientMessage::RematchImports(_)
+        | ClientMessage::RemoveImport(_)
+        | ClientMessage::GetImports(_)) => {
+            send_msg(
+                conn,
+                &error(m.id(), ErrorCode::Unavailable, "import is not available"),
+            )
+            .await
+        }
         // Phase 5: TLS inspection. Every request is named so a new one cannot be silently swallowed.
         m @ (ClientMessage::GetTlsiStatus(_)
         | ClientMessage::CreateCa(_)

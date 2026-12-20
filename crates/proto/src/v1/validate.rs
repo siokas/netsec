@@ -37,6 +37,13 @@ pub mod limits {
     pub const MAX_BYPASS: usize = 256;
     pub const MAX_EXCHANGES: u32 = 1000;
     pub const MAX_HEADER_NAME: usize = 256;
+    pub const MAX_IMPORT_BATCH_HOSTS: usize = 512;
+    pub const MAX_IMPORT_NAMES: usize = 8;
+    pub const MAX_IMPORT_PORTS: usize = 1024;
+    pub const MAX_IMPORT_FINDINGS: usize = 2000;
+    pub const MAX_IMPORT_CPES: usize = 8;
+    pub const MAX_IMPORT_CVES: usize = 100;
+    pub const MAX_ASSESS_PAGE: u32 = 200;
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -192,11 +199,31 @@ impl ClientMessage {
                 }
             }
             Self::CloseEngagement(r)
-            | Self::GetAssessFindings(r)
             | Self::GetReport(r)
-            | Self::GetExternal(r) => {
+            | Self::GetExternal(r)
+            | Self::RematchImports(r)
+            | Self::GetImports(r) => {
                 engagement_id(&r.engagement_id)?;
             }
+            Self::GetAssessFindings(g) => {
+                engagement_id(&g.engagement_id)?;
+                if let Some(l) = g.limit
+                    && !(1..=MAX_ASSESS_PAGE).contains(&l)
+                {
+                    return Err(err("limit", "must be 1..=200"));
+                }
+            }
+            Self::ImportBegin(b) => import_begin(b)?,
+            Self::ImportBatch(b) => {
+                if b.hosts.len() > MAX_IMPORT_BATCH_HOSTS {
+                    return Err(err("hosts", "at most 512 hosts per batch"));
+                }
+                for h in &b.hosts {
+                    import_host(h)?;
+                }
+            }
+            Self::ImportFinish(_) | Self::ImportCommit(_) | Self::ImportCancel(_) => {}
+            Self::RemoveImport(r) => engagement_id(&r.engagement_id)?,
             Self::SetIntrusive(s) => {
                 engagement_id(&s.engagement_id)?;
                 checks(&s.checks)?;
@@ -294,6 +321,115 @@ impl ClientMessage {
         }
         Ok(())
     }
+}
+
+/// Optional text: at most `max` characters, no control or format characters.
+fn opt_plain(field: &'static str, v: &Option<String>, max: usize) -> Result<(), ValidationError> {
+    if let Some(v) = v
+        && (v.chars().count() > max || !printable(v) || v.chars().any(is_format_char))
+    {
+        return Err(err(field, "too long or not printable"));
+    }
+    Ok(())
+}
+
+fn plain(field: &'static str, v: &str, max: usize) -> Result<(), ValidationError> {
+    opt_plain(field, &Some(v.to_string()), max)
+}
+
+fn import_begin(b: &ImportBegin) -> Result<(), ValidationError> {
+    engagement_id(&b.engagement_id)?;
+    text("file_name", &b.file_name, 128)?;
+    if b.file_sha256.len() != 64
+        || !b
+            .file_sha256
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+    {
+        return Err(err("file_sha256", "must be 64 lower-case hex characters"));
+    }
+    opt_plain("scanner", &b.scanner, 64)
+}
+
+fn dotted_ipv4(s: &str) -> bool {
+    s.parse::<std::net::Ipv4Addr>()
+        .is_ok_and(|a| a.to_string() == s)
+}
+
+/// `CVE-` + 4 digits + `-` + 4..=7 digits.
+fn valid_cve_id(s: &str) -> bool {
+    let b = s.as_bytes();
+    s.starts_with("CVE-")
+        && b.len() >= 13
+        && b.len() <= 16
+        && b[4..8].iter().all(u8::is_ascii_digit)
+        && b[8] == b'-'
+        && b[9..].iter().all(u8::is_ascii_digit)
+}
+
+fn import_host(h: &ImportHost) -> Result<(), ValidationError> {
+    use limits::*;
+    if !dotted_ipv4(&h.ip) {
+        return Err(err("ip", "must be a dotted IPv4 address"));
+    }
+    if let Some(m) = &h.mac
+        && !valid_mac(m)
+    {
+        return Err(err("mac", "not a MAC address"));
+    }
+    if h.names.len() > MAX_IMPORT_NAMES || !h.names.iter().all(|n| valid_host(n)) {
+        return Err(err("names", "at most 8 host names"));
+    }
+    if h.ports.len() > MAX_IMPORT_PORTS {
+        return Err(err("ports", "at most 1024 ports per host"));
+    }
+    if h.findings.len() > MAX_IMPORT_FINDINGS {
+        return Err(err("findings", "at most 2000 findings per host"));
+    }
+    for p in &h.ports {
+        plain("service", &p.service, 32)?;
+        opt_plain("product", &p.product, 128)?;
+        opt_plain("version", &p.version, 128)?;
+        opt_plain("banner", &p.banner, 1024)?;
+        opt_plain("http_server", &p.http_server, 256)?;
+        opt_plain("http_title", &p.http_title, 256)?;
+        if p.cpes.len() > MAX_IMPORT_CPES {
+            return Err(err("cpes", "at most 8 CPEs per port"));
+        }
+        for c in &p.cpes {
+            plain("cpes", c, 128)?;
+        }
+    }
+    for f in &h.findings {
+        let r = &f.reference;
+        if r.is_empty()
+            || r.len() > 64
+            || !r
+                .bytes()
+                .all(|c| c.is_ascii_digit() || c.is_ascii_lowercase() || c == b'-')
+        {
+            return Err(err("ref", "must be 1..=64 characters from a-z 0-9 -"));
+        }
+        if f.title.is_empty() {
+            return Err(err("title", "must not be empty"));
+        }
+        plain("title", &f.title, 256)?;
+        // The cap is in bytes for the title only; characters would let 4x through.
+        if f.title.len() > 256 {
+            return Err(err("title", "at most 256 bytes"));
+        }
+        opt_plain("synopsis", &f.synopsis, 1024)?;
+        opt_plain("solution", &f.solution, 1024)?;
+        if let Some(c) = f.cvss
+            && !(0.0..=10.0).contains(&c)
+        {
+            return Err(err("cvss", "must be 0.0..=10.0"));
+        }
+        if f.cves.len() > MAX_IMPORT_CVES || !f.cves.iter().all(|c| valid_cve_id(c)) {
+            return Err(err("cves", "at most 100 ids like CVE-2021-41773"));
+        }
+    }
+    Ok(())
 }
 
 /// The abuse.ch Auth-Key goes into a URL path: only characters that cannot

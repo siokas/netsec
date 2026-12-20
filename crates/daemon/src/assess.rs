@@ -1214,7 +1214,16 @@ impl Actor {
             | ClientMessage::ClearExchanges(_)
             | ClientMessage::GetIntelStatus(_)
             | ClientMessage::UpdateIntel(_)
-            | ClientMessage::CancelIntelUpdate(_) => {
+            | ClientMessage::CancelIntelUpdate(_)
+            // Replaced by the import handlers (Task 6).
+            | ClientMessage::ImportBegin(_)
+            | ClientMessage::ImportBatch(_)
+            | ClientMessage::ImportFinish(_)
+            | ClientMessage::ImportCommit(_)
+            | ClientMessage::ImportCancel(_)
+            | ClientMessage::RematchImports(_)
+            | ClientMessage::RemoveImport(_)
+            | ClientMessage::GetImports(_) => {
                 error(id, ErrorCode::Internal, "not an assessment request")
             }
         }
@@ -1452,6 +1461,7 @@ impl Actor {
             id,
             engagement_id: eid.into(),
             items,
+            total: None,
         }))
     }
 
@@ -2664,9 +2674,11 @@ mod tests {
     }
 
     fn get_findings(eid: &str) -> ClientMessage {
-        ClientMessage::GetAssessFindings(p::EngagementRef {
+        ClientMessage::GetAssessFindings(p::GetAssessFindings {
             id: None,
             engagement_id: eid.into(),
+            offset: None,
+            limit: None,
         })
     }
 
