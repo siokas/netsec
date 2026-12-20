@@ -7,6 +7,7 @@ use crate::checks::AssessFinding;
 use crate::checks::cve::cve_finding;
 use crate::cvedb::CveStore;
 use crate::cvedb::r#match::match_cves;
+use crate::error::AssessError;
 use crate::recog::recognise::{
     Evidence, Recognised, cpe_vendor_product, digits_and_dots, recognise,
 };
@@ -94,13 +95,24 @@ fn cve_tail(cves: &[String]) -> String {
 
 /// CVE findings for one imported Nmap port. CPEs first, then `recognise(&port_detail(p))`;
 /// one finding per CVE. check_id "cve.match", confidence Potential, sources ["import.nmap"]
-/// (plus "recog" when Recog recognised it).
+/// (plus "recog" when Recog recognised it). Empty on a store error; see `try_match_port`.
 pub fn match_port(
     store: &CveStore,
     host: &ImportedHost,
     p: &ImportedPort,
     file: &FileLabel,
 ) -> Vec<AssessFinding> {
+    try_match_port(store, host, p, file).unwrap_or_default()
+}
+
+/// `match_port`, failing on the first store error instead of yielding a partial or empty
+/// result, so a caller never takes a failed lookup for "no longer matched".
+pub fn try_match_port(
+    store: &CveStore,
+    host: &ImportedHost,
+    p: &ImportedPort,
+    file: &FileLabel,
+) -> Result<Vec<AssessFinding>, AssessError> {
     let detail = port_detail(p);
     let ip = host.ip.to_string();
     let date = scan_date(file);
@@ -134,10 +146,7 @@ pub fn match_port(
 
     let mut out: Vec<AssessFinding> = Vec::new();
     for r in &recognised {
-        // A store error yields no findings for this product; the daemon reports the store's status.
-        let Ok(matches) = match_cves(store, &r.vendor, &r.product, &r.version) else {
-            continue;
-        };
+        let matches = match_cves(store, &r.vendor, &r.product, &r.version)?;
         for m in matches {
             if let Some(kept) = out
                 .iter_mut()
@@ -160,7 +169,7 @@ pub fn match_port(
             out.push(f);
         }
     }
-    out
+    Ok(out)
 }
 
 /// kev, and the EPSS of the id with the highest score, over `cves`. `None` when a lookup
@@ -550,6 +559,20 @@ mod tests {
         let before = f.clone();
         assert!(!refresh_from_store(&mut f, &store));
         assert_eq!(f, before);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn try_match_port_fails_when_the_store_fails() {
+        let path = std::env::temp_dir().join(format!("netsec-convert-m-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let store = CveStore::open(&path).unwrap();
+        let p = port(&["cpe:/a:apache:http_server:2.4.49"], None, None);
+        assert!(try_match_port(&store, &host(), &p, &file(Tool::Nmap)).is_ok());
+        let raw = rusqlite::Connection::open(&path).unwrap();
+        raw.execute("DROP TABLE cve", []).unwrap();
+        assert!(try_match_port(&store, &host(), &p, &file(Tool::Nmap)).is_err());
+        assert!(match_port(&store, &host(), &p, &file(Tool::Nmap)).is_empty());
         let _ = std::fs::remove_file(&path);
     }
 

@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use netsec_proto::v1::Severity;
 
-use super::convert::{imported_finding, match_port, refresh_from_store};
+use super::convert::{imported_finding, refresh_from_store, try_match_port};
 use super::{EngagementImports, FileLabel, ImportedHost, Tool};
 use crate::checks::AssessFinding;
 use crate::cvedb::CveStore;
@@ -23,13 +23,15 @@ pub struct Outcome {
     pub updated: u32,
     pub resolved: u32,
     pub removed: u32,
+    /// CVE matching failed (a store error), so `cve.match` parts were left as they were.
+    pub match_failed: bool,
 }
 
 /// Commit of a staged import. `hosts` are already scope-filtered. For each host in the file,
 /// the tool's parts are replaced by what the file (and, for Nmap, matching) yields now.
 ///
-/// Without `store` an Nmap import matches nothing, so the tool's existing `cve.match` parts
-/// are kept as they are. Fresh findings below `min_severity` are left out; a part that is
+/// Without `store`, or when matching fails on a store error (`match_failed`), an Nmap import
+/// matches nothing, so the tool's existing `cve.match` parts are kept as they are. Fresh findings below `min_severity` are left out; a part that is
 /// not reproduced and is below `min_severity` is deleted with its finding when no other
 /// party reports it, never resolved.
 #[allow(clippy::too_many_arguments)]
@@ -44,15 +46,15 @@ pub fn apply_import(
     now_ms: i64,
 ) -> Outcome {
     let mut findings = keyed(existing);
-    let mut fresh: Vec<AssessFinding> = Vec::new();
+    let (mut fresh, matched, match_failed) = match (tool, store) {
+        (Tool::Nmap, Some(s)) => match match_hosts(s, hosts, file) {
+            Some(v) => (v, true, false),
+            None => (Vec::new(), false, true),
+        },
+        (Tool::Nmap, None) => (Vec::new(), false, false),
+        (Tool::Nessus, _) => (Vec::new(), true, false),
+    };
     for h in hosts {
-        if tool == Tool::Nmap
-            && let Some(s) = store
-        {
-            for p in &h.ports {
-                fresh.extend(match_port(s, h, p, file));
-            }
-        }
         for f in &h.findings {
             fresh.push(imported_finding(h, f, file, store));
         }
@@ -60,7 +62,6 @@ pub fn apply_import(
     fresh.retain(|f| f.severity >= min_severity);
     fill_macs(&mut fresh, &findings);
     let covered: BTreeSet<String> = hosts.iter().map(|h| h.ip.to_string()).collect();
-    let matched = tool != Tool::Nmap || store.is_some();
     let counts = replace_parts(
         &mut findings,
         tool.party(),
@@ -82,14 +83,16 @@ pub fn apply_import(
             import_only: true,
         },
     };
-    outcome(assessment, counts)
+    outcome(assessment, counts, match_failed)
 }
 
 /// Recomputes the "cve.match" parts of the stored Nmap hosts and refreshes every import part
 /// from its `cves`. Other parts are untouched.
 ///
-/// Recomputed findings carry the newest Nmap record's label. A `cve.match` part of Nmap that
-/// is no longer matched is resolved (nothing is deleted for its severity).
+/// Recomputed findings carry the newest Nmap record's label; those below that record's
+/// `min_severity` are left out. A `cve.match` part of Nmap that is no longer matched is
+/// resolved (nothing is deleted for its severity). When matching fails on a store error the
+/// `cve.match` parts are left as they were (`match_failed`).
 pub fn rematch(
     existing: &Assessment,
     imports: &EngagementImports,
@@ -103,14 +106,12 @@ pub fn rematch(
         .iter()
         .filter(|r| r.label.tool == Tool::Nmap)
         .max_by_key(|r| r.imported_ms);
-    let (added, mut updated, resolved, removed) = match newest {
+    let counts = match newest {
         Some(rec) if !hosts.is_empty() => {
-            let mut fresh: Vec<AssessFinding> = Vec::new();
-            for h in hosts {
-                for p in &h.ports {
-                    fresh.extend(match_port(store, h, p, &rec.label));
-                }
-            }
+            let Some(mut fresh) = match_hosts(store, hosts, &rec.label) else {
+                return refreshed(existing, findings, store, (0, 0, 0, 0), true);
+            };
+            fresh.retain(|f| f.severity >= rec.min_severity);
             fill_macs(&mut fresh, &findings);
             let covered: BTreeSet<String> = hosts.iter().map(|h| h.ip.to_string()).collect();
             replace_parts(
@@ -125,6 +126,18 @@ pub fn rematch(
         }
         _ => (0, 0, 0, 0),
     };
+    refreshed(existing, findings, store, counts, false)
+}
+
+/// Step two of `rematch`: every import part with CVE ids is refreshed from the store; a
+/// finding with a changed part is re-derived and counted as updated.
+fn refreshed(
+    existing: &Assessment,
+    mut findings: BTreeMap<String, StoredFinding>,
+    store: &CveStore,
+    (added, mut updated, resolved, removed): (u32, u32, u32, u32),
+    match_failed: bool,
+) -> Outcome {
     let import_parties = [Tool::Nmap.party(), Tool::Nessus.party()];
     for s in findings.values_mut() {
         let refreshed: Vec<(String, AssessFinding)> = s
@@ -147,15 +160,40 @@ pub fn rematch(
     outcome(
         with_findings(existing, findings),
         (added, updated, resolved, removed),
+        match_failed,
     )
 }
 
-/// Takes the tool's part out of every finding; a finding with no part left is deleted.
+/// CVE findings for every port of `hosts`; `None` when any lookup fails.
+fn match_hosts(
+    store: &CveStore,
+    hosts: &[ImportedHost],
+    file: &FileLabel,
+) -> Option<Vec<AssessFinding>> {
+    let mut out = Vec::new();
+    for h in hosts {
+        for p in &h.ports {
+            out.extend(try_match_port(store, h, p, file).ok()?);
+        }
+    }
+    Some(out)
+}
+
+/// Takes the tool's part out of every finding; a finding with no part left is deleted. A
+/// resolved finding (no parts) whose text came in part from the tool (its `sources` name the
+/// tool's party) is deleted too, so no finding names the tool or its files afterwards.
 pub fn remove_tool(existing: &Assessment, tool: Tool) -> Outcome {
     let party = tool.party();
     let mut findings = keyed(Some(existing));
     let (mut updated, mut removed) = (0, 0);
     findings.retain(|_, s| {
+        if s.parts.is_empty() {
+            if s.finding.sources.iter().any(|x| x == party) {
+                removed += 1;
+                return false;
+            }
+            return true;
+        }
         if s.remove_part(party).is_none() {
             return true;
         }
@@ -167,7 +205,11 @@ pub fn remove_tool(existing: &Assessment, tool: Tool) -> Outcome {
             true
         }
     });
-    outcome(with_findings(existing, findings), (0, updated, 0, removed))
+    outcome(
+        with_findings(existing, findings),
+        (0, updated, 0, removed),
+        false,
+    )
 }
 
 /// The assessment's findings by key, each normalised (a finding from before parts existed
@@ -291,6 +333,7 @@ fn with_findings(a: &Assessment, findings: BTreeMap<String, StoredFinding>) -> A
 fn outcome(
     assessment: Assessment,
     (added, updated, resolved, removed): (u32, u32, u32, u32),
+    match_failed: bool,
 ) -> Outcome {
     Outcome {
         assessment,
@@ -298,6 +341,7 @@ fn outcome(
         updated,
         resolved,
         removed,
+        match_failed,
     }
 }
 
@@ -901,5 +945,163 @@ mod tests {
         let two = nessus(Some(&prior), &h, "file2.nessus", Severity::Low, 200);
         assert_eq!(two.assessment.findings[0].state, "acknowledged");
         assert_eq!(two.updated, 1);
+    }
+
+    fn apache_range(id: &str) -> CpeRange {
+        CpeRange {
+            cve_id: id.into(),
+            vendor: "apache".into(),
+            product: "http_server".into(),
+            version_start: Some("2.4.49".into()),
+            version_end: Some("2.4.49".into()),
+            start_incl: true,
+            end_incl: true,
+        }
+    }
+
+    #[test]
+    fn a_store_error_keeps_cve_parts_open() {
+        let path = std::env::temp_dir().join(format!("netsec-apply-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut store = CveStore::open(&path).unwrap();
+        store
+            .upsert(&[row(APACHE_CVE, true)], &[apache_range(APACHE_CVE)])
+            .unwrap();
+        let h = [host(
+            5,
+            vec![apache_port()],
+            vec![item("http-vuln-x", Severity::Medium, &[])],
+        )];
+        let file = label(Tool::Nmap, "scan.xml");
+        let one = apply_import(
+            "e1",
+            None,
+            Tool::Nmap,
+            &h,
+            &file,
+            Severity::Low,
+            Some(&store),
+            100,
+        );
+        assert!(!one.match_failed);
+        assert_eq!(one.assessment.findings.len(), 2);
+        let raw = rusqlite::Connection::open(&path).unwrap();
+        raw.execute("DROP TABLE cve", []).unwrap();
+
+        let mut no_script = h.clone();
+        no_script[0].findings.clear();
+        let out = apply_import(
+            "e1",
+            Some(&one.assessment),
+            Tool::Nmap,
+            &no_script,
+            &file,
+            Severity::Low,
+            Some(&store),
+            200,
+        );
+        assert!(out.match_failed);
+        let a = &out.assessment;
+        let cve = find(a, "10.0.0.5", "cve.match");
+        assert_eq!(cve.state, "open");
+        assert!(cve.has_part("import.nmap"));
+        assert_eq!(cve.last_seen_ms, 100);
+        assert_eq!(
+            find(a, "10.0.0.5", "import.nmap/http-vuln-x").state,
+            "resolved"
+        );
+        assert_eq!(
+            (out.added, out.updated, out.resolved, out.removed),
+            (0, 0, 1, 0)
+        );
+
+        let mut imports = crate::import::EngagementImports {
+            engagement_id: "e1".into(),
+            ..Default::default()
+        };
+        imports.absorb(Tool::Nmap, &h, record(Tool::Nmap, "scan.xml", 100));
+        let re = rematch(&one.assessment, &imports, &store, 300);
+        assert!(re.match_failed);
+        assert_eq!(re.assessment.findings, one.assessment.findings);
+        assert_eq!(
+            (re.added, re.updated, re.resolved, re.removed),
+            (0, 0, 0, 0)
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn remove_tool_deletes_its_resolved_findings() {
+        let one = nessus(
+            None,
+            &[host(5, vec![], vec![item("100", Severity::High, &[])])],
+            "file1.nessus",
+            Severity::Low,
+            100,
+        );
+        let two = nessus(
+            Some(&one.assessment),
+            &[host(5, vec![], vec![])],
+            "file2.nessus",
+            Severity::Low,
+            200,
+        );
+        assert_eq!(two.assessment.findings[0].state, "resolved");
+        let mut prior = two.assessment.clone();
+        prior.findings.push(netsec_apache());
+        let out = remove_tool(&prior, Tool::Nessus);
+        let a = &out.assessment;
+        assert_eq!(a.findings.len(), 1);
+        for s in &a.findings {
+            assert!(!s.finding.sources.iter().any(|x| x.contains("nessus")));
+            assert!(!s.finding.evidence.contains(".nessus"));
+            assert!(!s.finding.evidence.contains("Nessus"));
+        }
+        assert_eq!(
+            (out.added, out.updated, out.resolved, out.removed),
+            (0, 0, 0, 1)
+        );
+    }
+
+    #[test]
+    fn rematch_keeps_the_minimum_severity() {
+        let mut low = row("CVE-2099-0001", false);
+        low.severity = Severity::Low;
+        let mut store = CveStore::open_in_memory().unwrap();
+        store
+            .upsert(
+                &[row(APACHE_CVE, true), low],
+                &[apache_range(APACHE_CVE), apache_range("CVE-2099-0001")],
+            )
+            .unwrap();
+        let h = [host(5, vec![apache_port()], vec![])];
+        let file = label(Tool::Nmap, "scan.xml");
+        let one = apply_import(
+            "e1",
+            None,
+            Tool::Nmap,
+            &h,
+            &file,
+            Severity::High,
+            Some(&store),
+            100,
+        );
+        assert_eq!(one.assessment.findings.len(), 1);
+        let mut imports = crate::import::EngagementImports {
+            engagement_id: "e1".into(),
+            ..Default::default()
+        };
+        let mut rec = record(Tool::Nmap, "scan.xml", 100);
+        rec.min_severity = Severity::High;
+        imports.absorb(Tool::Nmap, &h, rec);
+        let out = rematch(&one.assessment, &imports, &store, 200);
+        let a = &out.assessment;
+        assert_eq!(a.findings.len(), 1);
+        assert_eq!(a.findings[0].finding.cve_id.as_deref(), Some(APACHE_CVE));
+        assert_eq!(
+            (out.added, out.updated, out.resolved, out.removed),
+            (0, 1, 0, 0)
+        );
+        assert!(!out.match_failed);
     }
 }
