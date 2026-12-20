@@ -211,6 +211,32 @@ public final class Nis2Model {
         set(controlID: controlID, answer: nil)
     }
 
+    /// Fetches the report HTML for the engagement shown. The app saves it; the daemon writes no file.
+    public func report(_ completion: @escaping @MainActor (Result<String, RequestError>) -> Void) {
+        actionError = nil
+        guard let engagementID else {
+            actionError = "Choose an engagement."
+            completion(.failure(RequestError(message: "Choose an engagement.")))
+            return
+        }
+        guard let send else {
+            actionError = "Not connected to the daemon."
+            completion(.failure(RequestError(message: "Not connected to the daemon.")))
+            return
+        }
+        send({ .getNis2Report(id: $0, engagementID: engagementID) }) { [weak self] reply in
+            switch reply {
+            case .nis2Report(let r):
+                completion(.success(r.html))
+            case .error(let e):
+                self?.actionError = e.message
+                completion(.failure(RequestError(message: e.message, code: ErrorCode(rawValue: e.code))))
+            default:
+                completion(.failure(RequestError(message: "Unexpected reply from the daemon.")))
+            }
+        }
+    }
+
     private func set(controlID: String, answer: Nis2Answer?) {
         actionError = nil
         guard let engagementID else {

@@ -195,6 +195,35 @@ struct Nis2ModelTests {
                                       "low", "unans1", "unans2"])
     }
 
+    @Test func reportReturnsTheHTML() {
+        let h = Harness()
+        h.answerWith = { _ in .nis2Report(ReportReply(id: 1, html: "<html>NIS2</html>")) }
+        var got: String?
+        h.model.load("e1")
+        h.model.report { got = try? $0.get() }
+        #expect(got == "<html>NIS2</html>")
+        guard case .getNis2Report(_, let eid) = h.sent.last else { Issue.record("not a report request"); return }
+        #expect(eid == "e1")
+    }
+
+    @Test func reportErrorIsShownAndReturned() {
+        let h = Harness()
+        h.answerWith = { _ in .error(ErrorMsg(id: 1, code: "unavailable", message: "NIS2 is off.")) }
+        var failure: String?
+        h.model.load("e1")
+        h.model.report { if case .failure(let e) = $0 { failure = e.message } }
+        #expect(failure == "NIS2 is off.")
+        #expect(h.model.actionError == "NIS2 is off.")
+    }
+
+    @Test func reportNeedsAnEngagement() {
+        let h = Harness()
+        var failure: String?
+        h.model.report { if case .failure(let e) = $0 { failure = e.message } }
+        #expect(failure == "Choose an engagement.")
+        #expect(h.sent.isEmpty)
+    }
+
     @Test func statusLabels() {
         #expect(Nis2Text.statusLabel("met") == "Met")
         #expect(Nis2Text.statusLabel("partly_met") == "Partly met")

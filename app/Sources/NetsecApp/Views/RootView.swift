@@ -2,7 +2,7 @@ import NetsecKit
 import SwiftUI
 
 enum SidebarItem: String, Hashable, CaseIterable, Identifiable {
-    case flows, apps, dns, devices, assess, alerts, intel, rules, tlsi, settings
+    case flows, apps, dns, devices, assess, nis2, alerts, intel, rules, tlsi, settings
     var id: Self { self }
 
     var title: String {
@@ -12,6 +12,7 @@ enum SidebarItem: String, Hashable, CaseIterable, Identifiable {
         case .dns: "DNS"
         case .devices: "Devices"
         case .assess: "Assessment"
+        case .nis2: "NIS2"
         case .alerts: "Alerts"
         case .intel: "Threat Intel"
         case .rules: "Rules"
@@ -27,6 +28,7 @@ enum SidebarItem: String, Hashable, CaseIterable, Identifiable {
         case .dns: "globe"
         case .devices: "desktopcomputer"
         case .assess: "checklist"
+        case .nis2: "checkmark.seal"
         case .alerts: "exclamationmark.triangle"
         case .intel: "shield.lefthalf.filled"
         case .rules: "list.bullet.rectangle"
@@ -54,6 +56,7 @@ struct RootView: View {
             case .dns: DNSView()
             case .devices: DevicesView(savedNetwork: $devicesNetwork)
             case .assess: AssessView()
+            case .nis2: Nis2View()
             case .alerts: AlertsView()
             case .intel: IntelView()
             case .rules: RulesView()
@@ -105,6 +108,10 @@ struct SidebarView: View {
                     .tag(SidebarItem.devices)
                 Label(SidebarItem.assess.title, systemImage: SidebarItem.assess.symbol)
                     .tag(SidebarItem.assess)
+                if store.nis2.supported == true {
+                    Label(SidebarItem.nis2.title, systemImage: SidebarItem.nis2.symbol)
+                        .tag(SidebarItem.nis2)
+                }
                 Label(SidebarItem.alerts.title, systemImage: SidebarItem.alerts.symbol)
                     .badge(store.unacknowledgedCount)
                     .tag(SidebarItem.alerts)
