@@ -188,13 +188,21 @@ mod tests {
     #[test]
     fn gaps_sorted_by_priority_date_then_catalogue_order() {
         let mut m = BTreeMap::new();
+        // Catalogue order: a.policy, a.risk_assessment, a.management_approval, a.roles, b.process.
+        // The later date comes first in the catalogue, so only the date key can reorder them.
         m.insert(
-            "a.roles".into(),
+            "a.policy".into(),
             ans(Status::NotMet, Priority::High, Some("2027-01-01")),
         );
         m.insert(
-            "a.policy".into(),
+            "a.roles".into(),
             ans(Status::NotMet, Priority::High, Some("2026-12-31")),
+        );
+        // High without a date sorts after High with a date, even though it comes earlier in
+        // the catalogue than a.roles.
+        m.insert(
+            "a.risk_assessment".into(),
+            ans(Status::NotMet, Priority::High, None),
         );
         m.insert(
             "b.process".into(),
@@ -202,9 +210,12 @@ mod tests {
         );
         let v = build_view(&snap(), Some(&m));
         let g: Vec<&str> = v.gaps().iter().map(|c| c.control.id.as_str()).collect();
-        assert_eq!(&g[..3], ["a.policy", "a.roles", "b.process"]);
+        assert_eq!(
+            &g[..4],
+            ["a.roles", "a.policy", "a.risk_assessment", "b.process"]
+        );
         // Unanswered and not-assessed controls follow, in catalogue order.
-        assert_eq!(g[3], "a.risk_assessment");
+        assert_eq!(g[4], "a.management_approval");
         assert_eq!(g.len(), v.controls.len());
     }
 
