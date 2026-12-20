@@ -30,8 +30,9 @@ public enum AssessText {
             .map(String.init).filter { seen.insert($0).inserted }
     }
 
-    /// "BACKLOG-Assessment-<client>-<yyyy-MM-dd>.<ext>"; the client name is reduced to safe characters.
-    public static func reportFilename(client: String, date: Date, ext: String) -> String {
+    /// "BACKLOG-<kind>-<client>-<yyyy-MM-dd>.<ext>" (kind defaults to Assessment); the client name is reduced to safe characters.
+    public static func reportFilename(client: String, date: Date, ext: String,
+                                      kind: String = "Assessment") -> String {
         var slug = ""
         var lastDash = false
         for ch in client.unicodeScalars {
@@ -46,7 +47,7 @@ public enum AssessText {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
         f.dateFormat = "yyyy-MM-dd"
-        return "BACKLOG-Assessment-\(slug.prefix(60))-\(f.string(from: date)).\(ext)"
+        return "BACKLOG-\(kind)-\(slug.prefix(60))-\(f.string(from: date)).\(ext)"
     }
 
     /// Fraction of the NVD download done (0...1), when the daemon reported counts.

@@ -97,8 +97,8 @@ struct ReportWebView: NSViewRepresentable {
 struct ReportSheet: View {
     let html: String
     let client: String
-    /// Put in front of the file name, e.g. "NIS2-"; empty keeps the Assessment name.
-    var filenamePrefix = ""
+    /// The report kind in the file name: BACKLOG-<kind>-<client>-<date>.
+    var kind = "Assessment"
     @Environment(\.dismiss) private var dismiss
     @State private var message: String?
     @State private var saving = false
@@ -126,7 +126,7 @@ struct ReportSheet: View {
     }
 
     private func name(_ ext: String) -> String {
-        filenamePrefix + AssessText.reportFilename(client: client, date: Date(), ext: ext)
+        AssessText.reportFilename(client: client, date: Date(), ext: ext, kind: kind)
     }
 
     private func saveHTML() {

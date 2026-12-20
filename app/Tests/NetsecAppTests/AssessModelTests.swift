@@ -296,6 +296,13 @@ struct AssessModelTests {
         #expect(AssessText.reportFilename(client: "  ", date: d, ext: "pdf").contains("-report-"))
     }
 
+    @Test func nis2ReportFilenameUsesItsKind() {
+        let d = Date(timeIntervalSince1970: 1_765_900_000)
+        let name = AssessText.reportFilename(client: "Acme Ltd", date: d, ext: "pdf", kind: "NIS2-Readiness")
+        #expect(name.hasPrefix("BACKLOG-NIS2-Readiness-Acme-Ltd-2025-12-"))
+        #expect(!name.contains("Assessment"))
+    }
+
     @Test func parsesScopeFromFreeText() {
         #expect(AssessText.parseScope("192.168.1.0/24, 10.0.0.0/8\n192.168.1.0/24  172.16.0.0/12;") ==
                 ["192.168.1.0/24", "10.0.0.0/8", "172.16.0.0/12"])

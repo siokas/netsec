@@ -75,7 +75,7 @@ struct Nis2View: View {
                 Nis2Inspector(control: selectedControl)
                     .inspectorColumnWidth(min: 300, ideal: 360, max: 480)
             }
-            .sheet(item: $report) { r in ReportSheet(html: r.html, client: r.client, filenamePrefix: "NIS2-") }
+            .sheet(item: $report) { r in ReportSheet(html: r.html, client: r.client, kind: "NIS2-Readiness") }
             .task(id: store.client.state.isConnected) {
                 if store.client.state.isConnected, store.assess.supported == true { store.assess.refresh() }
             }
