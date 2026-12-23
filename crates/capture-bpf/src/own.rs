@@ -233,7 +233,8 @@ mod tests {
         /// What the hub gets: flows, DNS events, findings (alerts) and fingerprints.
         fn delta(&mut self) -> Delta {
             self.pipeline.poll(usize::MAX);
-            let now = Timestamp::now();
+            // Past the scan detector's window, so that a scan is reported.
+            let now = Timestamp::now().plus_secs(11);
             self.pipeline.tick(now);
             self.pipeline.take_delta(now)
         }
