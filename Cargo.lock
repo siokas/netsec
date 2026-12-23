@@ -1469,6 +1469,7 @@ dependencies = [
  "netsec-scan",
  "serde",
  "serde_json",
+ "thiserror",
 ]
 
 [[package]]
