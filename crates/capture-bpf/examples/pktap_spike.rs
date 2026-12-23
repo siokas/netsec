@@ -18,7 +18,7 @@ fn main() {
         .nth(1)
         .and_then(|s| s.parse().ok())
         .unwrap_or(30);
-    let src = PktapSource::new(Arc::new(IfaceNames::default()));
+    let src = PktapSource::new(Arc::new(IfaceNames::default()), Arc::new(|_| None));
     let mut cap = match src.open() {
         Ok(c) => c,
         Err(e) => {

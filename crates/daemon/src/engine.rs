@@ -10,7 +10,7 @@
 //!   starts capture on interfaces that come up.
 
 use crate::config::{CaptureMode, Config};
-use netsec_capture_bpf::{BpfSource, CaptureStats, PktapSource, interfaces};
+use netsec_capture_bpf::{BpfSource, CaptureStats, Mac, MacLookup, PktapSource, interfaces};
 use netsec_core::Timestamp;
 use netsec_core::flow::FlowTableConfig;
 use netsec_core::pipeline::{Delta, Pipeline};
@@ -68,6 +68,15 @@ pub struct ReplayOptions {
     pub repeat: bool,
 }
 
+/// The MAC address of one of this Mac's interfaces.
+pub fn own_mac(interface: &str) -> Option<Mac> {
+    netsec_scan::iface_mac(interface).filter(|m| *m != [0; 6])
+}
+
+fn own_mac_lookup() -> MacLookup {
+    Arc::new(own_mac)
+}
+
 fn spawn_source(
     mut src: Box<dyn PacketSource>,
     mut writer: PacketWriter,
@@ -101,7 +110,8 @@ impl Engine {
             match cfg.capture.mode {
                 CaptureMode::Bpf => proto::CaptureMode::Bpf,
                 CaptureMode::Pktap => proto::CaptureMode::Pktap,
-                CaptureMode::Auto => match PktapSource::new(names.clone()).open() {
+                CaptureMode::Auto => match PktapSource::new(names.clone(), own_mac_lookup()).open()
+                {
                     Ok(_) => proto::CaptureMode::Pktap,
                     Err(e) => {
                         tracing::warn!(error = %e, "pktap unavailable, falling back to per-interface BPF");
@@ -124,7 +134,7 @@ impl Engine {
                 threads.push(spawn_source(Box::new(src), w, stop.clone())?);
             }
             (proto::CaptureMode::Pktap, _) => {
-                let src = PktapSource::new(names.clone());
+                let src = PktapSource::new(names.clone(), own_mac_lookup());
                 registry
                     .sources
                     .lock()
@@ -263,7 +273,7 @@ fn supervise(
                             if running.contains_key(&i.name) {
                                 continue;
                             }
-                            let src = BpfSource::new(&i.name, &names);
+                            let src = BpfSource::new(&i.name, &names, own_mac_lookup());
                             if let Ok(mut s) = registry.sources.lock() {
                                 s.retain(|(n, _)| n != &i.name);
                                 s.push((i.name.clone(), src.stats()));

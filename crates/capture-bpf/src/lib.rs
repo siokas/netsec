@@ -9,11 +9,18 @@
 //! Both run on a dedicated OS thread, poll with a 100 ms timeout so they can
 //! notice `stop`, and never block on the analysis side: full pools drop and
 //! count.
+//!
+//! Both pass on this Mac's own frames only (see [`own`]).
+
+mod own;
+
+pub use own::{Mac, MacLookup};
 
 use netsec_core::Timestamp;
 use netsec_core::parse::link::parse_pktap;
 use netsec_core::pool::PacketWriter;
 use netsec_core::source::{IfaceId, IfaceNames, LinkType, PacketMeta, PacketSource, SourceError};
+use own::OwnFrames;
 use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -32,6 +39,8 @@ const READ_TIMEOUT_MS: i32 = 100;
 pub struct CaptureStats {
     pub received: AtomicU64,
     pub kernel_dropped: AtomicU64,
+    /// Other devices' frames, not passed on.
+    pub foreign_dropped: AtomicU64,
 }
 
 fn backend(e: impl std::fmt::Display) -> SourceError {
@@ -61,11 +70,13 @@ pub struct PktapSource {
     stats: Arc<CaptureStats>,
     snaplen: i32,
     buffer: i32,
+    own_macs: MacLookup,
 }
 
 impl PktapSource {
-    pub fn new(names: Arc<IfaceNames>) -> Self {
+    pub fn new(names: Arc<IfaceNames>, own_macs: MacLookup) -> Self {
         Self {
+            own_macs,
             names,
             stats: Arc::default(),
             snaplen: DEFAULT_SNAPLEN,
@@ -111,6 +122,7 @@ impl PacketSource for PktapSource {
         let mut cap = self.open()?;
         tracing::info!(snaplen = self.snaplen, "pktap capture started");
         let mut ifaces: HashMap<Vec<u8>, IfaceId> = HashMap::new();
+        let mut own = OwnFrames::new(self.own_macs.clone(), self.stats.clone());
         let mut last_stats = Instant::now();
         while !stop.load(Ordering::Relaxed) {
             match cap.next_packet() {
@@ -141,7 +153,7 @@ impl PacketSource for PktapSource {
                         origlen: p.header.len,
                         link: LinkType::Pktap,
                     };
-                    out.write(meta, p.data);
+                    own.write(out, meta, "pktap", p.data);
                 }
                 Err(pcap::Error::TimeoutExpired) => {}
                 Err(e) => return Err(backend(e)),
@@ -155,7 +167,10 @@ impl PacketSource for PktapSource {
                 }
             }
         }
-        tracing::info!("pktap capture stopped");
+        tracing::info!(
+            foreign_dropped = self.stats.foreign_dropped.load(Ordering::Relaxed),
+            "pktap capture stopped"
+        );
         Ok(())
     }
 }
@@ -166,11 +181,13 @@ pub struct BpfSource {
     device: String,
     iface: IfaceId,
     stats: Arc<CaptureStats>,
+    own_macs: MacLookup,
 }
 
 impl BpfSource {
-    pub fn new(device: &str, names: &IfaceNames) -> Self {
+    pub fn new(device: &str, names: &IfaceNames, own_macs: MacLookup) -> Self {
         Self {
+            own_macs,
             device: device.to_owned(),
             iface: names.intern(device),
             stats: Arc::default(),
@@ -202,6 +219,9 @@ impl PacketSource for BpfSource {
             SourceError::Backend(format!("{}: unsupported link type {dlt}", self.device))
         })?;
         tracing::info!(device = %self.device, dlt, "bpf capture started");
+        // No kernel filter on the MAC address: a private Wi-Fi address changes while the capture
+        // runs, and the kernel would then drop this Mac's own traffic unnoticed.
+        let mut own = OwnFrames::new(self.own_macs.clone(), self.stats.clone());
         let mut last_stats = Instant::now();
         while !stop.load(Ordering::Relaxed) {
             match cap.next_packet() {
@@ -214,7 +234,7 @@ impl PacketSource for BpfSource {
                         origlen: p.header.len,
                         link,
                     };
-                    out.write(meta, p.data);
+                    own.write(out, meta, &self.device, p.data);
                 }
                 Err(pcap::Error::TimeoutExpired) => {}
                 // The interface went away (VPN disconnected, adapter removed).
