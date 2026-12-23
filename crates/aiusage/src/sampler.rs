@@ -46,6 +46,8 @@ const MAX_HOPS: u8 = 16;
 const LEADS: u8 = 2;
 /// MACs watched per address besides its owner.
 const MAX_RIVALS: usize = 4;
+/// Segments of one ClientHello held ahead of a gap.
+const MAX_AHEAD: usize = 32;
 const SWEEP_EVERY: i64 = 10 * SECOND;
 /// More in-scope addresses than this on one MAC at once make it a router.
 const MAX_DEVICE_ADDRS: usize = 4;
@@ -62,6 +64,8 @@ pub struct Limits {
     /// Addresses remembered from DNS answers. Also bounds what is kept to withdraw connections
     /// named from DNS: this many server addresses, and this many (client, server address) pairs.
     pub dns_cache: usize,
+    /// Bytes of unfinished ClientHellos, over all connections. A hello that needs more is missed.
+    pub hello_bytes: usize,
 }
 
 impl Default for Limits {
@@ -71,6 +75,7 @@ impl Default for Limits {
             devices: 4_096,
             services_per_device: 200,
             dns_cache: 65_536,
+            hello_bytes: 64 * 1024 * 1024,
         }
     }
 }
@@ -278,6 +283,14 @@ impl Conn {
         }
     }
 
+    /// Bytes held of an undecided ClientHello.
+    fn hello_held(&self) -> usize {
+        match &self.phase {
+            Phase::Hello(buf) => buf.held(),
+            _ => 0,
+        }
+    }
+
     fn expired(&self, now: i64) -> bool {
         let keep = match self.phase {
             Phase::Matched(_) if !self.closed => MATCHED_IDLE,
@@ -298,6 +311,14 @@ struct HelloBuf {
 }
 
 impl HelloBuf {
+    fn held(&self) -> usize {
+        self.data.len() + self.ahead_bytes()
+    }
+
+    fn ahead_bytes(&self) -> usize {
+        self.ahead.values().map(Vec::len).sum()
+    }
+
     fn push(&mut self, seq: u32, mut payload: &[u8]) {
         let base = *self.base.get_or_insert(seq);
         let off = seq.wrapping_sub(base).cast_signed();
@@ -314,8 +335,8 @@ impl HelloBuf {
             return;
         }
         if off > self.data.len() {
-            let held: usize = self.ahead.values().map(Vec::len).sum();
-            if held + payload.len() <= MAX_HELLO_STREAM {
+            let room = self.ahead.len() < MAX_AHEAD || self.ahead.contains_key(&off);
+            if room && self.ahead_bytes() + payload.len() <= MAX_HELLO_STREAM {
                 let slot = self.ahead.entry(off).or_default();
                 if slot.len() < payload.len() {
                     *slot = payload.to_vec();
@@ -574,6 +595,8 @@ pub struct Sampler {
     /// Lookups just counted, by client address, port and transaction id.
     recent_lookups: HashMap<(IpAddr, u16, u16), i64>,
     conns: HashMap<ConnKey, Conn>,
+    /// [`Conn::hello_held`] summed over `conns`.
+    hello_held: usize,
     /// Connections refused at the limit, with their last packet, so each is counted once.
     refused: HashMap<ConnKey, i64>,
     addrs: AddrCache,
@@ -609,6 +632,7 @@ impl Sampler {
             dns_named: HashMap::new(),
             recent_lookups: HashMap::new(),
             conns: HashMap::new(),
+            hello_held: 0,
             refused: HashMap::new(),
             next_sweep: 0,
         }
@@ -1169,6 +1193,7 @@ impl Sampler {
         let syn = seg.up && seg.flags.has(TcpFlags::SYN) && !seg.flags.has(TcpFlags::ACK);
         let mut conn = self.conns.remove(&key);
         if let Some(c) = &mut conn {
+            self.hello_held -= c.hello_held();
             let reused = syn && c.client_seen && c.syn != Some(seg.seq);
             if reused || c.expired(seg.now) {
                 self.finish(&key, c);
@@ -1212,6 +1237,7 @@ impl Sampler {
         } else {
             self.name(&key, &mut c, syn, seg);
         }
+        self.hello_held += c.hello_held();
         self.conns.insert(key, c);
     }
 
@@ -1252,6 +1278,11 @@ impl Sampler {
             if seg.up && !seg.payload.is_empty() {
                 buf.push(start, seg.payload);
                 hello = buf.read();
+                if matches!(hello, Hello::NeedMore)
+                    && self.hello_held + buf.held() > self.cfg.limits.hello_bytes
+                {
+                    hello = Hello::Missed;
+                }
             }
             match hello {
                 Hello::Name(sni) => {
@@ -1362,6 +1393,7 @@ impl Sampler {
     fn sweep(&mut self, now: i64) {
         let expired: Vec<(ConnKey, Conn)> = self.conns.extract_if(|_, c| c.expired(now)).collect();
         for (key, mut c) in expired {
+            self.hello_held -= c.hello_held();
             self.finish(&key, &mut c);
         }
         self.refused.retain(|_, last| now - *last <= IDLE);
@@ -2082,6 +2114,80 @@ mod tests {
         r.tls(DEV, IP, 50002, SRV, "chat.test");
         assert_eq!(r.s.totals().over_limit, 1);
         assert_eq!(r.row().connections, 2);
+    }
+
+    #[test]
+    fn held_client_hello_bytes_are_bounded() {
+        let limits = Limits {
+            hello_bytes: 100,
+            ..Limits::default()
+        };
+        let mut r = Rig::with(limits, vec![]);
+        let h = hello("chat.test");
+        let (a, b) = h.split_at(60);
+        assert!(b.len() < 60);
+        let part = |r: &mut Rig, port, seq, data: &[u8]| {
+            r.feed(v4(DEV, IP, SRV, tcp(port, 443, seq, ACK, data)));
+        };
+        part(&mut r, 50001, 100, a);
+        assert_eq!(r.s.hello_held, 60);
+        // No room for a second one, so its name is missed.
+        part(&mut r, 50002, 100, a);
+        assert_eq!(r.s.hello_held, 60);
+        part(&mut r, 50002, 160, b);
+        assert!(r.s.rows().is_empty());
+        // A hello in one packet is decided at once and needs no room.
+        part(&mut r, 50003, 100, &h);
+        assert_eq!(r.row().connections, 1);
+        part(&mut r, 50001, 160, b);
+        assert_eq!(r.row().connections, 2);
+        // Decided: there is room again.
+        assert_eq!(r.s.hello_held, 0);
+        part(&mut r, 50004, 100, a);
+        part(&mut r, 50004, 160, b);
+        assert_eq!(r.row().connections, 3);
+        assert_eq!(r.s.hello_held, 0);
+    }
+
+    #[test]
+    fn held_client_hello_bytes_are_released_with_the_connection() {
+        let h = hello("chat.test");
+        let part = |r: &mut Rig, port, seq| {
+            r.feed(v4(DEV, IP, SRV, tcp(port, 443, seq, ACK, &h[..60])));
+        };
+        let mut r = Rig::new();
+        part(&mut r, 50001, 100);
+        // Ahead of a gap.
+        r.feed(v4(DEV, IP, SRV, tcp(50002, 443, 99, SYN, b"")));
+        part(&mut r, 50002, 200);
+        assert_eq!(r.s.hello_held, 120);
+        // The port is used again.
+        r.feed(v4(DEV, IP, SRV, tcp(50001, 443, 7000, SYN, b"")));
+        assert_eq!(r.s.hello_held, 60);
+        // Forgotten after a silence, by the next packet of the connection or by the sweep.
+        part(&mut r, 50001, 7001);
+        r.wait_s(75);
+        r.s.next_sweep = i64::MAX;
+        part(&mut r, 50001, 7061);
+        assert_eq!(r.s.hello_held, 120);
+        r.s.next_sweep = 0;
+        r.wait_s(75);
+        r.feed(v4(DEV, IP, RESOLVER, udp(5000, 53, b"q")));
+        assert_eq!((r.s.conns.len(), r.s.hello_held), (0, 0));
+    }
+
+    #[test]
+    fn segments_ahead_of_a_gap_are_capped() {
+        let mut buf = HelloBuf::default();
+        buf.push(0, b"x");
+        for n in 0..100 {
+            buf.push(10 + 2 * n, b"y");
+        }
+        assert_eq!(buf.ahead.len(), 32);
+        assert_eq!(buf.held(), 33);
+        // A longer copy of one that is held still replaces it.
+        buf.push(10, b"yy");
+        assert_eq!((buf.ahead.len(), buf.held()), (32, 34));
     }
 
     #[test]
