@@ -202,6 +202,12 @@ struct AiUsageModelTests {
         // Rows left out could change the order.
         let some = sample("s", rows: rows, total: 4)
         #expect(AiUsageModel.deviceTitle(groups[0], in: some) == "pc (10.0.0.9)")
+        // While a sample runs the order can change at every reload.
+        let running = sample("s", rows: rows, state: "running")
+        #expect(AiUsageModel.deviceTitle(groups[0], in: running) == "pc (10.0.0.9)")
+        #expect(AiUsageModel.numbersNotice(running) == "Device numbers are shown when the sample has ended.")
+        #expect(AiUsageModel.numbersNotice(some) == "Device numbers are shown only when all rows are loaded.")
+        #expect(AiUsageModel.numbersNotice(all) == nil)
     }
 
     @Test func anEmptySampleIsNotACleanResult() {
@@ -209,6 +215,10 @@ struct AiUsageModelTests {
         #expect(AiUsageModel.emptyText(s).description == "No traffic from devices in scope was captured, so this sample says nothing about AI use. Check the mirror port.")
         s.state = "running"
         #expect(AiUsageModel.emptyText(s).title == "No Traffic Captured")
+        // Devices were seen, for example through DNS, but no connection on port 443.
+        s.totals.devices = 2
+        #expect(AiUsageModel.emptyText(s).title == "No Connections Captured")
+        #expect(AiUsageModel.emptyText(s).description == "No connections from devices in scope to public addresses on port 443 were captured, so this sample says nothing about AI use.")
         s.totals.connectionsSeen = 1
         #expect(AiUsageModel.emptyText(s).title == "No AI Service Use So Far")
         #expect(AiUsageModel.emptyText(s).description == "No device used a known AI service so far.")

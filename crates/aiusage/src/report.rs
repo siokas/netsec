@@ -90,7 +90,13 @@ fn bytes(n: u64) -> String {
 /// must not read as a clean result.
 fn nothing_seen(o: &mut String, sample: &SampleRecord, no_use: &str) {
     if sample.totals.connections_seen == 0 {
-        o.push_str("<p class=\"empty\">No traffic from devices in scope was captured, so this sample says nothing about AI use. Check the mirror port.</p>");
+        // Devices can be seen without a connection, for example through DNS alone: then some
+        // traffic did arrive, and the mirror is not the likely cause.
+        o.push_str(if sample.totals.devices == 0 {
+            "<p class=\"empty\">No traffic from devices in scope was captured, so this sample says nothing about AI use. Check the mirror port.</p>"
+        } else {
+            "<p class=\"empty\">No connections from devices in scope to public addresses on port 443 were captured, so this sample says nothing about AI use.</p>"
+        });
         return;
     }
     let so_far = if sample.state == SampleState::Running {
@@ -662,6 +668,17 @@ mod tests {
             assert_eq!(h.matches(NO_TRAFFIC).count(), 2);
             assert!(!h.contains(NO_USE) && !h.contains(NO_DEVICE));
         }
+        // Devices were seen, for example through DNS, but no connection on port 443.
+        const NO_CONNECTIONS: &str = "No connections from devices in scope to public addresses on port 443 were captured, so this sample says nothing about AI use.";
+        let mut s = sample(vec![]);
+        s.totals = Totals {
+            devices: 2,
+            ..Totals::default()
+        };
+        let h = render(&s, false);
+        assert_eq!(h.matches(NO_CONNECTIONS).count(), 2);
+        assert!(!h.contains(NO_TRAFFIC) && !h.contains("Check the mirror port"));
+        assert!(!h.contains(NO_USE) && !h.contains(NO_DEVICE));
         let mut s = sample(vec![]);
         let h = render(&s, false);
         assert!(!h.contains(NO_TRAFFIC));

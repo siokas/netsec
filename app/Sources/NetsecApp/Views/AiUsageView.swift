@@ -398,8 +398,12 @@ private struct AiSampleDetail: View {
                         .font(.callout)
                 }
                 if let notice = AiUsageModel.rowsNotice(sample) {
-                    Label("Rows: \(notice). Device and service figures cover only the rows shown. Device numbers are shown only when all rows are loaded.",
+                    Label("Rows: \(notice). Device and service figures cover only the rows shown.",
                           systemImage: "info.circle")
+                        .font(.callout)
+                }
+                if let notice = AiUsageModel.numbersNotice(sample), !sample.rows.isEmpty {
+                    Label(notice, systemImage: "info.circle")
                         .font(.callout)
                 }
             }

@@ -279,19 +279,31 @@ public final class AiUsageModel {
         }
     }
 
-    /// "Device 2: reception-pc (10.0.0.5)". Without the number when rows were left out, as the
-    /// report's order can then differ.
+    /// "Device 2: reception-pc (10.0.0.5)". Without the number while the sample runs or when
+    /// rows were left out, as the report's order can then differ.
     public nonisolated static func deviceTitle(_ group: AiDeviceGroup, in sample: AiSample) -> String {
         let name = group.name.map { "\($0) (\(group.ip))" } ?? group.ip
-        return rowsNotice(sample) == nil ? "Device \(group.number): \(name)" : name
+        return numbersNotice(sample) == nil ? "Device \(group.number): \(name)" : name
+    }
+
+    /// Why the devices carry no numbers; nil when they do. A number that could differ from the
+    /// report's would point at the wrong device.
+    public nonisolated static func numbersNotice(_ sample: AiSample) -> String? {
+        if sample.state == "running" { return "Device numbers are shown when the sample has ended." }
+        if rowsNotice(sample) != nil { return "Device numbers are shown only when all rows are loaded." }
+        return nil
     }
 
     /// What to say in place of an empty table, as in the report. Without any traffic the sample
     /// shows nothing, so it must not read as a clean result.
     public nonisolated static func emptyText(_ sample: AiSample) -> (title: String, description: String) {
         if sample.totals.connectionsSeen == 0 {
-            return ("No Traffic Captured",
-                    "No traffic from devices in scope was captured, so this sample says nothing about AI use. Check the mirror port.")
+            // Devices can be seen without a connection, for example through DNS alone.
+            return sample.totals.devices == 0
+                ? ("No Traffic Captured",
+                   "No traffic from devices in scope was captured, so this sample says nothing about AI use. Check the mirror port.")
+                : ("No Connections Captured",
+                   "No connections from devices in scope to public addresses on port 443 were captured, so this sample says nothing about AI use.")
         }
         return sample.state == "running"
             ? ("No AI Service Use So Far", "No device used a known AI service so far.")
