@@ -469,3 +469,27 @@ Goal: help BACKLOG run NIS2 readiness work for clients. netsec collects technica
 - Legal review of the catalogue wording against Directive (EU) 2022/2555, Implementing Regulation (EU) 2024/2690 where it applies, and the Greek transposition law and the national authority's guidance. Which client types to target first.
 - Whether CLIENTLOG or another BACKLOG product should hold the gap register and follow-up instead of netsec.
 - How catalogue updates ship (today the catalogue is compiled into the daemon).
+
+## 16. Phase 8 as built (2026-12-23): AI usage sample
+
+The design is in `docs/superpowers/specs/2026-12-23-ai-usage-sample-design.md`.
+
+Goal: help BACKLOG show a client which AI services the devices on its network use, as a starting point for an AI-use policy and follow-up work. It is a timed sample from a switch mirror port, not complete monitoring, and it records no content. The user guide, with the counting rules, limits and a hardware check, is the "AI usage sample" section of the README.
+
+- **Crate** (`crates/aiusage`). The service catalogue (`ai-services.json`, version 2026.1, status `draft`, 21 services, each with the vendor page its domains come from), the packet counter (no I/O, time taken from the packets), the store and the report.
+- **Actor** (`netsecd`). One sample at a time, on its own promiscuous libpcap capture with the filter `udp port 53 or tcp port 53 or tcp port 443 or udp port 443`, untagged or single-tagged. A sample needs an engagement that is active, inside its dates and lists `traffic_sample` in `intrusive`; it lasts 900 to 86,400 seconds and never past the engagement's end. Progress is saved and the engagement checked again every 60 seconds.
+- **Isolation.** The actor has no handle to the flow table, rules, pf, alerts, threat intel or process attribution, and only reads device names from the inventory. Because promiscuous mode belongs to the interface, the live capture now always drops Ethernet frames that are neither to nor from this Mac, except broadcast and multicast. This changes live monitoring for everyone: bridged virtual machines with their own adapter address no longer show, and on a mirror port the scan detector no longer sees other hosts' unicast scans (section 9).
+- **Counting.** Per device (MAC) and service: connections on port 443, DNS lookups, bytes of IP packets up and down, first and last seen. Connections are named by SNI, or by DNS answers when the address served only that service. A MAC with more than 4 in-scope addresses at once is a router, listed by address. Of other traffic only run totals are kept.
+- **Storage.** `ai-usage.json` (root, 0600, atomic): at most 20 samples per engagement and the approved services. A damaged file is refused and never overwritten.
+- **Report.** BACKLOG-branded HTML, devices numbered unless the consultant chooses to show names. Engagement fields are printed as entered.
+- **Protocol.** Still protocol 1: every change is an addition (capability `ai_usage`; seven requests). See `docs/PROTOCOL.md`.
+- **App.** The AI Usage page under Protect: engagement picker, start sheet, running sample, samples by device or service, approval inspector and Export AI Usage Report… (`BACKLOG-AI-Usage-<client>-<date>.html` or `.pdf`).
+- **Configuration and install.** `[ai_usage]` holds `enabled`, `path` and `max_duration_s`. `make uninstall`, `make verify-removed` and `make status` cover `ai-usage.json`.
+- **Not built.** Content inspection (no payloads, URLs or prompts); live monitoring of other devices; blocking or alerting from a sample; Windows agents; log import; NIS2 linking; multi-day samples.
+- **Known limits.** The catalogue is a draft and some services are undercounted (Cursor lists one host). Encrypted DNS, VPNs, Private Relay, Encrypted ClientHello and unseen QUIC lookups hide use. Routers and firewalls seen on both sides of a mirror can in some cases be credited with a device's use. The report is English only. The live open of the adapter, the interface list, the address lookup and whether pktap receives mirrored frames have not been verified on real mirror-port hardware.
+
+**Open questions.**
+- Who reviews the service catalogue before it leaves draft, and how it is kept up to date and shipped (today it is compiled into the daemon).
+- The wording of the client's written consent and of the information to staff. Both are the client's and BACKLOG's to arrange; netsec supplies no text.
+- How the sample pairs with the Microsoft 365 tools in the BACKLOG service, which cover company-wide use for clients that license them.
+

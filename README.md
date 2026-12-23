@@ -4,7 +4,7 @@ A network security monitor for your own Mac. A Rust daemon running as root captu
 
 It needs no paid Apple Developer account: no Network Extension, no Endpoint Security, no special entitlements. Everything is signed ad hoc (`codesign -s -`).
 
-**Status: Phase 7, Phase 6 and Phase 5 are built.**
+**Status: Phases 1 to 8 are built.**
 - Phase 1: live flows with process attribution, TLS SNI/ALPN, DNS-based names, and per-app traffic.
 - Phase 2: alerts, network scan detection, JA4 TLS fingerprints, rules that alert on or block traffic, and blocking through a pf anchor.
 - Phase 3: Devices. On demand, it finds the devices on your private Wi-Fi or Ethernet network, scans their ports and inspects the services it finds, read-only. It remembers devices and alerts on changes.
@@ -17,6 +17,8 @@ It needs no paid Apple Developer account: no Network Extension, no Endpoint Secu
 - Imported results (part of Assessment): you can import an Nmap XML file or a Nessus `.nessus` file into an engagement. The hosts inside its scope and their findings are stored, matched against the CVE database where that applies, and shown and reported with netsec's own findings, marked with their source. See [Imported results](#imported-results).
 
 - Phase 7: NIS2 readiness. For each engagement it records where the client stands against the ten measures of Article 21(2) of the NIS2 Directive. Eight technical controls are filled in from results netsec already holds, the other 36 are answered by the consultant, and a BACKLOG-branded readiness report lists the gaps. It does not make a client compliant and certifies nothing. See [NIS2 readiness](#nis2-readiness).
+
+- Phase 8: AI usage sample. For an engagement that allows it, a timed capture on a switch mirror port counts which devices used which AI services (connections, DNS lookups, bytes), with the client's approvals and a BACKLOG-branded report. It is a sample, not complete monitoring, and it records no content. See [AI usage sample](#ai-usage-sample).
 
 Threat intel: on request, it downloads public abuse.ch lists (Feodo Tracker, and with your own Auth-Key URLhaus and ThreatFox) and alerts when this Mac connects to or looks up a listed address or host. See [Threat intelligence](#threat-intelligence).
 - Passive fingerprinting. It adds the maker, operating system evidence and names to devices a scan has found, from traffic it already hears, without sending anything. See [Passive fingerprinting](#passive-fingerprinting).
@@ -38,7 +40,7 @@ The design and the phase history are in [docs/PROPOSAL.md](docs/PROPOSAL.md).
                                   enforce thread ──► pf anchor com.apple/netsec
 ```
 
-- **Capture.** On macOS, Apple's `pktap` pseudo-interface sees every interface, including `lo0`, `utun*` and interfaces that appear later, and tags each packet with the process that owns the socket. If pktap cannot be opened, the daemon falls back to one BPF capture per active interface and finds processes with libproc.
+- **Capture.** On macOS, Apple's `pktap` pseudo-interface sees every interface, including `lo0`, `utun*` and interfaces that appear later, and tags each packet with the process that owns the socket. If pktap cannot be opened, the daemon falls back to one BPF capture per active interface and finds processes with libproc. Either way, the live capture drops Ethernet frames that are neither to nor from this Mac's own adapter address, except broadcast and multicast, so other devices' traffic stays out of flows, alerts and rules (see [AI usage sample](#ai-usage-sample)).
 - **Analysis.** The analysis thread does no allocation per packet. It tracks flows by 5-tuple. TLS ClientHello/ServerHello are reassembled within a bounded buffer to read SNI, ALPN and version. DNS answers name the remote addresses.
 - **Attribution.** Each flow gets a pid, an executable path, the enclosing `.app` bundle and the code signature (valid, ad hoc, unsigned or invalid; team ID; signing ID; platform binary).
 - **Scan detection.** For each source address, the daemon counts what it probes within a time window: ports on one host, hosts, ARP targets and ping targets. Only probe-like packets count: TCP without ACK (SYN, FIN, NULL, Xmas), the first packet of a UDP flow the remote side started, ICMP echo requests and ARP requests. A window over a threshold raises one alert per source and scan type. If the scan keeps going, that same alert is updated instead of repeated. Thresholds and an allowlist (for example your router) are in the `[scan]` section of the configuration.
@@ -62,11 +64,12 @@ The design and the phase history are in [docs/PROPOSAL.md](docs/PROPOSAL.md).
 | `crates/scan` | `netsec-scan`: the Devices scanner (target checks, ARP discovery, TCP connect scan, read-only service probes, risk checks, OS guess) |
 | `crates/fingerprint` | `netsec-fingerprint`: passive device fingerprinting (the bundled IEEE MAC address table and its importer, p0f-style TCP signatures, DHCP, LLDP, CDP and SSDP readers, the in-memory evidence store). No I/O |
 | `crates/assess` | `netsec-assess`: the Assessment engine (SQLite CVE store with NVD, CISA KEV and EPSS updates, product recognition with bundled Rapid7 Recog fingerprints, version matching, the check plugins `cve.match`, `cred.exposure`, `verify.*` and `nuclei.http` (with a bundled safe subset of the Nuclei templates), the engagement gate, the audit log, the HTML report, and the import of Nmap and Nessus results: stored hosts, staging, conversion to findings, merge) |
+| `crates/aiusage` | `netsec-aiusage`: the AI service catalogue (data), the packet counter for mirrored traffic, the `ai-usage.json` store and the HTML report. The counter does no I/O |
 | `crates/intel` | `netsec-intel`: the abuse.ch list parsers (Feodo Tracker, URLhaus, ThreatFox), a single-file ZIP reader, the local list store, the exact-match matcher and the update job. No FFI |
 | `crates/tlsi` | `netsec-tlsi`: the local CA and leaf certificates, the CONNECT proxy (tunnel or intercept), the HTTP/1.1 exchange parser, body previews and the bounded in-memory exchange store. No FFI |
 | `crates/dns` | `netsec-dns`: the forwarder (UDP and TCP on loopback, limits, decision trait) and `sysdns`, the configd session that adds and removes the DNS override |
 | `crates/enforce-pf` | `VerdictSink` over the pf anchor `com.apple/netsec`, with the reference-counted pf enable |
-| `crates/daemon` | `netsecd`: config, logging, threads, hub, rules, alerts, enforcement thread, Devices actor and inventory, DNS actor, TLS inspection actor, Assessment actor, threat-intel actor, IPC server |
+| `crates/daemon` | `netsecd`: config, logging, threads, hub, rules, alerts, enforcement thread, Devices actor and inventory, DNS actor, TLS inspection actor, Assessment actor, AI usage actor, threat-intel actor, IPC server |
 | `app/` | SwiftUI app (SwiftPM). `NetsecKit` holds the protocol and client code; `NetsecApp` holds the UI |
 | `packaging/` | LaunchDaemon plist template, example config |
 | `scripts/` | app bundling, fixture capture, `update-recog.sh`, `update-oui.sh` |
@@ -401,6 +404,82 @@ For the three vulnerability and credential rules, a clean result is met when the
 
 **Removal.** `make uninstall` removes `nis2.json` with the configuration directory, `make verify-removed` checks it by name, and `make status` says whether answers exist.
 
+### AI usage sample
+
+The AI Usage page (sidebar, under Protect) answers one question a client asks: which devices on their network use which AI services, how often, and how much they send to them. It is a **sample**: the consultant connects the Mac to a mirror port on the client's switch, runs a capture for a set time and exports a report. It is **not complete monitoring**: it sees only what the mirror port carries during that time, and its counts are a lower bound. No payloads, URLs or prompts are read or stored, TLS inspection is not used, and netsec blocks nothing and raises no alerts from the sample.
+
+**Before you start.** Only start a sample the client has agreed to in writing and has told its staff about. Arranging that consent and the information to staff is the client's and BACKLOG's responsibility; netsec records who authorised the engagement, but it cannot check that consent was obtained.
+
+**Set up the mirror port.** On the client's managed switch, set up a mirror (SPAN) session that copies both directions of the ports or VLAN you want to sample to a spare port, and plug a wired adapter of the Mac into that port. The setting differs between switch makers, and netsec does not configure switches. If you mirror the link to the router or firewall, mirror only its inside (LAN-facing) port. A mirror of both sides, or of the outside, can credit use to the router or firewall instead of the device, and if the outside copy always arrives before the device's own packet it does not correct itself. Behind NAT every device looks like one. Many switches carry no normal traffic on a mirror destination port, so use a separate adapter if the Mac needs a network connection at the same time.
+
+**Run a sample.**
+1. On the Assessment page, create or pick an engagement. Its scope must hold the client's private IPv4 ranges, and you turn on **AI usage sample** (the `traffic_sample` permission). The engagement must be active and inside its dates.
+2. On the AI Usage page, choose the engagement and press **Start Sample…**. Pick the interface (wired ones come first; an adapter on a mirror port often has no address, which is normal) and the duration: 15 minutes, 1, 4, 8 or 24 hours. A sample never runs past the end of the engagement.
+3. Watch the elapsed time, devices, matched connections and dropped packets, or press **Stop…**.
+
+One sample runs at a time, and an engagement keeps at most 20; only **Delete Sample…** makes room, and a running sample has to be stopped first. The adapter is in promiscuous mode for the duration. A sample is refused if the MAC address of the chosen interface cannot be read, in replay mode, and when assessment is off.
+
+**How a sample ends.** Progress is saved every 60 seconds, and the engagement is checked again at the same time.
+
+| State | When |
+|---|---|
+| Completed | The chosen time is up, or the engagement's end is reached |
+| Stopped | You press Stop, or the engagement no longer allows the sample: it was closed, the permission was removed, its dates or scope no longer cover it, or it could not be read for over a minute |
+| Interrupted | The capture failed (for example the adapter or cable was removed), the Mac slept or its clock was changed, or the daemon stopped or restarted |
+
+The counts up to that point are kept. After a crash or power loss they are the ones of the last save. A stopped or interrupted sample cannot be resumed. The capture also ends by itself at the planned time if the rest of the daemon does not stop it.
+
+**What is counted.** The sample captures only `udp port 53 or tcp port 53 or tcp port 443 or udp port 443`, untagged or with one 802.1Q VLAN tag (frames with two tags, QinQ, are not counted). Only devices with an IPv4 address inside the engagement scope are counted, and this Mac is not. Per device and service it keeps:
+
+- **Connections** from the device to a public address on port 443, matched to a service by the server name in the TLS ClientHello, or by DNS answers seen during the sample (this covers QUIC and connections whose ClientHello was missed). A single outbound UDP packet with no reply counts as a connection.
+- **Lookups**: DNS answers for A and AAAA records of an AI service. A lookup is counted for the device that received the answer, so an internal DNS server shows lookups it made for other devices. A device that only looked a name up still appears.
+- **Uploaded and downloaded** bytes: whole IP packet sizes, protocol headers included. A mirror that delivers packets twice doubles them. High upload volume is a signal to look into, not proof of what was sent.
+- **First and last seen.**
+
+Reading the numbers:
+
+- A connection named only from DNS is not counted if the address also answered for another name. It can be withdrawn after it was counted, when the address later proves shared, so **the numbers of a running sample can go down**.
+- DNS over TCP is read only when a message fits in one packet. Encrypted DNS (DoH and DoT) is not read at all.
+- A quiet matched connection is followed for 10 minutes; one that closed, or was never matched, for 60 seconds. Traffic after that counts as a new connection if it can be named again.
+- IPv6 is counted only for a device whose adapter (MAC) address is already known from its IPv4 traffic. IPv6 connections from an unknown adapter are not counted for a device, including QUIC; those named by a ClientHello appear only in the total "AI connections over IPv6 that could not be tied to a device".
+- The other run totals are: devices seen, connections seen (to public addresses on port 443) and matched, connections and lookups not counted because a limit was reached, connections not counted because the address is shared, and packets lost by the capture. They are the only record that other traffic existed; no names or addresses of non-AI traffic are stored or logged.
+
+**How devices are identified.** A device is a MAC address seen with an in-scope IPv4 address; it stays one device if its address changes. It is shown by its name from the Devices inventory, if a scan has one, else by its latest address (the sample only reads the inventory). A MAC with more than 4 in-scope addresses at once is treated as a router: each address behind it is listed as its own device, without a name, IPv6 cannot be tied to them, and the page and report say that devices are identified by address only. In rare cases a device's use can be credited to a router or firewall that the mirror sees on both sides: after retransmissions, briefly, until the device's next normal connection; or, for a firewall or proxy that keeps the TTL and whose copy came first, until two matched packets or 60 seconds of silence. If DHCP hands an address to another device during a sample, the earlier device's counts for that address can move to the new one.
+
+**The service list.** It is data shipped with netsec ([`ai-services.json`](crates/aiusage/src/ai-services.json)), version 2026.1, **draft**: 21 services of OpenAI, Anthropic, Google, Microsoft, Mistral, DeepSeek, Perplexity, xAI, GitHub, Cursor and Hugging Face, each with its kind (chat, API, coding, other) and the vendor page its domains come from. It covers these services only, and AI features inside other products may not be told apart. Cursor is undercounted, because only one of its hosts is listed.
+
+**Approvals.** Select a row and record the client's answer in the inspector: **Approved**, **Not approved** or **Not set** (the default). The answer belongs to the engagement, so it applies to all its samples. Not approved services come first in the report and in the by-service table.
+
+**In the app.** The selected sample is shown by device or by service. The tables show at most 2,000 of its rows and then say "showing N of M"; the sample's totals and the exported report cover all of it, but the report has its own caps.
+
+**The report.** **Export AI Usage Report…** asks whether to **Show device names** (off by default), shows the report and saves it as `BACKLOG-AI-Usage-<client>-<date>.html` or `.pdf`. It is in English and says that it is a sample, not complete monitoring, and that no content was recorded. It holds the authoriser, note and scope of the engagement, the period, state and interface of the sample, the catalogue version and draft status, the totals, a summary by service, a table per device (heaviest uploader first) and the limits. With names off, devices appear as "Device 1", "Device 2" and so on. **The engagement's own fields (client name, scope, authoriser, note) are printed as entered**, so a scope of one address, or a note naming a machine, identifies a device. To fit in 1 MiB the report holds at most 200 device tables of 50 services each, and says how many it left out. The protocol is in [docs/PROTOCOL.md](docs/PROTOCOL.md#ai-usage-still-protocol-1).
+
+**Limits.** 100,000 open connections; 4,096 devices; 200 services per device; 65,536 addresses remembered from DNS answers (the oldest are dropped first). What does not fit is counted in the "limit was reached" total where it is a connection or lookup.
+
+**What is not seen.** Encrypted DNS, iCloud Private Relay, VPNs, Encrypted ClientHello and QUIC whose DNS lookup was not seen all hide names, so those connections are missed. Traffic that does not cross the mirrored ports is not seen.
+
+**Effect on live monitoring.** This applies always, not only during a sample: the live monitor drops Ethernet frames that are neither to nor from this Mac's own adapter address, except broadcast and multicast. Promiscuous mode belongs to the interface, so without this the live monitor could take mirrored frames for this Mac's own traffic. As a result:
+
+- Traffic of bridged virtual machines that have their own adapter address no longer shows in the live view.
+- Other devices' broadcast and multicast on a mirror still reaches the live monitor.
+- If this Mac's address changes (private Wi-Fi address) while other devices' frames arrive, up to about a second of its own traffic can be missed.
+- On a very busy mirror the live capture's buffer can overflow and lose some of this Mac's own packets (counted as kernel drops).
+
+**Check it on a real mirror port.** This is **not yet verified on hardware**: opening the adapter for a sample, the interface list, reading the adapter's address, and whether the default (pktap) capture receives mirrored frames at all. Before the first client use, on a switch you control:
+
+1. Set up the mirror, connect the adapter and open **Start Sample…**. Check that the adapter is listed as wired.
+2. Start a 15-minute sample on an engagement whose scope holds a test device's address. On that device, not on the Mac, open an AI service on the list, for example `chatgpt.com`.
+3. Check that the device appears with that service, that this Mac does not, and that dropped packets stay at or near zero.
+4. While the sample runs, look at Flows: the test device's connections must not be there, and this Mac's own traffic must still be.
+5. Do steps 2 to 4 in both capture modes: set `mode = "pktap"`, then `mode = "bpf"`, under `[capture]` in `/usr/local/etc/netsec/netsecd.toml`, restarting the daemon each time (`sudo launchctl kickstart -k system/com.netsec.daemon`). Put it back to `"auto"` afterwards.
+6. In pktap mode, the log line `pktap capture stopped`, written when the daemon stops, carries `foreign_dropped`. A count well above zero means pktap did receive other devices' frames (and dropped them). BPF mode does not log this count.
+
+**Where it is stored.** `/usr/local/etc/netsec/ai-usage.json` (root, 0600, written atomically) holds the samples, their counts, **device names and addresses**, and the approvals, per engagement. A damaged file is refused, with a message saying so, and never overwritten; move it aside to start again. Log lines carry ids, the interface, states and totals, never an address or name seen in traffic.
+
+**Configuration.** In `[ai_usage]` of `netsecd.toml`: `enabled` (default `true`), `path` (default `/usr/local/etc/netsec/ai-usage.json`) and `max_duration_s` (the longest sample, default `86400`, allowed `900` to `86400`; a longer choice in the app is refused). `--no-assess`, replay mode, `[assess] enabled = false` and `[ai_usage] enabled = false` turn AI usage off.
+
+**Removal.** `make uninstall` removes `ai-usage.json` with the configuration directory, `make verify-removed` checks it by name, and `make status` says whether samples or approvals exist.
+
 ## TLS inspection
 
 The TLS Inspection page shows the HTTPS requests and responses of apps you select. It is off until you create a local CA, trust it yourself and select at least one app. It is watch-only: nothing is modified, blocked or injected.
@@ -549,6 +628,7 @@ make status
 | Created by the daemon when you import Nmap or Nessus results: the imported hosts and import records per engagement (root, 0600). The imported findings are in `assessments.json` | `/usr/local/etc/netsec/imports.json` |
 | Created by the daemon when you run external checks: the last external result per engagement (root, 0600) | `/usr/local/etc/netsec/external.json` |
 | Created by the daemon when you save a NIS2 answer: the answers per engagement (root, 0600) | `/usr/local/etc/netsec/nis2.json` |
+| Created by the daemon when you start an AI usage sample or record an approval: samples (device names and addresses included) and approved services per engagement (root, 0600) | `/usr/local/etc/netsec/ai-usage.json` |
 | Created by the daemon when you update the threat-intel lists: the lists (root, 0600) | `/usr/local/etc/netsec/intel.json` |
 | Created by the daemon when you update the CVE database: the CVE store (root, 0600), with SQLite's `cve.db-wal` and `cve.db-shm` beside it while it is open | `/usr/local/etc/netsec/cve.db` |
 | Created by `install`: directory for the resolver marker and the assessment audit log (root:wheel, 0755). The daemon writes `resolver.marker` there while the resolver is on, and `assess-audit.log` (root, 0600) when an active check runs | `/usr/local/var/netsec/` |
@@ -593,9 +673,9 @@ make verify-removed
 1. Stops the daemon (`launchctl bootout system/com.netsec.daemon`). A daemon that stops normally removes its pf rules and releases its pf token itself.
 2. Flushes the pf anchor `com.apple/netsec`.
 3. Releases a leftover pf token from `/var/run/netsecd.pftoken`, if one exists (`pfctl -X <token>`, only when the file holds a plain number).
-4. Deletes every path in the install table above, including the configuration, your rules, the device inventory, the resolver choice, the engagements, findings, imported results, external results, NIS2 answers, CVE database and threat-intel lists, `/usr/local/var/netsec` (with the audit log) and the logs. The DNS override itself needs no cleanup: it exists only in the memory of the running daemon's configd session.
+4. Deletes every path in the install table above, including the configuration, your rules, the device inventory, the resolver choice, the engagements, findings, imported results, external results, NIS2 answers, AI usage samples and approvals, CVE database and threat-intel lists, `/usr/local/var/netsec` (with the audit log) and the logs. The DNS override itself needs no cleanup: it exists only in the memory of the running daemon's configd session.
 
-`verify-removed` checks each one (including `cve.db`, `intel.json`, `external.json`, `imports.json`, `nis2.json` and `assess-audit.log` by name), checks that netsec's own DNS entry `State:/Network/Service/netsec/DNS` is gone (a failed `scutil` read counts as a failure, not as clean), and prints `netsec is fully removed.` when nothing is left.
+`verify-removed` checks each one (including `cve.db`, `intel.json`, `external.json`, `imports.json`, `nis2.json`, `ai-usage.json` and `assess-audit.log` by name), checks that netsec's own DNS entry `State:/Network/Service/netsec/DNS` is gone (a failed `scutil` read counts as a failure, not as clean), and prints `netsec is fully removed.` when nothing is left.
 
 To check by hand:
 
@@ -608,7 +688,7 @@ ls /usr/local/libexec/netsecd /usr/local/etc/netsec /var/log/netsec \
 ls /usr/local/var/netsec                         # "No such file or directory"
 ls /usr/local/etc/netsec/cve.db /usr/local/etc/netsec/intel.json \
    /usr/local/etc/netsec/external.json /usr/local/etc/netsec/imports.json \
-   /usr/local/etc/netsec/nis2.json \
+   /usr/local/etc/netsec/nis2.json /usr/local/etc/netsec/ai-usage.json \
    /usr/local/var/netsec/assess-audit.log         # "No such file or directory" for each
 echo "show State:/Network/Service/netsec/DNS" | scutil   # "No such key"
 sudo pfctl -a com.apple/netsec -s rules          # no output
@@ -660,7 +740,7 @@ One trace stays outside this list. macOS keeps a record of past background items
 - **Encrypted DNS** (DoH/DoT, iCloud Private Relay): passive capture cannot see those names, and the local resolver is bypassed by apps that use them.
 - **ECH**: the visible SNI is the public outer name.
 - **VPNs / Private Relay**: traffic appears on `utun*` with the relay or VPN endpoint as the remote address.
-- **Scans between other hosts** on a switched network or Wi-Fi are not visible from this Mac. The scan detector covers scans aimed at this Mac, ARP sweeps and ping sweeps. It would also see scans between other hosts on a mirror port.
+- **Scans between other hosts** on a switched network or Wi-Fi are not visible from this Mac. The scan detector covers scans aimed at this Mac, ARP sweeps and ping sweeps. It does not see other hosts' port scans on a mirror port either, because the live capture drops their frames; their broadcasts, such as ARP sweeps, still reach it.
 - **Scan thresholds** are a trade-off. A busy router that ARPs for many hosts can look like an ARP sweep: add it to `scan.allow`.
 - **Blocking is by address.** Sites on shared CDNs share addresses with other sites, so a domain block can also block other sites on the same addresses. Learned addresses are kept until the rule is turned off, changed or deleted, up to 1024 per rule, and they are learned again after a restart.
 - **The first connection of a rule without a domain** (app or fingerprint rules) gets through: the rule matches it, then blocks the address for later connections.
@@ -685,3 +765,4 @@ One trace stays outside this list. macOS keeps a record of past background items
 - **TLS inspection: your Mac only, selected apps only.** It does not see apps that ignore the system proxy, QUIC or HTTP/3, or HTTP/2-only hosts. See [TLS inspection](#tls-inspection).
 - **Packets pf drops never reach capture**, so blocked connection attempts do not show up as flows.
 - **NIS2 readiness: a draft catalogue, not a certification.** The catalogue (version 2026.1) awaits legal review. The report is in English only. The automatic controls read only the results netsec has stored, so an engagement without a device assessment (which links its network), a finished assessment or an external run shows them as not assessed. There is no Article 23 incident-reporting aid yet. See [NIS2 readiness](#nis2-readiness).
+- **AI usage: a sample, not complete monitoring.** It counts only what the mirror port carries, misses hidden names, uses a draft service list, and has not yet been verified on real mirror-port hardware. The live view also no longer shows traffic of bridged virtual machines with their own adapter address. See [AI usage sample](#ai-usage-sample).
