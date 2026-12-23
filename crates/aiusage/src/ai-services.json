@@ -1,0 +1,232 @@
+{
+  "version": "2026.1",
+  "status": "draft",
+  "services": [
+    {
+      "id": "openai.chat",
+      "name": "ChatGPT",
+      "vendor": "OpenAI",
+      "kind": "chat",
+      "domains": [
+        "chatgpt.com",
+        "chat.openai.com",
+        "oaiusercontent.com"
+      ],
+      "source": "https://help.openai.com/en/articles/9247338-network-recommendations-for-chatgpt-errors-on-web-and-apps"
+    },
+    {
+      "id": "openai.api",
+      "name": "OpenAI API",
+      "vendor": "OpenAI",
+      "kind": "api",
+      "domains": [
+        "api.openai.com"
+      ],
+      "source": "https://developers.openai.com/api/reference/overview"
+    },
+    {
+      "id": "anthropic.chat",
+      "name": "Claude",
+      "vendor": "Anthropic",
+      "kind": "chat",
+      "domains": [
+        "claude.ai",
+        "claudeusercontent.com"
+      ],
+      "source": "https://code.claude.com/docs/en/network-config"
+    },
+    {
+      "id": "anthropic.api",
+      "name": "Claude API",
+      "vendor": "Anthropic",
+      "kind": "api",
+      "domains": [
+        "api.anthropic.com"
+      ],
+      "source": "https://platform.claude.com/docs/en/api/overview"
+    },
+    {
+      "id": "google.gemini",
+      "name": "Google Gemini",
+      "vendor": "Google",
+      "kind": "chat",
+      "domains": [
+        "gemini.google.com"
+      ],
+      "source": "https://knowledge.workspace.google.com/admin/generative-ai/gemini-app/gemini-app-firewall-settings"
+    },
+    {
+      "id": "google.gemini-api",
+      "name": "Gemini API",
+      "vendor": "Google",
+      "kind": "api",
+      "domains": [
+        "generativelanguage.googleapis.com"
+      ],
+      "source": "https://aistudio.google.com/api-reference"
+    },
+    {
+      "id": "microsoft.copilot",
+      "name": "Microsoft Copilot",
+      "vendor": "Microsoft",
+      "kind": "chat",
+      "domains": [
+        "copilot.microsoft.com"
+      ],
+      "source": "https://copilot.microsoft.com/"
+    },
+    {
+      "id": "microsoft.copilot-work",
+      "name": "Microsoft Copilot (work account)",
+      "vendor": "Microsoft",
+      "kind": "chat",
+      "domains": [
+        "copilot.cloud.microsoft"
+      ],
+      "source": "https://learn.microsoft.com/en-us/copilot/plan/microsoft-copilot-requirements"
+    },
+    {
+      "id": "mistral.chat",
+      "name": "Mistral Vibe (Le Chat)",
+      "vendor": "Mistral",
+      "kind": "chat",
+      "domains": [
+        "chat.mistral.ai"
+      ],
+      "source": "https://help.mistral.ai/en/articles/682992-le-chat-is-now-vibe"
+    },
+    {
+      "id": "mistral.api",
+      "name": "Mistral API",
+      "vendor": "Mistral",
+      "kind": "api",
+      "domains": [
+        "api.mistral.ai"
+      ],
+      "source": "https://docs.mistral.ai/getting-started/quickstarts/developer/first-api-request"
+    },
+    {
+      "id": "deepseek.chat",
+      "name": "DeepSeek",
+      "vendor": "DeepSeek",
+      "kind": "chat",
+      "domains": [
+        "chat.deepseek.com"
+      ],
+      "source": "https://chat.deepseek.com/"
+    },
+    {
+      "id": "deepseek.api",
+      "name": "DeepSeek API",
+      "vendor": "DeepSeek",
+      "kind": "api",
+      "domains": [
+        "api.deepseek.com"
+      ],
+      "source": "https://api-docs.deepseek.com/"
+    },
+    {
+      "id": "perplexity.chat",
+      "name": "Perplexity",
+      "vendor": "Perplexity",
+      "kind": "chat",
+      "domains": [
+        "www.perplexity.ai"
+      ],
+      "source": "https://www.perplexity.ai/help-center/en/articles/14092010-configuring-network-firewall-policy-for-computer"
+    },
+    {
+      "id": "perplexity.api",
+      "name": "Perplexity API",
+      "vendor": "Perplexity",
+      "kind": "api",
+      "domains": [
+        "api.perplexity.ai"
+      ],
+      "source": "https://docs.perplexity.ai/docs/getting-started/quickstart"
+    },
+    {
+      "id": "xai.chat",
+      "name": "Grok",
+      "vendor": "xAI",
+      "kind": "chat",
+      "domains": [
+        "grok.com"
+      ],
+      "source": "https://grok.com/help/troubleshooting/sign-in-domains"
+    },
+    {
+      "id": "xai.api",
+      "name": "Grok API",
+      "vendor": "xAI",
+      "kind": "api",
+      "domains": [
+        "api.grok.com"
+      ],
+      "source": "https://docs.grok.com/developers/api-reference"
+    },
+    {
+      "id": "xai.api-x",
+      "name": "Grok API (api.x.ai)",
+      "vendor": "xAI",
+      "kind": "api",
+      "domains": [
+        "api.x.ai"
+      ],
+      "source": "https://docs.grok.com/build/agents-window/enterprise/network-configuration"
+    },
+    {
+      "id": "xai.build",
+      "name": "Grok Build",
+      "vendor": "xAI",
+      "kind": "coding",
+      "domains": [
+        "cli-chat-proxy.grok.com",
+        "code.grok.com"
+      ],
+      "source": "https://docs.grok.com/build/agents-window/enterprise/network-configuration"
+    },
+    {
+      "id": "github.copilot",
+      "name": "GitHub Copilot",
+      "vendor": "GitHub",
+      "kind": "coding",
+      "domains": [
+        "githubcopilot.com",
+        "copilot-proxy.githubusercontent.com",
+        "origin-tracker.githubusercontent.com"
+      ],
+      "source": "https://docs.github.com/en/copilot/reference/copilot-allowlist-reference"
+    },
+    {
+      "id": "cursor.editor",
+      "name": "Cursor",
+      "vendor": "Cursor",
+      "kind": "coding",
+      "domains": [
+        "cursor.sh"
+      ],
+      "source": "https://docs.grok.com/build/agents-window/enterprise/network-configuration"
+    },
+    {
+      "id": "huggingface.hub",
+      "name": "Hugging Face",
+      "vendor": "Hugging Face",
+      "kind": "other",
+      "domains": [
+        "huggingface.co"
+      ],
+      "source": "https://huggingface.co/docs/inference-providers/index"
+    },
+    {
+      "id": "huggingface.api",
+      "name": "Hugging Face Inference API",
+      "vendor": "Hugging Face",
+      "kind": "api",
+      "domains": [
+        "router.huggingface.co"
+      ],
+      "source": "https://huggingface.co/docs/inference-providers/index"
+    }
+  ]
+}

@@ -16,6 +16,7 @@ netsec-enforce-pf = { path = "crates/enforce-pf" }
 netsec-procmap = { path = "crates/procmap" }
 netsec-scan = { path = "crates/scan" }
 netsec-dns = { path = "crates/dns" }
+netsec-aiusage = { path = "crates/aiusage" }
 netsec-assess = { path = "crates/assess" }
 netsec-intel = { path = "crates/intel" }
 netsec-fingerprint = { path = "crates/fingerprint" }
