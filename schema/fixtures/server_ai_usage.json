@@ -6,20 +6,20 @@
   "catalogue_status": "draft",
   "services": [
     {
-      "id": "openai-api",
+      "id": "openai.api",
       "name": "OpenAI API",
       "vendor": "OpenAI",
       "kind": "api"
     },
     {
-      "id": "chatgpt",
+      "id": "openai.chat",
       "name": "ChatGPT",
       "vendor": "OpenAI",
       "kind": "chat"
     }
   ],
   "approved": {
-    "chatgpt": true
+    "openai.chat": true
   },
   "samples": [
     {
@@ -63,7 +63,7 @@
           "device": "aa:bb:cc:00:11:22",
           "name": "reception-pc",
           "ip": "192.168.1.31",
-          "service_id": "chatgpt",
+          "service_id": "openai.chat",
           "connections": 41,
           "lookups": 9,
           "bytes_up": 184320,
@@ -74,7 +74,7 @@
         {
           "device": "192.168.1.44",
           "ip": "192.168.1.44",
-          "service_id": "openai-api",
+          "service_id": "openai.api",
           "connections": 16,
           "lookups": 2,
           "bytes_up": 5242880,

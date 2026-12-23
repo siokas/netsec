@@ -27,6 +27,7 @@
 //! than one frame is shrunk by trimming the audit appendix; if it still does
 //! not fit, the reply is an `internal` error.
 
+use crate::aiusage::TRAFFIC_SAMPLE;
 use crate::config::{AssessConfig, ExternalConfig, ImportConfig, Nis2Config};
 use crate::convert;
 use crate::frames::{FRAME_BUDGET, encoded_len};
@@ -150,6 +151,11 @@ pub enum Req {
         id: Option<u64>,
         reply: oneshot::Sender<Vec<ServerMessage>>,
     },
+    /// One engagement as it is now, for the AI usage sample. `None` when unknown.
+    Engagement {
+        engagement_id: String,
+        reply: oneshot::Sender<Option<Engagement>>,
+    },
     /// An IPC connection ended: its import session, if any, is dropped.
     ConnClosed { conn: u64 },
     /// Cancels any job and waits briefly for it to save. Replies when done.
@@ -223,6 +229,17 @@ impl AssessHandle {
             return Vec::new();
         }
         rx.await.unwrap_or_default()
+    }
+
+    /// Reads one engagement. `None` when it is unknown or the actor has stopped.
+    pub async fn engagement(&self, engagement_id: String) -> Option<Engagement> {
+        let (reply, rx) = oneshot::channel();
+        let req = Req::Engagement {
+            engagement_id,
+            reply,
+        };
+        self.tx.send(req).await.ok()?;
+        rx.await.ok().flatten()
     }
 
     /// Tells the actor that connection `conn` ended. Never blocks (callable from `Drop`):
@@ -920,11 +937,23 @@ fn overlaps_scope(eng: &Engagement, cidr: &str) -> bool {
     })
 }
 
-/// `id` is a check id (`verify.banner`) or a family (`verify`).
-fn known_check(id: &str, checks: &[Box<dyn Check>]) -> bool {
-    checks
-        .iter()
-        .any(|c| c.id() == id || (c.id().contains('.') && c.id().split('.').next() == Some(id)))
+/// Why the engagement authorises nothing at `now_ms`: it is closed or outside its dates.
+pub fn not_open(eng: &Engagement, now_ms: i64) -> Option<&'static str> {
+    if eng.state != EngagementState::Active {
+        Some("the engagement is closed")
+    } else if now_ms < eng.starts_ms || now_ms > eng.ends_ms {
+        Some("the engagement window is not open now")
+    } else {
+        None
+    }
+}
+
+/// `id` is a check id (`verify.banner`), a family (`verify`) or the AI usage sample's permission.
+pub fn known_check(id: &str, checks: &[Box<dyn Check>]) -> bool {
+    id == TRAFFIC_SAMPLE
+        || checks
+            .iter()
+            .any(|c| c.id() == id || (c.id().contains('.') && c.id().split('.').next() == Some(id)))
 }
 
 fn db_counts(path: &Path) -> CveInfo {
@@ -1042,6 +1071,9 @@ impl Actor {
                     Some(Req::Call { conn, msg, reply }) => {
                         let m = self.call(conn, *msg).await;
                         let _ = reply.send(m);
+                    }
+                    Some(Req::Engagement { engagement_id, reply }) => {
+                        let _ = reply.send(self.engs.get(&engagement_id).cloned());
                     }
                     Some(Req::ConnClosed { conn }) => self.connection_closed(conn),
                     Some(Req::Snapshot { id, reply }) => {
@@ -1807,15 +1839,8 @@ impl Actor {
             return error(id, ErrorCode::NotFound, "unknown engagement");
         };
         let now = (self.seams.now)();
-        if eng.state != EngagementState::Active {
-            return error(id, ErrorCode::NotAuthorised, "the engagement is closed");
-        }
-        if now < eng.starts_ms || now > eng.ends_ms {
-            return error(
-                id,
-                ErrorCode::NotAuthorised,
-                "the engagement window is not open now",
-            );
+        if let Some(why) = not_open(&eng, now) {
+            return error(id, ErrorCode::NotAuthorised, why);
         }
         if eng.scope.is_empty() {
             return error(
@@ -2004,16 +2029,8 @@ impl Actor {
         let Some(eng) = self.engs.get(eid).cloned() else {
             return error(id, ErrorCode::NotFound, "unknown engagement");
         };
-        if eng.state != EngagementState::Active {
-            return error(id, ErrorCode::NotAuthorised, "the engagement is closed");
-        }
-        let now = (self.seams.now)();
-        if now < eng.starts_ms || now > eng.ends_ms {
-            return error(
-                id,
-                ErrorCode::NotAuthorised,
-                "the engagement window is not open now",
-            );
+        if let Some(why) = not_open(&eng, (self.seams.now)()) {
+            return error(id, ErrorCode::NotAuthorised, why);
         }
         if eng.domains.is_empty() && eng.public_addresses.is_empty() {
             return error(
@@ -3091,6 +3108,23 @@ mod tests {
             ErrorCode::NotAuthorised
         );
         assert!(r.conn.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn engagement_is_read_as_it_is_now() {
+        let r = rig();
+        let eid = create(&r, NET, &[TRAFFIC_SAMPLE]).await;
+        let e = r.handle.engagement(eid.clone()).await.expect("known");
+        assert_eq!(e.intrusive, [TRAFFIC_SAMPLE]);
+        assert_eq!(not_open(&e, NOW), None);
+        let close = ClientMessage::CloseEngagement(p::EngagementRef {
+            id: None,
+            engagement_id: eid.clone(),
+        });
+        r.handle.call(close).await;
+        let e = r.handle.engagement(eid).await.expect("known");
+        assert_eq!(not_open(&e, NOW), Some("the engagement is closed"));
+        assert!(r.handle.engagement("eng-0".into()).await.is_none());
     }
 
     #[tokio::test]

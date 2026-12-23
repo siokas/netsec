@@ -3,6 +3,7 @@
 //! Runs capture, analysis and process attribution, and serves the SwiftUI app
 //! over a Unix socket. It never executes external commands.
 
+mod aiusage;
 mod alerts;
 mod assess;
 mod attrib;
@@ -346,6 +347,23 @@ async fn run(cfg: Config, args: Args) -> anyhow::Result<()> {
         std::sync::Arc::new(netsec_scan::SystemEnv),
     );
 
+    // The sample captures live traffic for an engagement: only where assessment is allowed.
+    let ai_usage_allowed = if replaying {
+        Err("replay mode".to_string())
+    } else if !assess.enabled {
+        Err("assessment is off".to_string())
+    } else if !cfg.ai_usage.enabled {
+        Err("ai_usage.enabled = false".to_string())
+    } else {
+        Ok(())
+    };
+    let (ai_usage, ai_usage_task) = aiusage::start(
+        &cfg.ai_usage,
+        ai_usage_allowed,
+        assess.clone(),
+        devices.clone(),
+    );
+
     let (tlsi, tlsi_task) = tlsi::start(
         &tlsi_cfg,
         tlsi_allowed,
@@ -374,6 +392,7 @@ async fn run(cfg: Config, args: Args) -> anyhow::Result<()> {
             assess: assess.clone(),
             tlsi: tlsi.clone(),
             intel: intel.clone(),
+            aiusage: ai_usage.clone(),
         },
     ));
 
@@ -402,6 +421,14 @@ async fn run(cfg: Config, args: Args) -> anyhow::Result<()> {
     let _ = tokio::time::timeout(std::time::Duration::from_secs(1), tlsi_task).await;
     server.abort();
     ipc::remove_socket(&socket_path);
+    // A running sample is saved as interrupted; it reads the engagements and device names.
+    if tokio::time::timeout(std::time::Duration::from_secs(4), ai_usage.shutdown())
+        .await
+        .is_err()
+    {
+        tracing::warn!("AI usage actor did not stop in time");
+    }
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(1), ai_usage_task).await;
     // A running assessment stops first (it reads the device inventory) and saves its partial result.
     if tokio::time::timeout(std::time::Duration::from_secs(4), assess.shutdown())
         .await

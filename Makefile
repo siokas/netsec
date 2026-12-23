@@ -30,6 +30,7 @@ INTEL      := $(CONF_DIR)/intel.json
 EXTERNAL   := $(CONF_DIR)/external.json
 IMPORTS    := $(CONF_DIR)/imports.json
 NIS2       := $(CONF_DIR)/nis2.json
+AI_USAGE   := $(CONF_DIR)/ai-usage.json
 VAR_DIR    := /usr/local/var/netsec
 ASSESS_AUDIT := $(VAR_DIR)/assess-audit.log
 PLIST      := /Library/LaunchDaemons/$(LABEL).plist
@@ -176,7 +177,7 @@ verify-removed: ## Check that nothing netsec installed is left behind
 	@ok=1; \
 	for p in $(DAEMON_DST) $(PLIST) $(CONF_DIR) $(LOG_DIR) $(VAR_DIR) $(SOCKET) $(PF_TOKEN) $(APP_DST) \
 		$(CVE_DB) $(CVE_DB)-wal $(CVE_DB)-shm $(ENGAGEMENTS) $(ASSESSMENTS) $(ASSESS_AUDIT) \
-		$(TLSI_CA_KEY) $(TLSI_CA_PEM) $(TLSI_STATE) $(INTEL) $(EXTERNAL) $(IMPORTS) $(NIS2); do \
+		$(TLSI_CA_KEY) $(TLSI_CA_PEM) $(TLSI_STATE) $(INTEL) $(EXTERNAL) $(IMPORTS) $(NIS2) $(AI_USAGE); do \
 		if [ -e $$p ]; then echo "still present: $$p"; ok=0; fi; done; \
 	if launchctl print system/$(LABEL) >/dev/null 2>&1; then echo "still loaded: $(LABEL)"; ok=0; fi; \
 	if pgrep -x netsecd >/dev/null; then echo "still running: netsecd"; ok=0; fi; \
@@ -217,6 +218,9 @@ status: ## Show whether the daemon is loaded and running
 	@if [ -f $(NIS2) ]; then echo "nis2: answers present ($(NIS2))"; \
 	elif [ -d $(CONF_DIR) ] && [ ! -r $(CONF_DIR) ]; then echo "nis2: cannot tell (config dir is root-only)"; \
 	else echo "nis2: no answers yet ($(NIS2))"; fi
+	@if [ -f $(AI_USAGE) ]; then echo "ai usage: samples or approvals present ($(AI_USAGE))"; \
+	elif [ -d $(CONF_DIR) ] && [ ! -r $(CONF_DIR) ]; then echo "ai usage: cannot tell (config dir is root-only)"; \
+	else echo "ai usage: no samples yet ($(AI_USAGE))"; fi
 	@if [ -f $(TLSI_CA_PEM) ] || [ -f $(TLSI_CA_KEY) ]; then echo "tlsi: CA present ($(TLSI_CA_PEM))"; \
 	elif [ -d $(CONF_DIR) ] && [ ! -r $(CONF_DIR) ]; then echo "tlsi: cannot tell (config dir is root-only)"; \
 	else echo "tlsi: no CA ($(TLSI_CA_PEM))"; fi

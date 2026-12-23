@@ -67,19 +67,19 @@ fn ai_usage_view() -> AiUsageView {
         catalogue_status: "draft".into(),
         services: vec![
             AiService {
-                id: "openai-api".into(),
+                id: "openai.api".into(),
                 name: "OpenAI API".into(),
                 vendor: "OpenAI".into(),
                 kind: "api".into(),
             },
             AiService {
-                id: "chatgpt".into(),
+                id: "openai.chat".into(),
                 name: "ChatGPT".into(),
                 vendor: "OpenAI".into(),
                 kind: "chat".into(),
             },
         ],
-        approved: [("chatgpt".to_string(), true)].into(),
+        approved: [("openai.chat".to_string(), true)].into(),
         samples: vec![
             AiSample {
                 id: AI_RUNNING_ID.into(),
@@ -115,7 +115,7 @@ fn ai_usage_view() -> AiUsageView {
                         device: "aa:bb:cc:00:11:22".into(),
                         name: Some("reception-pc".into()),
                         ip: "192.168.1.31".into(),
-                        service_id: "chatgpt".into(),
+                        service_id: "openai.chat".into(),
                         connections: 41,
                         lookups: 9,
                         bytes_up: 184_320,
@@ -127,7 +127,7 @@ fn ai_usage_view() -> AiUsageView {
                         device: "192.168.1.44".into(),
                         name: None,
                         ip: "192.168.1.44".into(),
-                        service_id: "openai-api".into(),
+                        service_id: "openai.api".into(),
                         connections: 16,
                         lookups: 2,
                         bytes_up: 5_242_880,
@@ -825,7 +825,7 @@ pub fn client_messages() -> Vec<(&'static str, ClientMessage)> {
             ClientMessage::SetAiApproved(SetAiApproved {
                 id: Some(105),
                 engagement_id: ENGAGEMENT_ID.into(),
-                service_id: "openai-api".into(),
+                service_id: "openai.api".into(),
                 approved: Some(false),
             }),
         ),

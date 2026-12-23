@@ -1,6 +1,7 @@
 //! Core / procmap types → IPC protocol types.
 
 use crate::alerts::NewAlert;
+use netsec_aiusage::{Kind, Row, SampleRecord, SampleState, Service, Totals};
 use netsec_assess::nis2::Status;
 use netsec_assess::nis2::answers::{Answer, Priority};
 use netsec_assess::nis2::catalogue::ControlKind;
@@ -471,6 +472,77 @@ pub fn nis2_snapshot(id: Option<u64>, engagement_id: &str, v: &Nis2View) -> p::N
     }
 }
 
+pub fn ai_sample_state(s: SampleState) -> String {
+    match s {
+        SampleState::Running => "running",
+        SampleState::Done => "done",
+        SampleState::Stopped => "stopped",
+        SampleState::Interrupted => "interrupted",
+    }
+    .into()
+}
+
+pub fn ai_kind(k: Kind) -> String {
+    match k {
+        Kind::Chat => "chat",
+        Kind::Api => "api",
+        Kind::Coding => "coding",
+        Kind::Other => "other",
+    }
+    .into()
+}
+
+pub fn ai_service(s: &Service) -> p::AiService {
+    p::AiService {
+        id: s.id.clone(),
+        name: s.name.clone(),
+        vendor: s.vendor.clone(),
+        kind: ai_kind(s.kind),
+    }
+}
+
+pub fn ai_totals(t: Totals) -> p::AiTotals {
+    p::AiTotals {
+        devices: t.devices,
+        connections_seen: t.connections_seen,
+        connections_matched: t.connections_matched,
+        over_limit: t.over_limit,
+        ipv6_unattributed: t.ipv6_unattributed,
+        shared_address: t.shared_address,
+        capture_dropped: t.capture_dropped,
+    }
+}
+
+/// A sample with the given rows of it, which may be none; `rows_total` counts them all.
+pub fn ai_sample(r: &SampleRecord, rows: &[&Row]) -> p::AiSample {
+    p::AiSample {
+        id: r.id.clone(),
+        interface: r.interface.clone(),
+        started_ms: r.started_ms,
+        ended_ms: r.ended_ms,
+        planned_end_ms: r.planned_end_ms,
+        state: ai_sample_state(r.state),
+        by_address_only: r.by_address_only,
+        totals: ai_totals(r.totals),
+        rows: rows
+            .iter()
+            .map(|row| p::AiRow {
+                device: row.device.clone(),
+                name: r.names.get(&row.device).cloned(),
+                ip: row.ip.clone(),
+                service_id: row.service_id.clone(),
+                connections: row.connections,
+                lookups: row.lookups,
+                bytes_up: row.bytes_up,
+                bytes_down: row.bytes_down,
+                first_ms: row.first_ms,
+                last_ms: row.last_ms,
+            })
+            .collect(),
+        rows_total: r.rows.len() as _,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -528,6 +600,29 @@ mod tests {
         }
         for bad in ["", "High", "urgent", "low "] {
             assert_eq!(nis2_priority_from(bad), None);
+        }
+    }
+
+    #[test]
+    fn ai_usage_enums_map_to_exact_proto_strings() {
+        let json = |v: serde_json::Value| v.as_str().unwrap().to_string();
+        for (s, want) in [
+            (SampleState::Running, "running"),
+            (SampleState::Done, "done"),
+            (SampleState::Stopped, "stopped"),
+            (SampleState::Interrupted, "interrupted"),
+        ] {
+            assert_eq!(ai_sample_state(s), want);
+            assert_eq!(ai_sample_state(s), json(serde_json::to_value(s).unwrap()));
+        }
+        for (k, want) in [
+            (Kind::Chat, "chat"),
+            (Kind::Api, "api"),
+            (Kind::Coding, "coding"),
+            (Kind::Other, "other"),
+        ] {
+            assert_eq!(ai_kind(k), want);
+            assert_eq!(ai_kind(k), json(serde_json::to_value(k).unwrap()));
         }
     }
 

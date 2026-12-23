@@ -206,25 +206,25 @@ AI usage is additive: nothing in v1 changed. For one engagement, a timed sample 
 
 | Request | Notes |
 |---|---|
-| `get_ai_usage` `{engagement_id, sample_id?}` | replies `ai_usage`; only the sample named by `sample_id` comes with its rows |
+| `get_ai_usage` `{engagement_id, sample_id?}` | replies `ai_usage`; only the sample named by `sample_id` comes with its rows. A `sample_id` that the engagement does not have is not an error: no sample has rows |
 | `list_capture_interfaces` `{}` | replies `capture_interfaces` |
 | `start_ai_sample` `{engagement_id, interface, duration_s}` | the engagement must be active, inside its dates and list `traffic_sample` in `intrusive`; one sample runs at a time. The sample ends after `duration_s` or at the engagement's end, whichever comes first. Replies `ai_usage` |
 | `stop_ai_sample` `{}` | stops the running sample and keeps its counts. Replies `ai_usage` for that sample's engagement, or `ok` when none is running |
-| `delete_ai_sample` `{engagement_id, sample_id}` | replies `ai_usage` |
+| `delete_ai_sample` `{engagement_id, sample_id}` | the running sample must be stopped first (`busy`). Replies `ai_usage` |
 | `set_ai_approved` `{engagement_id, service_id, approved}` | `approved` is `true`, `false` or `null` (not set). Belongs to the engagement, so it applies to all its samples. Replies `ai_usage` |
 | `get_ai_usage_report` `{engagement_id, sample_id, show_device_names?}` | `show_device_names` defaults to `false`: devices are named "Device 1…n". Replies `ai_usage_report` |
 
 | Reply | Notes |
 |---|---|
 | `ai_usage` `{engagement_id, catalogue_version, catalogue_status, services, approved, samples, running?, unavailable?}` | `catalogue_status` is `draft` while the service catalogue has not been reviewed; clients show it. `services`: `{id, name, vendor, kind}`, `kind` `chat`, `api`, `coding` or `other`. `approved` maps a service id to `true` or `false`; an absent service is not set. `samples` are newest first. `running` is the sample in progress, of any engagement. `unavailable` says why samples cannot be read or started |
-| `capture_interfaces` `{interfaces}` | `{name, description?, wired, has_address}`, wired first |
+| `capture_interfaces` `{interfaces}` | `{name, description?, wired, has_address}`, wired first. Loopback, tunnel, bridge and AirDrop interfaces are left out; a self-assigned (link-local) address does not count as an address |
 | `ai_usage_report` `{html}` | the same `Report` shape as `get_report`: one frame holding a complete HTML page |
 
 Fields:
 
-- A sample is `{id, interface, started_ms, ended_ms?, planned_end_ms, state, by_address_only, totals, rows, rows_total}`. `state` is `running`, `done` (ran its whole duration), `stopped` (ended on request, or the engagement no longer allows it) or `interrupted` (capture error or daemon restart). `by_address_only` is true when a router sits between the mirror port and some devices, which are then told apart by address.
+- A sample is `{id, interface, started_ms, ended_ms?, planned_end_ms, state, by_address_only, totals, rows, rows_total}`. `state` is `running`, `done` (ran its whole duration), `stopped` (ended on request, or the engagement no longer allows it) or `interrupted` (capture error, the Mac slept or its clock was set, or the daemon stopped). `by_address_only` is true when a router sits between the mirror port and some devices, which are then told apart by address.
 - An `ai_usage` reply must fit in one frame, so the daemon limits its rows. `rows` is empty on every sample except the one whose id is the request's `sample_id`; replies to other requests name no sample. `rows_total` is how many rows the sample has, set on every sample.
-- The selected sample's `rows` are capped by the daemon at 2,000, chosen by `bytes_up`, then `connections`, then `lookups`, each descending. When `rows_total` is larger, the app says "showing 2,000 of N". The full detail is in the exported report, which has its own caps.
+- The selected sample's `rows` are capped by the daemon at 2,000, chosen by `bytes_up`, then `connections`, then `lookups`, each descending. If the reply would still not fit in one frame, the daemon sends fewer. When `rows_total` is larger than the number of `rows`, the app says "showing N of M". While a sample runs, its rows and totals can also go down: a connection is withdrawn when its server address turns out to be shared. The full detail is in the exported report, which has its own caps.
 - `totals`: `{devices, connections_seen, connections_matched, over_limit, ipv6_unattributed, shared_address, capture_dropped}`.
 - `rows`, one per device and service: `{device, name?, ip, service_id, connections, lookups, bytes_up, bytes_down, first_ms, last_ms}`. `device` is a MAC address, or an IPv4 address behind a router or while the MAC is unknown; `name` is the inventory's name.
 - `running`: `{sample_id, engagement_id, interface, started_ms, planned_end_ms, totals}`.
@@ -233,10 +233,12 @@ Fields:
 Errors:
 
 - `invalid_request`: a field outside the limits above, a duration over `max_duration_s`, an unknown `service_id`, or an interface that is not Ethernet.
-- `not_authorised`: the engagement is unknown, closed or outside its dates, or does not list `traffic_sample` (`start_ai_sample`).
-- `not_found`: the interface is not in the list, or an unknown engagement or sample.
-- `busy`: a sample is already running.
+- `not_authorised`: the engagement is unknown, closed or outside its dates, or does not list `traffic_sample` (`start_ai_sample` only).
+- `out_of_scope`: the engagement has no private ranges, so there are no devices to count (`start_ai_sample`).
+- `not_found`: the interface is not in the list (`start_ai_sample`); an unknown engagement (`get_ai_usage`, `delete_ai_sample`, `set_ai_approved`, `get_ai_usage_report`); an unknown sample (`delete_ai_sample`, `get_ai_usage_report`).
+- `busy`: a sample is already running (`start_ai_sample`), or the sample to delete is the running one (`delete_ai_sample`).
 - `limit_reached`: the engagement already has 20 samples.
+- `internal`: the interfaces cannot be listed or opened, or `ai-usage.json` cannot be written.
 - `unavailable`: AI usage is off or the daemon is in replay mode, the stored `ai-usage.json` is damaged (the message says so; the file is never overwritten; `get_ai_usage` still replies, with `unavailable` set and no samples), or the report is too large for one frame.
 
 ### Imported results (still protocol 1)

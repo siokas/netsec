@@ -157,6 +157,18 @@ enabled = true
 # Workshop answers, written by the daemon (root-only, 0600).
 path = "/usr/local/etc/netsec/nis2.json"
 
+[ai_usage]
+# AI usage sample: a timed capture on an interface connected to a switch
+# mirror port, for an engagement that allows it. It counts which devices in the
+# engagement's scope used which AI services (connections, lookups, bytes). No
+# content is recorded, and of other traffic only totals are kept. Off in replay
+# mode and when assessment is off (see [assess]).
+# false: AI usage requests are refused.
+enabled = true
+# Samples and approved services, written by the daemon (root-only, 0600).
+path = "/usr/local/etc/netsec/ai-usage.json"
+max_duration_s = 86400    # longest sample in seconds, 24 hours (900..=86400)
+
 [tlsi]
 # TLS inspection: a watch-only HTTPS proxy on 127.0.0.1 and ::1 for the apps
 # you select in the app, using a local CA you trust yourself. It stays off

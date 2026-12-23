@@ -1650,6 +1650,7 @@ dependencies = [
  "clap",
  "etherparse",
  "futures",
+ "netsec-aiusage",
  "netsec-assess",
  "netsec-capture-bpf",
  "netsec-core",

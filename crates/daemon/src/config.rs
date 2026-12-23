@@ -26,6 +26,7 @@ pub struct Config {
     pub external: ExternalConfig,
     pub import: ImportConfig,
     pub nis2: Nis2Config,
+    pub ai_usage: AiUsageConfig,
 }
 
 /// Which dynamic-store key carries the temporary system proxy entry.
@@ -327,6 +328,29 @@ impl Default for Nis2Config {
         Self {
             enabled: true,
             path: PathBuf::from(CONF_DIR).join("nis2.json"),
+        }
+    }
+}
+
+/// The AI usage sample (the `aiusage` actor): a timed capture on a switch mirror port that
+/// counts which devices used which AI services. No content is recorded.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct AiUsageConfig {
+    /// `false`: AI usage requests are refused.
+    pub enabled: bool,
+    /// Stored samples and approved services (root, mode 0600).
+    pub path: PathBuf,
+    /// Longest sample a client may ask for, in seconds.
+    pub max_duration_s: u32,
+}
+
+impl Default for AiUsageConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            path: PathBuf::from(CONF_DIR).join("ai-usage.json"),
+            max_duration_s: 86_400,
         }
     }
 }
@@ -830,6 +854,14 @@ impl Config {
             "import.path must be absolute"
         );
         anyhow::ensure!(self.nis2.path.is_absolute(), "nis2.path must be absolute");
+        anyhow::ensure!(
+            self.ai_usage.path.is_absolute(),
+            "ai_usage.path must be absolute"
+        );
+        anyhow::ensure!(
+            (900..=86_400).contains(&self.ai_usage.max_duration_s),
+            "ai_usage.max_duration_s must be 900..=86400"
+        );
         Ok(())
     }
 }
@@ -961,6 +993,35 @@ mod tests {
         let cfg: Config = toml::from_str("[nis2]\nenabled = false").unwrap();
         cfg.validate().unwrap();
         assert!(!cfg.nis2.enabled);
+    }
+
+    #[test]
+    fn example_config_has_ai_usage_section() {
+        let text = include_str!("../../../packaging/netsecd.toml.example");
+        assert!(text.contains("[ai_usage]"));
+        let cfg: Config = toml::from_str(text).unwrap();
+        cfg.validate().unwrap();
+        let d = AiUsageConfig::default();
+        assert!(d.enabled);
+        assert_eq!(d.path, PathBuf::from("/usr/local/etc/netsec/ai-usage.json"));
+        assert_eq!(d.max_duration_s, 86_400);
+        assert_eq!(cfg.ai_usage.enabled, d.enabled);
+        assert_eq!(cfg.ai_usage.path, d.path);
+        assert_eq!(cfg.ai_usage.max_duration_s, d.max_duration_s);
+        assert!(toml::from_str::<Config>("[ai_usage]\nmax_hosts = 1").is_err());
+    }
+
+    #[test]
+    fn ai_usage_section_is_range_checked() {
+        let valid = |body: &str| {
+            let cfg: Config = toml::from_str(&format!("[ai_usage]\n{body}")).unwrap();
+            cfg.validate().is_ok()
+        };
+        assert!(valid("max_duration_s = 900"));
+        assert!(!valid("max_duration_s = 899"));
+        assert!(!valid("max_duration_s = 86401"));
+        assert!(!valid("path = \"ai-usage.json\""));
+        assert!(valid("enabled = false"));
     }
 
     #[test]

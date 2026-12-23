@@ -6,6 +6,7 @@
 //! complete within 2 s, requests are rate limited, and every request is
 //! validated before it reaches the hub.
 
+use crate::aiusage::AiUsageHandle;
 use crate::assess::AssessHandle;
 use crate::devices::DevicesHandle;
 use crate::dns::DnsHandle;
@@ -168,7 +169,8 @@ fn error(id: Option<u64>, code: ErrorCode, message: impl Into<String>) -> Server
 }
 
 /// `nis2`: advertise the `nis2` capability (assessment runs and `[nis2] enabled`).
-async fn handshake(conn: &mut Conn, nis2: bool) -> anyhow::Result<()> {
+/// `ai_usage`: advertise the `ai_usage` capability.
+async fn handshake(conn: &mut Conn, nis2: bool, ai_usage: bool) -> anyhow::Result<()> {
     let frame = tokio::time::timeout(HANDSHAKE_TIMEOUT, conn.next())
         .await
         .map_err(|_| anyhow::anyhow!("handshake timeout"))?
@@ -239,6 +241,9 @@ async fn handshake(conn: &mut Conn, nis2: bool) -> anyhow::Result<()> {
     if nis2 {
         capabilities.push("nis2".into());
     }
+    if ai_usage {
+        capabilities.push("ai_usage".into());
+    }
     let welcome = ServerMessage::Welcome(p::Welcome {
         protocol: PROTOCOL_VERSION,
         encoding: enc.clone(),
@@ -288,6 +293,7 @@ pub struct Actors {
     pub assess: AssessHandle,
     pub tlsi: TlsiHandle,
     pub intel: IntelHandle,
+    pub aiusage: AiUsageHandle,
 }
 
 async fn snapshot(
@@ -398,7 +404,12 @@ async fn session(
     conn_id: u64,
 ) -> anyhow::Result<()> {
     let mut conn = Framed::new(stream, codec());
-    handshake(&mut conn, actors.assess.nis2_enabled).await?;
+    handshake(
+        &mut conn,
+        actors.assess.nis2_enabled,
+        actors.aiusage.enabled,
+    )
+    .await?;
     // Subscribe to the broadcast before any snapshot so no update is missed
     // (a duplicate upsert is harmless).
     let mut events = hub.events.subscribe();
@@ -611,20 +622,15 @@ async fn handle(
         | ClientMessage::GetNis2(_)
         | ClientMessage::SetNis2Answer(_)
         | ClientMessage::GetNis2Report(_)) => send_msg(conn, &assess.call(m).await).await,
-        // AI usage sample: nothing serves it yet, and `ai_usage` is not advertised.
-        ClientMessage::GetAiUsage(_)
+        // AI usage sample. Every request is named so a new one cannot be silently swallowed.
+        m @ (ClientMessage::GetAiUsage(_)
         | ClientMessage::ListCaptureInterfaces(_)
         | ClientMessage::StartAiSample(_)
         | ClientMessage::StopAiSample(_)
         | ClientMessage::DeleteAiSample(_)
         | ClientMessage::SetAiApproved(_)
-        | ClientMessage::GetAiUsageReport(_) => {
-            let e = error(
-                id,
-                ErrorCode::Unavailable,
-                "AI usage sampling is not available",
-            );
-            send_msg(conn, &e).await
+        | ClientMessage::GetAiUsageReport(_)) => {
+            send_msg(conn, &actors.aiusage.call(m).await).await
         }
         // Import sessions belong to the connection that began them.
         m @ (ClientMessage::ImportBegin(_)
