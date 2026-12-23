@@ -239,7 +239,7 @@ Errors:
 - `busy`: a sample is already running (`start_ai_sample`), or the sample to delete is the running one (`delete_ai_sample`).
 - `limit_reached`: the engagement already has 20 samples.
 - `internal`: the interfaces cannot be listed or opened, or `ai-usage.json` cannot be written.
-- `unavailable`: AI usage is off or the daemon is in replay mode, the stored `ai-usage.json` is damaged (the message says so; the file is never overwritten; `get_ai_usage` still replies, with `unavailable` set and no samples), or the report is too large for one frame.
+- `unavailable`: AI usage is off or the daemon is in replay mode, the stored `ai-usage.json` is damaged (the message says so; the file is never overwritten; `get_ai_usage` still replies, with `unavailable` set and no samples), the MAC address of the chosen interface cannot be read (`start_ai_sample`), the engagements could not be read in time (the client may try again), or the report is too large for one frame.
 
 ### Imported results (still protocol 1)
 

@@ -3,7 +3,9 @@
 //!
 //! Isolation: the capture is its own and its packets go to the sample's counter only. The actor
 //! holds no handle to the hub, rules, enforcement, alerts or threat intel ([`Seams`] is all it
-//! gets), and of the device inventory it only reads names by MAC address.
+//! gets), and of the device inventory it only reads names by MAC address. Promiscuous mode is per
+//! interface, though, so the live capture may see the mirrored frames as well: it drops them
+//! itself, always (`own.rs` in `netsec-capture-bpf`).
 //!
 //! Threading: one OS thread reads the capture and passes frames over a bounded channel to a second
 //! one that counts them. A full channel drops the frame and counts it. The actor reads the counter
@@ -16,6 +18,7 @@ use crate::assess::{AssessHandle, DeviceSource, not_open};
 use crate::config::AiUsageConfig;
 use crate::convert;
 use crate::devices::DevicesHandle;
+use crate::engine::own_mac;
 use crate::frames::{FRAME_BUDGET, encoded_len};
 use futures::future::BoxFuture;
 use netsec_aiusage::{
@@ -54,6 +57,8 @@ const QUEUE: usize = 8_192;
 const SAVE_EVERY_MS: i64 = 60_000;
 /// How often the actor looks at the running sample.
 const POLL: Duration = Duration::from_secs(1);
+/// How long the assess actor gets to answer. It can be busy, for example with an import.
+const ASK_TIMEOUT: Duration = Duration::from_secs(5);
 /// Wall clock and awake time this far apart since the last look mean the Mac slept.
 const SLEEP_MS: i64 = 30_000;
 /// How long the threads of a sample get to stop and count what is queued.
@@ -65,6 +70,7 @@ const ROWS_MAX: usize = 2_000;
 const NAME_CHARS: usize = 128;
 
 const NOT_ETHERNET: &str = "this interface is not Ethernet";
+const NO_ANSWER: &str = "the engagements are busy, try again in a moment";
 const DAMAGED: &str = "the AI usage file is damaged";
 
 /// What a capture yields.
@@ -88,6 +94,11 @@ pub enum FeedItem {
 /// thread notices a stop.
 pub trait PacketFeed: Send {
     fn next(&mut self) -> FeedItem;
+
+    /// Packets lost since this was last reported, asked once more when the capture ends.
+    fn lost(&mut self) -> u64 {
+        0
+    }
 }
 
 /// Why an interface could not be opened.
@@ -101,8 +112,8 @@ pub enum OpenError {
 pub trait Capture: Send + Sync {
     /// The interfaces to offer, wired first.
     fn interfaces(&self) -> Result<Vec<p::CaptureInterface>, String>;
-    /// The MAC addresses of this Mac's interfaces.
-    fn own_macs(&self) -> Vec<[u8; 6]>;
+    /// This Mac's interfaces that have a MAC address, with it.
+    fn own_macs(&self) -> Vec<(String, [u8; 6])>;
     fn open(&self, interface: &str) -> Result<Box<dyn PacketFeed>, OpenError>;
 }
 
@@ -130,6 +141,8 @@ pub struct Seams {
     pub clock: Arc<dyn Clock>,
     /// How often the running sample is looked at.
     pub poll: Duration,
+    /// How long the engagement reader gets to answer.
+    pub ask_timeout: Duration,
 }
 
 pub enum Req {
@@ -240,12 +253,9 @@ impl<T: pcap::Activated> PacketFeed for PcapFeed<T> {
     fn next(&mut self) -> FeedItem {
         if self.stats_at.elapsed() >= STATS_EVERY {
             self.stats_at = Instant::now();
-            if let Ok(s) = self.cap.stats() {
-                let lost = s.dropped.wrapping_sub(self.dropped);
-                self.dropped = s.dropped;
-                if lost > 0 {
-                    return FeedItem::Dropped(u64::from(lost));
-                }
+            let lost = self.lost();
+            if lost > 0 {
+                return FeedItem::Dropped(lost);
             }
         }
         match self.cap.next_packet() {
@@ -262,6 +272,13 @@ impl<T: pcap::Activated> PacketFeed for PcapFeed<T> {
             Err(e) => FeedItem::Error(e.to_string()),
         }
     }
+
+    fn lost(&mut self) -> u64 {
+        let Ok(s) = self.cap.stats() else { return 0 };
+        let lost = s.dropped.wrapping_sub(self.dropped);
+        self.dropped = s.dropped;
+        u64::from(lost)
+    }
 }
 
 /// This Mac's interfaces.
@@ -272,11 +289,11 @@ impl Capture for SystemCapture {
         pcap::Device::list().map(offered).map_err(|e| e.to_string())
     }
 
-    fn own_macs(&self) -> Vec<[u8; 6]> {
+    fn own_macs(&self) -> Vec<(String, [u8; 6])> {
         pcap::Device::list()
             .unwrap_or_default()
-            .iter()
-            .filter_map(|d| netsec_scan::iface_mac(&d.name))
+            .into_iter()
+            .filter_map(|d| Some((d.name.clone(), own_mac(&d.name)?)))
             .collect()
     }
 
@@ -341,19 +358,47 @@ impl Shared {
     }
 }
 
+/// The reading thread's own idea of when the authorised time is over, so that a capture ends even
+/// if nothing tells it to.
+struct Deadline {
+    clock: Arc<dyn Clock>,
+    /// Awake time at the planned end, in case the wall clock is set back.
+    awake: Duration,
+}
+
+impl Deadline {
+    fn passed(&self, shared: &Shared) -> bool {
+        let (now, awake) = self.clock.read();
+        now >= shared.end_ms.load(Ordering::Relaxed) || awake >= self.awake
+    }
+}
+
 /// Why the reading thread ended.
 #[derive(Debug, PartialEq)]
 enum FeedEnd {
     Stopped,
+    /// The planned end was reached.
+    Planned,
     End,
     Error(String),
 }
 
 type Frame = (i64, Vec<u8>);
 
-/// The reading thread: never waits for the counting one.
-fn read(feed: &mut dyn PacketFeed, tx: &SyncSender<Frame>, shared: &Shared) -> FeedEnd {
-    while !shared.stop.load(Ordering::Relaxed) {
+/// The reading thread: never waits for the counting one, and ends at the deadline on its own.
+fn read(
+    feed: &mut dyn PacketFeed,
+    tx: &SyncSender<Frame>,
+    shared: &Shared,
+    deadline: &Deadline,
+) -> FeedEnd {
+    let end = loop {
+        if shared.stop.load(Ordering::Relaxed) {
+            break FeedEnd::Stopped;
+        }
+        if deadline.passed(shared) {
+            break FeedEnd::Planned;
+        }
         match feed.next() {
             FeedItem::Packet { ts_ms, frame } => match tx.try_send((ts_ms, frame)) {
                 Ok(()) => {}
@@ -361,18 +406,19 @@ fn read(feed: &mut dyn PacketFeed, tx: &SyncSender<Frame>, shared: &Shared) -> F
                     shared.dropped.fetch_add(1, Ordering::Relaxed);
                 }
                 Err(TrySendError::Disconnected(_)) => {
-                    return FeedEnd::Error("counting stopped".into());
+                    break FeedEnd::Error("counting stopped".into());
                 }
             },
             FeedItem::Idle => {}
             FeedItem::Dropped(n) => {
                 shared.dropped.fetch_add(n, Ordering::Relaxed);
             }
-            FeedItem::Error(e) => return FeedEnd::Error(e),
-            FeedItem::End => return FeedEnd::End,
+            FeedItem::Error(e) => break FeedEnd::Error(e),
+            FeedItem::End => break FeedEnd::End,
         }
-    }
-    FeedEnd::Stopped
+    };
+    shared.dropped.fetch_add(feed.lost(), Ordering::Relaxed);
+    end
 }
 
 /// The counting thread: ends when the reading one has, after counting what is queued.
@@ -407,8 +453,8 @@ struct Running {
     shared: Arc<Shared>,
     /// Why the reading thread ended.
     ended: oneshot::Receiver<FeedEnd>,
-    /// Closes when the counting thread is done.
-    counted: oneshot::Receiver<()>,
+    /// Closes when the counting thread is done. Taken by [`Running::halt`].
+    counted: Option<oneshot::Receiver<()>>,
     next_save_ms: i64,
     /// Wall clock and awake time at the last look.
     seen: (i64, Duration),
@@ -419,15 +465,22 @@ impl Running {
         self.shared.end_ms.load(Ordering::Relaxed)
     }
 
-    /// Stops the capture and waits until everything read is counted.
+    /// Stops the capture and waits until everything read is counted. Later calls do nothing.
     async fn halt(&mut self) {
         self.shared.stop.store(true, Ordering::Relaxed);
-        if tokio::time::timeout(HALT_TIMEOUT, &mut self.counted)
-            .await
-            .is_err()
-        {
+        let Some(counted) = self.counted.take() else {
+            return;
+        };
+        if tokio::time::timeout(HALT_TIMEOUT, counted).await.is_err() {
             tracing::warn!(sample = %self.id, "the capture did not stop in time");
         }
+    }
+}
+
+/// However the actor ends, a panic included, the capture ends with it.
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::Relaxed);
     }
 }
 
@@ -435,6 +488,7 @@ impl Running {
 fn spawn_threads(
     mut feed: Box<dyn PacketFeed>,
     shared: &Arc<Shared>,
+    deadline: Deadline,
 ) -> std::io::Result<(oneshot::Receiver<FeedEnd>, oneshot::Receiver<()>)> {
     let (tx, rx) = sync_channel(QUEUE);
     let (ended_tx, ended) = oneshot::channel();
@@ -451,7 +505,7 @@ fn spawn_threads(
     std::thread::Builder::new()
         .name("ai-capture".into())
         .spawn(move || {
-            let end = read(feed.as_mut(), &tx, &s);
+            let end = read(feed.as_mut(), &tx, &s, &deadline);
             // The interface leaves promiscuous mode before the end is reported.
             drop(feed);
             let _ = ended_tx.send(end);
@@ -489,6 +543,7 @@ pub fn start(
         capture: Arc::new(SystemCapture),
         clock: Arc::new(SystemClock(Instant::now())),
         poll: POLL,
+        ask_timeout: ASK_TIMEOUT,
     };
     start_with(cfg, allowed, seams)
 }
@@ -597,6 +652,10 @@ struct Actor {
     running: Option<Running>,
 }
 
+/// The assess actor did not answer in time.
+#[derive(Debug, PartialEq)]
+struct NoAnswer;
+
 /// Runs something that may block for a moment (libpcap, a long count).
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Option<T> {
     tokio::task::spawn_blocking(f).await.ok()
@@ -674,6 +733,23 @@ impl Actor {
         self.finish(SampleState::Interrupted, now).await;
     }
 
+    /// The engagement as it is now; `None` when it is unknown.
+    async fn ask(&self, eid: &str) -> Result<Option<Engagement>, NoAnswer> {
+        let answer = (self.seams.engagement)(eid.to_string());
+        tokio::time::timeout(self.seams.ask_timeout, answer)
+            .await
+            .map_err(|_| NoAnswer)
+    }
+
+    /// The engagement a request is about, or the refusal.
+    async fn known(&self, eid: &str) -> Result<Engagement, (ErrorCode, &'static str)> {
+        match self.ask(eid).await {
+            Ok(Some(e)) => Ok(e),
+            Ok(None) => Err((ErrorCode::NotFound, "unknown engagement")),
+            Err(NoAnswer) => Err((ErrorCode::Unavailable, NO_ANSWER)),
+        }
+    }
+
     // ---- the running sample ----
 
     /// Ends the running sample if it is over, or saves its progress when that is due.
@@ -690,8 +766,10 @@ impl Actor {
             tracing::warn!(sample = %run.id, "the Mac slept or its clock was set");
             return self.finish(SampleState::Interrupted, seen_ms).await;
         }
+        let mut over = now >= run.planned_end_ms();
         match run.ended.try_recv() {
             Err(oneshot::error::TryRecvError::Empty) => {}
+            Ok(FeedEnd::Planned) => over = true,
             Ok(FeedEnd::End) => return self.finish(SampleState::Done, now).await,
             Ok(FeedEnd::Error(e)) => {
                 tracing::warn!(sample = %run.id, error = %e, "the capture failed");
@@ -702,25 +780,37 @@ impl Actor {
                 return self.finish(SampleState::Interrupted, now).await;
             }
         }
-        let planned = run.planned_end_ms();
-        if now < planned && now < run.next_save_ms {
+        if !over && now < run.next_save_ms {
             return;
         }
-        run.next_save_ms = now + SAVE_EVERY_MS;
-        let (eid, scope) = (run.engagement_id.clone(), run.scope.clone());
-        let shared = Arc::clone(&run.shared);
+        if over {
+            // Before anything that can take time.
+            run.halt().await;
+        }
         // At the planned end the engagement may be over too: ask about that moment.
-        let at = now.min(planned);
-        let eng = (self.seams.engagement)(eid).await;
-        let allowed = eng.filter(|e| not_allowed(e, &scope, at).is_none());
-        match allowed {
-            None => self.finish(SampleState::Stopped, at).await,
-            Some(_) if now >= planned => self.finish(SampleState::Done, planned).await,
-            Some(e) => {
-                shared.end_ms.fetch_min(e.ends_ms, Ordering::Relaxed);
+        let at = now.min(run.planned_end_ms());
+        let (eid, scope) = (run.engagement_id.clone(), run.scope.clone());
+        let unanswered_too_long = now >= run.next_save_ms + SAVE_EVERY_MS;
+        let eng = self.ask(&eid).await;
+        let allowed = |e: &Engagement| not_allowed(e, &scope, at).is_none();
+        match eng {
+            Ok(Some(e)) if allowed(&e) => {
+                if over {
+                    return self.finish(SampleState::Done, at).await;
+                }
+                if let Some(run) = &mut self.running {
+                    run.next_save_ms = now + SAVE_EVERY_MS;
+                    run.shared.end_ms.fetch_min(e.ends_ms, Ordering::Relaxed);
+                }
                 self.refresh().await;
                 self.save_running(None).await;
             }
+            Ok(_) => self.finish(SampleState::Stopped, at).await,
+            // The last check, at most a save interval ago, allowed it.
+            Err(NoAnswer) if over => self.finish(SampleState::Done, at).await,
+            Err(NoAnswer) if unanswered_too_long => self.finish(SampleState::Stopped, at).await,
+            // Not saved without the check: asked again at the next look.
+            Err(NoAnswer) => {}
         }
     }
 
@@ -852,11 +942,8 @@ impl Actor {
         }
         match msg {
             ClientMessage::GetAiUsage(g) => {
-                if (self.seams.engagement)(g.engagement_id.clone())
-                    .await
-                    .is_none()
-                {
-                    return error(id, ErrorCode::NotFound, "unknown engagement");
+                if let Err((code, why)) = self.known(&g.engagement_id).await {
+                    return error(id, code, why);
                 }
                 self.view(id, &g.engagement_id, g.sample_id.as_deref())
                     .await
@@ -908,8 +995,10 @@ impl Actor {
             return Err((ErrorCode::InvalidRequest, why));
         }
         let eid = &s.engagement_id;
-        let Some(eng) = (self.seams.engagement)(eid.clone()).await else {
-            return refuse(ErrorCode::NotAuthorised, "unknown engagement");
+        let eng = match self.ask(eid).await {
+            Ok(Some(e)) => e,
+            Ok(None) => return refuse(ErrorCode::NotAuthorised, "unknown engagement"),
+            Err(NoAnswer) => return refuse(ErrorCode::Unavailable, NO_ANSWER),
         };
         if let Some(why) = not_allowed(&eng, &eng.scope, self.seams.clock.now_ms()) {
             return Err((ErrorCode::NotAuthorised, why));
@@ -937,9 +1026,20 @@ impl Actor {
                 "no such interface, or it cannot be sampled",
             );
         }
+        let capture = Arc::clone(&self.seams.capture);
+        let own_macs = blocking(move || capture.own_macs())
+            .await
+            .unwrap_or_default();
+        // Without it this Mac would be counted as a device, and the live capture could not tell
+        // the mirrored frames from this Mac's own.
+        if !own_macs.iter().any(|(name, _)| *name == s.interface) {
+            return refuse(
+                ErrorCode::Unavailable,
+                "cannot read the MAC address of this interface, so it cannot be sampled",
+            );
+        }
         let (capture, interface) = (Arc::clone(&self.seams.capture), s.interface.clone());
-        let opened = blocking(move || (capture.own_macs(), capture.open(&interface))).await;
-        let Some((own_macs, feed)) = opened else {
+        let Some(feed) = blocking(move || capture.open(&interface)).await else {
             return refuse(ErrorCode::Internal, "cannot open the interface");
         };
         let feed = feed.map_err(|e| match e {
@@ -979,21 +1079,22 @@ impl Actor {
         let shared = Arc::new(Shared::new(
             SamplerConfig {
                 scope: eng.scope.clone(),
-                own_macs,
+                own_macs: own_macs.into_iter().map(|(_, mac)| mac).collect(),
                 limits: Limits::default(),
             },
             planned_end_ms,
         ));
-        let (ended, counted) = spawn_threads(feed, &shared).map_err(|e| {
+        let lasts = u64::try_from(planned_end_ms - started_ms).unwrap_or(0);
+        let deadline = Deadline {
+            clock: Arc::clone(&self.seams.clock),
+            awake: seen.1 + Duration::from_millis(lasts),
+        };
+        let (ended, counted) = spawn_threads(feed, &shared, deadline).map_err(|e| {
             tracing::error!(error = %e, "cannot start the capture threads");
             (ErrorCode::Internal, "cannot start the capture".to_string())
         })?;
-        if self.commit(None, next).is_some() {
-            shared.stop.store(true, Ordering::Relaxed);
-            return refuse(ErrorCode::Internal, "cannot save the AI usage file");
-        }
-        tracing::info!(sample = %id, engagement = %eid, interface = %s.interface, planned_end_ms, "AI usage sample started");
-        self.running = Some(Running {
+        // From here on dropping it closes the capture.
+        let run = Running {
             id,
             engagement_id: eid.clone(),
             interface: s.interface.clone(),
@@ -1001,10 +1102,15 @@ impl Actor {
             scope: eng.scope,
             shared,
             ended,
-            counted,
+            counted: Some(counted),
             next_save_ms: started_ms + SAVE_EVERY_MS,
             seen,
-        });
+        };
+        if self.commit(None, next).is_some() {
+            return refuse(ErrorCode::Internal, "cannot save the AI usage file");
+        }
+        tracing::info!(sample = %run.id, engagement = %eid, interface = %s.interface, planned_end_ms, "AI usage sample started");
+        self.running = Some(run);
         Ok(())
     }
 
@@ -1055,8 +1161,8 @@ impl Actor {
         if let Some(e) = self.damaged(id) {
             return e;
         }
-        if (self.seams.engagement)(eid.clone()).await.is_none() {
-            return error(id, ErrorCode::NotFound, "unknown engagement");
+        if let Err((code, why)) = self.known(eid).await {
+            return error(id, code, why);
         }
         // The next save would bring it back.
         let running = self.running.as_ref();
@@ -1079,8 +1185,8 @@ impl Actor {
         if let Some(e) = self.damaged(id) {
             return e;
         }
-        if (self.seams.engagement)(eid.clone()).await.is_none() {
-            return error(id, ErrorCode::NotFound, "unknown engagement");
+        if let Err((code, why)) = self.known(eid).await {
+            return error(id, code, why);
         }
         if catalogue().get(&s.service_id).is_none() {
             return error(id, ErrorCode::InvalidRequest, "unknown AI service");
@@ -1098,8 +1204,9 @@ impl Actor {
         if let Some(e) = self.damaged(id) {
             return e;
         }
-        let Some(eng) = (self.seams.engagement)(eid.clone()).await else {
-            return error(id, ErrorCode::NotFound, "unknown engagement");
+        let eng = match self.known(eid).await {
+            Ok(e) => e,
+            Err((code, why)) => return error(id, code, why),
         };
         self.refresh().await;
         let Some(sample) = self.sample(eid, &g.sample_id) else {
@@ -1208,13 +1315,20 @@ mod tests {
     }
 
     /// Yields what the test sends, and is idle otherwise.
-    struct FakeFeed(smpsc::Receiver<FeedItem>);
+    struct FakeFeed {
+        items: smpsc::Receiver<FeedItem>,
+        lost: u64,
+    }
 
     impl PacketFeed for FakeFeed {
         fn next(&mut self) -> FeedItem {
-            self.0
+            self.items
                 .recv_timeout(Duration::from_millis(2))
                 .unwrap_or(FeedItem::Idle)
+        }
+
+        fn lost(&mut self) -> u64 {
+            std::mem::take(&mut self.lost)
         }
     }
 
@@ -1223,6 +1337,7 @@ mod tests {
         opened: AtomicUsize,
         feeds: Mutex<VecDeque<FakeFeed>>,
         not_ethernet: AtomicBool,
+        no_mac: AtomicBool,
     }
 
     impl Capture for FakeCapture {
@@ -1235,8 +1350,13 @@ mod tests {
             }])
         }
 
-        fn own_macs(&self) -> Vec<[u8; 6]> {
-            vec![OWN]
+        fn own_macs(&self) -> Vec<(String, [u8; 6])> {
+            let sampled = if self.no_mac.load(Ordering::SeqCst) {
+                "en0"
+            } else {
+                "en7"
+            };
+            vec![(sampled.into(), OWN)]
         }
 
         fn open(&self, _: &str) -> Result<Box<dyn PacketFeed>, OpenError> {
@@ -1271,7 +1391,10 @@ mod tests {
         clock: Arc<FakeClock>,
         capture: Arc<FakeCapture>,
         eng: Arc<Mutex<Engagement>>,
+        /// The engagement reader does not answer.
+        eng_hangs: Arc<AtomicBool>,
         dir: tempfile::TempDir,
+        task: JoinHandle<()>,
     }
 
     impl Rig {
@@ -1288,18 +1411,26 @@ mod tests {
             let capture = Arc::new(FakeCapture::default());
             let eng = Arc::new(Mutex::new(engagement()));
             let read = Arc::clone(&eng);
+            let eng_hangs = Arc::new(AtomicBool::new(false));
+            let hangs = Arc::clone(&eng_hangs);
             let cfg = AiUsageConfig {
                 path: dir.path().join("ai-usage.json"),
                 max_duration_s: 7_200,
                 ..AiUsageConfig::default()
             };
-            let (handle, _task) = start_with(
+            let (handle, task) = start_with(
                 &cfg,
                 allowed,
                 Seams {
                     engagement: Arc::new(move |id| {
                         let e = read.lock().unwrap().clone();
-                        Box::pin(async move { (e.id == id).then_some(e) })
+                        let hangs = hangs.load(Ordering::SeqCst);
+                        Box::pin(async move {
+                            if hangs {
+                                std::future::pending::<()>().await;
+                            }
+                            (e.id == id).then_some(e)
+                        })
                     }),
                     names: Arc::new(move |macs| {
                         let found = macs
@@ -1311,6 +1442,7 @@ mod tests {
                     clock: Arc::<FakeClock>::clone(&clock),
                     // The tests move the clock and then send a request, which looks first.
                     poll: Duration::from_secs(3_600),
+                    ask_timeout: Duration::from_millis(50),
                 },
             );
             Rig {
@@ -1318,8 +1450,16 @@ mod tests {
                 clock,
                 capture,
                 eng,
+                eng_hangs,
                 dir,
+                task,
             }
+        }
+
+        async fn call(&self, m: ClientMessage) -> ServerMessage {
+            tokio::time::timeout(Duration::from_secs(10), self.handle.call(m))
+                .await
+                .expect("an answer")
         }
 
         fn path(&self) -> PathBuf {
@@ -1332,12 +1472,16 @@ mod tests {
 
         fn feed(&self) -> smpsc::Sender<FeedItem> {
             let (tx, rx) = smpsc::channel();
-            self.capture.feeds.lock().unwrap().push_back(FakeFeed(rx));
+            self.capture
+                .feeds
+                .lock()
+                .unwrap()
+                .push_back(FakeFeed { items: rx, lost: 5 });
             tx
         }
 
         async fn start(&self, duration_s: u32) -> ServerMessage {
-            self.handle.call(start_msg("en7", duration_s)).await
+            self.call(start_msg("en7", duration_s)).await
         }
 
         /// Starts a sample of one hour and returns its id and the feed.
@@ -1348,12 +1492,12 @@ mod tests {
         }
 
         async fn get(&self, sample_id: Option<&str>) -> p::AiUsageView {
-            view(self.handle.call(get_msg(ENG, sample_id)).await)
+            view(self.call(get_msg(ENG, sample_id)).await)
         }
 
         async fn stop(&self) -> ServerMessage {
             let m = ClientMessage::StopAiSample(p::Simple { id: Some(3) });
-            self.handle.call(m).await
+            self.call(m).await
         }
 
         async fn delete(&self, sample_id: &str) -> ServerMessage {
@@ -1362,7 +1506,7 @@ mod tests {
                 engagement_id: ENG.into(),
                 sample_id: sample_id.into(),
             });
-            self.handle.call(m).await
+            self.call(m).await
         }
 
         async fn approve(&self, service_id: &str, approved: Option<bool>) -> ServerMessage {
@@ -1372,7 +1516,7 @@ mod tests {
                 service_id: service_id.into(),
                 approved,
             });
-            self.handle.call(m).await
+            self.call(m).await
         }
 
         async fn report(&self, sample_id: &str, show_device_names: bool) -> ServerMessage {
@@ -1382,7 +1526,7 @@ mod tests {
                 sample_id: sample_id.into(),
                 show_device_names,
             });
-            self.handle.call(m).await
+            self.call(m).await
         }
 
         /// One ClientHello of the chat service, from `mac` at the clock's time.
@@ -1527,7 +1671,7 @@ mod tests {
         let r = Rig::new();
         let (code, _) = refusal(r.start(7_201).await);
         assert_eq!(code, ErrorCode::InvalidRequest);
-        let (code, _) = refusal(r.handle.call(start_msg("en8", 3_600)).await);
+        let (code, _) = refusal(r.call(start_msg("en8", 3_600)).await);
         assert_eq!(code, ErrorCode::NotFound);
         assert_eq!(r.capture.opened.load(Ordering::SeqCst), 0);
 
@@ -1556,10 +1700,10 @@ mod tests {
         let r = Rig::new();
         let (id, feed) = r.started().await;
         assert_eq!(r.file().samples(ENG)[0].state, SampleState::Running);
-        feed.send(r.packet(DEV, IP, 50_000)).unwrap();
-        feed.send(r.packet(DEV, IP, 50_001)).unwrap();
         feed.send(FeedItem::Dropped(3)).unwrap();
         feed.send(FeedItem::Dropped(4)).unwrap();
+        feed.send(r.packet(DEV, IP, 50_000)).unwrap();
+        feed.send(r.packet(DEV, IP, 50_001)).unwrap();
         r.counted(2).await;
         // The running sample already shows live rows.
         assert_eq!(r.get(Some(&id)).await.samples[0].rows[0].connections, 2);
@@ -1567,12 +1711,14 @@ mod tests {
         r.clock.advance(3_600_000);
         // Sent after the end, before anybody looked: not counted.
         r.clock.advance(1);
-        feed.send(r.packet(DEV, IP, 50_002)).unwrap();
+        // It may already have closed the capture itself.
+        let _ = feed.send(r.packet(DEV, IP, 50_002));
         let v = r.get(Some(&id)).await;
         assert!(v.running.is_none());
         let s = &v.samples[0];
         assert_eq!((s.state.as_str(), s.ended_ms), ("done", Some(T0 + HOUR)));
-        assert_eq!(s.totals.capture_dropped, 7);
+        // The last five were lost after the last regular report.
+        assert_eq!(s.totals.capture_dropped, 3 + 4 + 5);
         assert_eq!((s.rows_total, s.rows.len()), (1, 1));
         let row = &s.rows[0];
         assert_eq!((row.device.as_str(), row.connections), (DEV_KEY, 2));
@@ -1713,6 +1859,7 @@ mod tests {
                 capture: Arc::<FakeCapture>::clone(&r.capture),
                 clock: Arc::<FakeClock>::clone(&clock),
                 poll: Duration::from_millis(5),
+                ask_timeout: Duration::from_secs(5),
             },
         );
         view(handle.call(start_msg("en7", 900)).await);
@@ -1836,7 +1983,7 @@ mod tests {
         let r = Rig::new();
         r.eng.lock().unwrap().id = "eng-other".into();
         for reply in [
-            r.handle.call(get_msg(ENG, None)).await,
+            r.call(get_msg(ENG, None)).await,
             r.approve(CHAT, Some(true)).await,
             r.delete("ais-1").await,
             r.report("ais-1", false).await,
@@ -1852,8 +1999,8 @@ mod tests {
         assert!(!r.handle.enabled);
         let list = ClientMessage::ListCaptureInterfaces(p::Simple { id: None });
         for reply in [
-            r.handle.call(get_msg(ENG, None)).await,
-            r.handle.call(list).await,
+            r.call(get_msg(ENG, None)).await,
+            r.call(list).await,
             r.start(3_600).await,
             r.stop().await,
         ] {
@@ -1956,8 +2103,12 @@ mod tests {
         items.send(FeedItem::End).unwrap();
         let shared = shared();
         let (tx, _queue) = sync_channel(2);
-        assert_eq!(read(&mut FakeFeed(rx), &tx, &shared), FeedEnd::End);
-        assert_eq!(shared.dropped.load(Ordering::SeqCst), 3);
+        assert_eq!(
+            read(&mut fake_feed(rx), &tx, &shared, &deadline(HOUR)),
+            FeedEnd::End
+        );
+        // Three did not fit, and the feed itself lost five.
+        assert_eq!(shared.dropped.load(Ordering::SeqCst), 3 + 5);
     }
 
     #[test]
@@ -1971,7 +2122,7 @@ mod tests {
             .unwrap();
         let (tx, queue) = sync_channel(2);
         drop(queue);
-        let end = read(&mut FakeFeed(rx), &tx, &shared());
+        let end = read(&mut fake_feed(rx), &tx, &shared(), &deadline(HOUR));
         assert!(matches!(end, FeedEnd::Error(_)));
     }
 
@@ -1981,7 +2132,176 @@ mod tests {
             own_macs: vec![],
             limits: Limits::default(),
         };
-        Shared::new(cfg, T0)
+        Shared::new(cfg, T0 + HOUR)
+    }
+
+    fn fake_feed(items: smpsc::Receiver<FeedItem>) -> FakeFeed {
+        FakeFeed { items, lost: 5 }
+    }
+
+    fn deadline(awake_ms: i64) -> Deadline {
+        Deadline {
+            clock: FakeClock::new(),
+            awake: Duration::from_millis(awake_ms as u64),
+        }
+    }
+
+    /// Waits until the reading thread has let go of the feed.
+    async fn released(feed: &smpsc::Sender<FeedItem>) {
+        for _ in 0..1_000 {
+            if feed.send(FeedItem::Idle).is_err() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        panic!("the capture is still open");
+    }
+
+    #[tokio::test]
+    async fn capture_closes_when_the_actor_dies() {
+        let r = Rig::new();
+        let (_, feed) = r.started().await;
+        r.task.abort();
+        released(&feed).await;
+    }
+
+    #[tokio::test]
+    async fn capture_closes_at_the_planned_end_on_its_own() {
+        // The rig's actor looks only when asked, and nobody asks.
+        let r = Rig::new();
+        let (_, feed) = r.started().await;
+        r.clock.advance(3_600_000);
+        released(&feed).await;
+        assert_eq!(r.file().samples(ENG)[0].state, SampleState::Running);
+        assert_eq!(r.get(None).await.samples[0].state, "done");
+    }
+
+    #[test]
+    fn reading_ends_at_the_deadline_even_with_the_clock_set_back() {
+        let (_items, rx) = smpsc::channel();
+        let (tx, _queue) = sync_channel(2);
+        let d = deadline(1_000);
+        let clock = FakeClock::new();
+        clock.advance(1_000);
+        clock.sleep_mac(-HOUR);
+        let d = Deadline { clock, ..d };
+        let shared = Arc::new(shared());
+        let stop = Arc::clone(&shared);
+        // So that a failure does not hang the test.
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(1));
+            stop.stop.store(true, Ordering::SeqCst);
+        });
+        let end = read(&mut fake_feed(rx), &tx, &shared, &d);
+        assert_eq!(end, FeedEnd::Planned);
+    }
+
+    #[tokio::test]
+    async fn clock_set_backwards_ends_the_sample_interrupted() {
+        let r = Rig::new();
+        let (_, _feed) = r.started().await;
+        r.clock.advance(10_000);
+        r.get(None).await;
+        r.clock.sleep_mac(-HOUR);
+        let v = r.get(None).await;
+        assert_eq!(v.samples[0].state, "interrupted");
+        assert_eq!(v.samples[0].ended_ms, Some(T0 + 10_000));
+    }
+
+    #[tokio::test]
+    async fn start_is_refused_when_the_interface_has_no_readable_mac() {
+        let r = Rig::new();
+        r.capture.no_mac.store(true, Ordering::SeqCst);
+        let (code, text) = refusal(r.start(3_600).await);
+        assert_eq!(code, ErrorCode::Unavailable);
+        assert!(text.contains("MAC address"), "{text}");
+        assert_eq!(r.capture.opened.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_busy_assess_actor_does_not_hang_requests() {
+        let r = Rig::new();
+        r.eng_hangs.store(true, Ordering::SeqCst);
+        for reply in [
+            r.start(3_600).await,
+            r.call(get_msg(ENG, None)).await,
+            r.approve(CHAT, Some(true)).await,
+            r.delete("ais-1").await,
+            r.report("ais-1", false).await,
+        ] {
+            assert_eq!(refusal(reply).0, ErrorCode::Unavailable);
+        }
+        assert_eq!(r.capture.opened.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn an_unanswered_check_is_repeated_and_then_stops_the_sample() {
+        let r = Rig::new();
+        let (_, feed) = r.started().await;
+        r.eng_hangs.store(true, Ordering::SeqCst);
+        r.clock.advance(60_000);
+        assert_eq!(
+            refusal(r.call(get_msg(ENG, None)).await).0,
+            ErrorCode::Unavailable
+        );
+        // Nothing is saved without the check, and the sample goes on for one more interval.
+        r.eng_hangs.store(false, Ordering::SeqCst);
+        assert!(r.get(None).await.running.is_some());
+
+        r.eng_hangs.store(true, Ordering::SeqCst);
+        r.clock.advance(120_000);
+        assert_eq!(
+            refusal(r.call(get_msg(ENG, None)).await).0,
+            ErrorCode::Unavailable
+        );
+        released(&feed).await;
+        assert_eq!(r.file().samples(ENG)[0].state, SampleState::Stopped);
+    }
+
+    #[tokio::test]
+    async fn planned_end_does_not_wait_for_the_assess_actor() {
+        let r = Rig::new();
+        let (_, _feed) = r.started().await;
+        r.eng_hangs.store(true, Ordering::SeqCst);
+        r.clock.advance(3_600_000);
+        // It ran its whole time, and the last check allowed it.
+        assert!(matches!(r.stop().await, ServerMessage::Ok(_)));
+        assert_eq!(r.file().samples(ENG)[0].state, SampleState::Done);
+    }
+
+    #[tokio::test]
+    async fn a_cut_short_sample_ends_when_the_file_was_last_written() {
+        let dir = stored(vec![record("ais-1", SampleState::Running, vec![])]);
+        let written = std::time::UNIX_EPOCH + Duration::from_millis(T0 as u64 - 5_000);
+        std::fs::File::options()
+            .write(true)
+            .open(dir.path().join("ai-usage.json"))
+            .and_then(|f| f.set_modified(written))
+            .unwrap();
+        let v = Rig::in_dir(dir).get(None).await;
+        assert_eq!(v.samples[0].state, "interrupted");
+        assert_eq!(v.samples[0].ended_ms, Some(T0 - 5_000));
+    }
+
+    #[tokio::test]
+    async fn report_too_large_for_a_frame_is_unavailable() {
+        // Every backslash takes two bytes in the JSON reply.
+        let mut rec = record(
+            "ais-1",
+            SampleState::Done,
+            (0..150).map(|n| row(n, 1)).collect(),
+        );
+        for row in &rec.rows {
+            rec.names.insert(row.device.clone(), "\\".repeat(4_000));
+        }
+        let r = Rig::in_dir(stored(vec![rec]));
+        let (code, text) = refusal(r.report("ais-1", true).await);
+        assert_eq!(code, ErrorCode::Unavailable);
+        assert!(text.contains("too large"), "{text}");
+        assert!(matches!(
+            r.report("ais-1", false).await,
+            ServerMessage::AiUsageReport(_)
+        ));
     }
 
     /// The actor's constructor takes its configuration and [`Seams`] only: an engagement reader, a
@@ -1999,6 +2319,7 @@ mod tests {
                 capture: _,
                 clock: _,
                 poll: _,
+                ask_timeout: _,
             } = s;
         };
         // The readers can only be asked: a sample runs from start to end with nothing else.
