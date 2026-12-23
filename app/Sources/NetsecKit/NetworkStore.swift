@@ -38,6 +38,8 @@ public final class NetworkStore {
     public let external = ExternalModel()
     /// The NIS2 readiness page.
     public let nis2 = Nis2Model()
+    /// The AI Usage page.
+    public let aiUsage = AiUsageModel()
     public let imports = ImportModel()
     /// Bumped on every change so views can animate or throttle.
     public private(set) var revision: UInt64 = 0
@@ -96,6 +98,14 @@ public final class NetworkStore {
             }
             self.request(make, reply: reply)
         }
+        aiUsage.send = { [weak self] make, reply in
+            guard let self else { return }
+            guard self.client.state.isConnected else {
+                reply(.error(ErrorMsg(id: nil, code: ErrorCode.unavailable.rawValue, message: "Not connected to the daemon.")))
+                return
+            }
+            self.request(make, reply: reply)
+        }
         imports.send = { [weak self] make, reply in
             guard let self else { return }
             guard self.client.state.isConnected else {
@@ -146,6 +156,10 @@ public final class NetworkStore {
         let nis2Engagement = nis2.engagementID
         nis2.reset()
         nis2.supported = client.capabilities.contains("nis2")
+        // The page keeps showing the same engagement across a reconnect.
+        let aiUsageEngagement = aiUsage.engagementID
+        aiUsage.reset()
+        aiUsage.supported = client.capabilities.contains("ai_usage")
         var topics: [Topic] = [.flows, .apps, .dns, .status, .findings, .rules, .devices]
         if assess.supported == true { topics.append(.assess) }
         if tlsi.supported == true { topics.append(.tlsi) }
@@ -157,6 +171,7 @@ public final class NetworkStore {
         if intel.supported == true { intel.refresh() }
         if external.supported == true, let id = externalEngagement { external.load(id) }
         if nis2.supported == true, let id = nis2Engagement { nis2.load(id) }
+        if aiUsage.supported == true, let id = aiUsageEngagement { aiUsage.load(engagement: id) }
     }
 
     private func failPending(_ message: String) {
@@ -435,6 +450,7 @@ public final class NetworkStore {
             // it could not read). An import waiting for a reply must not wait forever.
             imports.unmatchedError(e)
             nis2.unmatchedError(e)
+            aiUsage.unmatchedError(e)
         case .tlsiStatus:
             tlsi.apply(msg)
         case .intelStatus:

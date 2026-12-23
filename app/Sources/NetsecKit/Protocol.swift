@@ -733,6 +733,12 @@ public enum ServerMessage: Sendable {
     case nis2(Nis2Snapshot)
     /// Reply to `get_nis2_report`.
     case nis2Report(ReportReply)
+    /// Reply to `get_ai_usage`, `start_ai_sample`, `stop_ai_sample`, `delete_ai_sample` and `set_ai_approved`.
+    case aiUsage(AiUsageView)
+    /// Reply to `list_capture_interfaces`.
+    case captureInterfaces(CaptureInterfaces)
+    /// Reply to `get_ai_usage_report`.
+    case aiUsageReport(ReportReply)
     /// Replies of the result import (`import_begin`, `import_finish`, `import_commit`, `get_imports`).
     case importSession(ImportSession)
     case importPreview(ImportPreview)
@@ -767,6 +773,9 @@ public enum ServerMessage: Sendable {
         case .externalPosture(let m): m.id
         case .nis2(let m): m.id
         case .nis2Report(let m): m.id
+        case .aiUsage(let m): m.id
+        case .captureInterfaces(let m): m.id
+        case .aiUsageReport(let m): m.id
         case .importSession(let m): m.id
         case .importPreview(let m): m.id
         case .importResult(let m): m.id
@@ -817,6 +826,9 @@ extension ServerMessage: Decodable {
         case "external_posture": self = .externalPosture(try ExternalPosture(from: decoder))
         case "nis2": self = .nis2(try Nis2Snapshot(from: decoder))
         case "nis2_report": self = .nis2Report(try ReportReply(from: decoder))
+        case "ai_usage": self = .aiUsage(try AiUsageView(from: decoder))
+        case "capture_interfaces": self = .captureInterfaces(try CaptureInterfaces(from: decoder))
+        case "ai_usage_report": self = .aiUsageReport(try ReportReply(from: decoder))
         case "import_session": self = .importSession(try ImportSession(from: decoder))
         case "import_preview": self = .importPreview(try ImportPreview(from: decoder))
         case "import_result": self = .importResult(try ImportResult(from: decoder))
@@ -900,6 +912,16 @@ public enum ClientMessage: Sendable {
     /// `answer: nil` clears the answer (encoded as `"answer": null`).
     case setNis2Answer(id: UInt64, engagementID: String, controlID: String, answer: Nis2Answer?)
     case getNis2Report(id: UInt64, engagementID: String)
+    // AI usage sample. Send only to a daemon with the `ai_usage` capability.
+    /// Only the sample named by `sampleId` comes with its rows.
+    case getAiUsage(id: UInt64, engagementId: String, sampleId: String?)
+    case listCaptureInterfaces(id: UInt64)
+    case startAiSample(id: UInt64, engagementId: String, interface: String, durationS: UInt32)
+    case stopAiSample(id: UInt64)
+    case deleteAiSample(id: UInt64, engagementId: String, sampleId: String)
+    /// `approved: nil` is "not set" (encoded as `"approved": null`).
+    case setAiApproved(id: UInt64, engagementId: String, serviceId: String, approved: Bool?)
+    case getAiUsageReport(id: UInt64, engagementId: String, sampleId: String, showDeviceNames: Bool)
     case importBegin(id: UInt64, engagementId: String, tool: ImportTool, fileName: String, fileSha256: String,
                      minSeverity: Severity, scanner: String?, scanStartedMs: Int64?, scanEndedMs: Int64?)
     /// At most 512 hosts.
@@ -1028,6 +1050,24 @@ public enum ClientMessage: Sendable {
              "answer": answer?.wireObject ?? NSNull()]
         case .getNis2Report(let id, let eid):
             ["type": "get_nis2_report", "id": id, "engagement_id": eid]
+        case .getAiUsage(let id, let eid, let sid):
+            ["type": "get_ai_usage", "id": id, "engagement_id": eid]
+                .merging(sid.map { ["sample_id": $0] } ?? [:]) { a, _ in a }
+        case .listCaptureInterfaces(let id):
+            ["type": "list_capture_interfaces", "id": id]
+        case .startAiSample(let id, let eid, let interface, let duration):
+            ["type": "start_ai_sample", "id": id, "engagement_id": eid, "interface": interface,
+             "duration_s": duration]
+        case .stopAiSample(let id):
+            ["type": "stop_ai_sample", "id": id]
+        case .deleteAiSample(let id, let eid, let sid):
+            ["type": "delete_ai_sample", "id": id, "engagement_id": eid, "sample_id": sid]
+        case .setAiApproved(let id, let eid, let service, let approved):
+            ["type": "set_ai_approved", "id": id, "engagement_id": eid, "service_id": service,
+             "approved": approved.map { $0 as Any } ?? NSNull()]
+        case .getAiUsageReport(let id, let eid, let sid, let names):
+            ["type": "get_ai_usage_report", "id": id, "engagement_id": eid, "sample_id": sid,
+             "show_device_names": names]
         case .importBegin(let id, let eid, let tool, let fileName, let sha, let minSeverity,
                           let scanner, let started, let ended):
             ["type": "import_begin", "id": id, "engagement_id": eid, "tool": tool.rawValue,
@@ -1333,6 +1373,139 @@ public struct CveDbStatus: Codable, Sendable, Hashable {
     }
 }
 public struct ReportReply: Codable, Sendable { public var id: UInt64?; public var html: String }
+
+// MARK: AI usage
+
+/// One AI service of the catalogue. `kind` is `chat`, `api`, `coding` or `other`.
+public struct AiService: Codable, Sendable, Hashable, Identifiable {
+    public var id: String
+    public var name: String
+    public var vendor: String
+    public var kind: String
+
+    public init(id: String, name: String, vendor: String, kind: String) {
+        self.id = id; self.name = name; self.vendor = vendor; self.kind = kind
+    }
+}
+
+/// Totals of a whole run.
+public struct AiTotals: Codable, Sendable, Hashable {
+    public var devices: UInt64
+    public var connectionsSeen: UInt64
+    public var connectionsMatched: UInt64
+    public var overLimit: UInt64
+    public var ipv6Unattributed: UInt64
+    public var sharedAddress: UInt64
+    public var captureDropped: UInt64
+
+    public init(devices: UInt64 = 0, connectionsSeen: UInt64 = 0, connectionsMatched: UInt64 = 0,
+                overLimit: UInt64 = 0, ipv6Unattributed: UInt64 = 0, sharedAddress: UInt64 = 0,
+                captureDropped: UInt64 = 0) {
+        self.devices = devices; self.connectionsSeen = connectionsSeen
+        self.connectionsMatched = connectionsMatched; self.overLimit = overLimit
+        self.ipv6Unattributed = ipv6Unattributed; self.sharedAddress = sharedAddress
+        self.captureDropped = captureDropped
+    }
+}
+
+/// One device's use of one service. `device` is a MAC, or an IPv4 address behind a router.
+public struct AiRow: Codable, Sendable, Hashable {
+    public var device: String
+    public var name: String?
+    public var ip: String
+    public var serviceId: String
+    public var connections: UInt64
+    public var lookups: UInt64
+    public var bytesUp: UInt64
+    public var bytesDown: UInt64
+    public var firstMs: Int64
+    public var lastMs: Int64
+
+    public init(device: String, name: String? = nil, ip: String, serviceId: String, connections: UInt64,
+                lookups: UInt64, bytesUp: UInt64, bytesDown: UInt64, firstMs: Int64, lastMs: Int64) {
+        self.device = device; self.name = name; self.ip = ip; self.serviceId = serviceId
+        self.connections = connections; self.lookups = lookups; self.bytesUp = bytesUp
+        self.bytesDown = bytesDown; self.firstMs = firstMs; self.lastMs = lastMs
+    }
+}
+
+/// One saved sample. `state` is `running`, `done`, `stopped` or `interrupted`.
+public struct AiSample: Codable, Sendable, Hashable, Identifiable {
+    public var id: String
+    public var interface: String
+    public var startedMs: Int64
+    public var endedMs: Int64?
+    public var plannedEndMs: Int64
+    public var state: String
+    public var byAddressOnly: Bool
+    public var totals: AiTotals
+    /// Empty unless `get_ai_usage` named this sample; the daemon may leave rows out.
+    public var rows: [AiRow]
+    /// How many rows the sample has, whether or not they are sent.
+    public var rowsTotal: UInt64
+
+    public init(id: String, interface: String, startedMs: Int64, endedMs: Int64? = nil, plannedEndMs: Int64,
+                state: String, byAddressOnly: Bool, totals: AiTotals, rows: [AiRow], rowsTotal: UInt64) {
+        self.id = id; self.interface = interface; self.startedMs = startedMs; self.endedMs = endedMs
+        self.plannedEndMs = plannedEndMs; self.state = state; self.byAddressOnly = byAddressOnly
+        self.totals = totals; self.rows = rows; self.rowsTotal = rowsTotal
+    }
+}
+
+/// The sample in progress, of this or another engagement.
+public struct AiRunning: Codable, Sendable, Hashable {
+    public var sampleId: String
+    public var engagementId: String
+    public var interface: String
+    public var startedMs: Int64
+    public var plannedEndMs: Int64
+    public var totals: AiTotals
+
+    public init(sampleId: String, engagementId: String, interface: String, startedMs: Int64,
+                plannedEndMs: Int64, totals: AiTotals) {
+        self.sampleId = sampleId; self.engagementId = engagementId; self.interface = interface
+        self.startedMs = startedMs; self.plannedEndMs = plannedEndMs; self.totals = totals
+    }
+}
+
+/// An engagement's AI usage: its samples (newest first), approvals and the running sample.
+public struct AiUsageView: Codable, Sendable, Hashable {
+    public var id: UInt64?
+    public var engagementId: String
+    public var catalogueVersion: String
+    /// `draft` while the service catalogue has not been reviewed.
+    public var catalogueStatus: String
+    public var services: [AiService]
+    /// Service id to the client's answer; an absent service is not set.
+    public var approved: [String: Bool]
+    public var samples: [AiSample]
+    public var running: AiRunning?
+    /// Why samples cannot be read or started, when they cannot.
+    public var unavailable: String?
+
+    public init(id: UInt64? = nil, engagementId: String, catalogueVersion: String, catalogueStatus: String,
+                services: [AiService], approved: [String: Bool], samples: [AiSample],
+                running: AiRunning? = nil, unavailable: String? = nil) {
+        self.id = id; self.engagementId = engagementId; self.catalogueVersion = catalogueVersion
+        self.catalogueStatus = catalogueStatus; self.services = services; self.approved = approved
+        self.samples = samples; self.running = running; self.unavailable = unavailable
+    }
+}
+
+/// An interface a sample can run on.
+public struct CaptureInterface: Codable, Sendable, Hashable, Identifiable {
+    public var name: String
+    public var description: String?
+    public var wired: Bool
+    /// A mirror port adapter usually has none.
+    public var hasAddress: Bool
+    public var id: String { name }
+}
+
+public struct CaptureInterfaces: Codable, Sendable {
+    public var id: UInt64?
+    public var interfaces: [CaptureInterface]
+}
 
 // MARK: TLS inspection
 
