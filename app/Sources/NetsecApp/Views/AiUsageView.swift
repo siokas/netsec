@@ -202,8 +202,27 @@ struct AiUsagePage: View {
                 .background(Color.red.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
             }
             if let running = shown?.running { runningCard(running) }
+            if shown != nil { limits }
         }
         .padding(12)
+    }
+
+    /// The same lines as in the report.
+    private var limits: some View {
+        DisclosureGroup("Limits") {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(AiUsageModel.limits, id: \.self) { line in
+                        Label(line, systemImage: "info.circle")
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .textSelection(.enabled)
+            }
+            .frame(height: 160)
+        }
+        .font(.callout)
     }
 
     private func runningCard(_ r: AiRunning) -> some View {
@@ -379,7 +398,7 @@ private struct AiSampleDetail: View {
                         .font(.callout)
                 }
                 if let notice = AiUsageModel.rowsNotice(sample) {
-                    Label("Rows: \(notice). Device and service figures cover only the rows shown.",
+                    Label("Rows: \(notice). Device and service figures cover only the rows shown. Device numbers are shown only when all rows are loaded.",
                           systemImage: "info.circle")
                         .font(.callout)
                 }
@@ -389,8 +408,9 @@ private struct AiSampleDetail: View {
 
             if sample.rows.isEmpty {
                 if sample.rowsTotal == 0 {
-                    ContentUnavailableView("No AI Service Use", systemImage: "sparkles",
-                                           description: Text("No device used a known AI service."))
+                    let empty = AiUsageModel.emptyText(sample)
+                    ContentUnavailableView(empty.title, systemImage: "sparkles",
+                                           description: Text(empty.description))
                 } else if loadFailed {
                     ContentUnavailableView("Rows Not Loaded", systemImage: "exclamationmark.triangle")
                 } else {
@@ -407,7 +427,7 @@ private struct AiSampleDetail: View {
     private var totals: String {
         let t = sample.totals
         var parts = ["Devices: \(t.devices.formatted())",
-                     "connections seen: \(t.connectionsSeen.formatted())",
+                     "connections to public addresses on port 443: \(t.connectionsSeen.formatted())",
                      "matched: \(t.connectionsMatched.formatted())",
                      "dropped packets: \(t.captureDropped.formatted())"]
         if t.sharedAddress > 0 { parts.append("not counted (shared address): \(t.sharedAddress.formatted())") }
@@ -421,8 +441,7 @@ private struct AiSampleDetail: View {
     }
 
     private func title(_ g: AiDeviceGroup) -> String {
-        let name = g.name.map { "\($0) (\(g.ip))" } ?? g.ip
-        return "\(name) — \(g.connections.formatted()) connections, \(AiUsageModel.bytes(g.bytesUp)) uploaded, \(AiUsageModel.bytes(g.bytesDown)) downloaded"
+        "\(AiUsageModel.deviceTitle(g, in: sample)) — \(g.connections.formatted()) connections, \(AiUsageModel.bytes(g.bytesUp)) uploaded, \(AiUsageModel.bytes(g.bytesDown)) downloaded"
     }
 
     private func rows(_ g: AiDeviceGroup) -> [AiTableRow] {

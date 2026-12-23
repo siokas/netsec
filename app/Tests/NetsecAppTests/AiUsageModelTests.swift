@@ -191,6 +191,41 @@ struct AiUsageModelTests {
         #expect(AiUsageModel.rowsNotice(sample("s", total: 3)) == nil)
     }
 
+    @Test func deviceNumbersFollowTheReport() {
+        // The report numbers by uploaded bytes, then by device key.
+        let rows = [row("bb", "x", up: 5), row("aa", "x", up: 5), row("cc", "x", up: 9, ip: "10.0.0.9", name: "pc")]
+        let all = sample("s", rows: rows)
+        let groups = AiUsageModel.byDevice(all)
+        #expect(groups.map(\.device) == ["cc", "aa", "bb"] && groups.map(\.number) == [1, 2, 3])
+        #expect(AiUsageModel.deviceTitle(groups[0], in: all) == "Device 1: pc (10.0.0.9)")
+        #expect(AiUsageModel.deviceTitle(groups[1], in: all) == "Device 2: 10.0.0.2")
+        // Rows left out could change the order.
+        let some = sample("s", rows: rows, total: 4)
+        #expect(AiUsageModel.deviceTitle(groups[0], in: some) == "pc (10.0.0.9)")
+    }
+
+    @Test func anEmptySampleIsNotACleanResult() {
+        var s = sample("s")
+        #expect(AiUsageModel.emptyText(s).description == "No traffic from devices in scope was captured, so this sample says nothing about AI use. Check the mirror port.")
+        s.state = "running"
+        #expect(AiUsageModel.emptyText(s).title == "No Traffic Captured")
+        s.totals.connectionsSeen = 1
+        #expect(AiUsageModel.emptyText(s).title == "No AI Service Use So Far")
+        #expect(AiUsageModel.emptyText(s).description == "No device used a known AI service so far.")
+        s.state = "done"
+        #expect(AiUsageModel.emptyText(s).title == "No AI Service Use")
+        #expect(AiUsageModel.emptyText(s).description == "No device used a known AI service.")
+    }
+
+    /// The report includes this file; the page has its own copy of the text.
+    @Test func limitsAreTheReportsLimits() throws {
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("crates/aiusage/src/limits.txt")
+        let lines = try String(contentsOf: file, encoding: .utf8).split(separator: "\n").map(String.init)
+        #expect(!lines.isEmpty && AiUsageModel.limits == lines)
+    }
+
     // MARK: Selection and rows
 
     @Test func loadSelectsTheNewestSampleAndAsksForItsRows() throws {
@@ -358,6 +393,35 @@ struct AiUsageModelTests {
         }
         let result = await task.value
         guard case .failure = result else { Issue.record("expected a failure"); return }
+        #expect(!h.model.isBusy)
+    }
+
+    @Test func aLateReportReplyDoesNotFillANewerRequest() async throws {
+        let h = Harness()
+        let named = Task { await h.model.report(engagement: "e1", sampleId: "s", showDeviceNames: true) }
+        while h.sent.isEmpty { await Task.yield() }
+        h.model.unmatchedError(ErrorMsg(id: nil, code: "rate_limited", message: "slow down"))
+        guard case .failure = await named.value else { Issue.record("expected a failure"); return }
+
+        let numbered = Task { await h.model.report(engagement: "e1", sampleId: "s", showDeviceNames: false) }
+        while h.sent.count < 2 { await Task.yield() }
+        h.reply(0, .aiUsageReport(ReportReply(id: 1, html: "names")))
+        #expect(h.model.isBusy)
+        h.reply(1, .aiUsageReport(ReportReply(id: 2, html: "numbers")))
+        #expect(await numbered.value == .success("numbers"))
+        #expect(!h.model.isBusy)
+    }
+
+    @Test func anUnmatchedErrorEndsAReportAndAPendingStart() async {
+        let h = Harness()
+        h.loaded([])
+        let before = h.sent.count
+        let task = Task { await h.model.report(engagement: "e1", sampleId: "s", showDeviceNames: false) }
+        while h.sent.count == before { await Task.yield() }
+        h.model.start(engagement: "e1", interface: "en7", durationS: 900)
+        h.model.unmatchedError(ErrorMsg(id: nil, code: "rate_limited", message: "slow down"))
+        guard case .failure = await task.value else { Issue.record("expected a failure"); return }
+        #expect(h.model.actionError == "The daemon refused the request: slow down")
         #expect(!h.model.isBusy)
     }
 

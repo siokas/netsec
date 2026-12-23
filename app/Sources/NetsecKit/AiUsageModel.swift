@@ -7,6 +7,8 @@ import Observation
 /// One device's rows of a sample.
 public struct AiDeviceGroup: Sendable, Hashable, Identifiable {
     public var device: String
+    /// The N of the report's "Device N", when all rows of the sample are here.
+    public var number: Int
     public var name: String?
     /// The latest address.
     public var ip: String
@@ -57,7 +59,7 @@ public final class AiUsageModel {
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var polling = false
     /// The report request waiting for its reply.
-    private var pendingReport: CheckedContinuation<Result<String, RequestError>, Never>?
+    private var pendingReport: (token: Int, continuation: CheckedContinuation<Result<String, RequestError>, Never>)?
     /// A request is waiting for the daemon.
     public var isBusy: Bool { !inFlight.isEmpty || pendingReport != nil }
 
@@ -81,17 +83,14 @@ public final class AiUsageModel {
     }
 
     /// An error the daemon could not tie to a request (a frame it refused before reading its
-    /// id, or rate limiting). If a request of the page is waiting, it is the one refused.
+    /// id, or rate limiting). Every request of the page that is waiting ends with it.
     public func unmatchedError(_ e: ErrorMsg) {
         polling = false
         guard isBusy else { return }
         let message = "The daemon refused the request: \(e.message)"
+        if !inFlight.isEmpty { actionError = message }
         inFlight = []
-        if pendingReport != nil {
-            finishReport(.failure(RequestError(message: message, code: ErrorCode(rawValue: e.code))))
-        } else {
-            actionError = message
-        }
+        finishReport(.failure(RequestError(message: message, code: ErrorCode(rawValue: e.code))))
     }
 
     public func clearError() { actionError = nil }
@@ -150,13 +149,15 @@ public final class AiUsageModel {
     public func report(engagement: String, sampleId: String, showDeviceNames: Bool) async -> Result<String, RequestError> {
         guard let send else { return .failure(RequestError(message: "Not connected to the daemon.")) }
         guard pendingReport == nil else { return .failure(RequestError(message: "A report is already being made.")) }
-        let asked = generation
+        nextToken += 1
+        let token = nextToken
         return await withCheckedContinuation { continuation in
-            pendingReport = continuation
+            pendingReport = (token, continuation)
             send({
                 .getAiUsageReport(id: $0, engagementId: engagement, sampleId: sampleId, showDeviceNames: showDeviceNames)
             }) { [weak self] reply in
-                guard let self, asked == self.generation else { return }
+                // A late reply must not end a newer request, which may have asked for no names.
+                guard let self, self.pendingReport?.token == token else { return }
                 switch reply {
                 case .aiUsageReport(let r):
                     self.finishReport(.success(r.html))
@@ -255,23 +256,61 @@ public final class AiUsageModel {
     private func finishReport(_ result: Result<String, RequestError>) {
         let waiting = pendingReport
         pendingReport = nil
-        waiting?.resume(returning: result)
+        waiting?.continuation.resume(returning: result)
     }
 
     // MARK: Pure helpers
 
-    /// A sample's rows by device, the biggest uploader first.
+    /// A sample's rows by device, the biggest uploader first, numbered as in the report.
     public nonisolated static func byDevice(_ sample: AiSample) -> [AiDeviceGroup] {
         Dictionary(grouping: sample.rows, by: \.device).map { device, rows in
             let sorted = rows.sorted { ($1.bytesUp, $0.serviceId) < ($0.bytesUp, $1.serviceId) }
             return AiDeviceGroup(
-                device: device, name: sorted.lazy.compactMap(\.name).first,
+                device: device, number: 0, name: sorted.lazy.compactMap(\.name).first,
                 ip: sorted.max { $0.lastMs < $1.lastMs }?.ip ?? "", rows: sorted,
                 connections: sum(sorted, \.connections), lookups: sum(sorted, \.lookups),
                 bytesUp: sum(sorted, \.bytesUp), bytesDown: sum(sorted, \.bytesDown))
         }
         .sorted { ($1.bytesUp, $0.device) < ($0.bytesUp, $1.device) }
+        .enumerated().map { index, group in
+            var group = group
+            group.number = index + 1
+            return group
+        }
     }
+
+    /// "Device 2: reception-pc (10.0.0.5)". Without the number when rows were left out, as the
+    /// report's order can then differ.
+    public nonisolated static func deviceTitle(_ group: AiDeviceGroup, in sample: AiSample) -> String {
+        let name = group.name.map { "\($0) (\(group.ip))" } ?? group.ip
+        return rowsNotice(sample) == nil ? "Device \(group.number): \(name)" : name
+    }
+
+    /// What to say in place of an empty table, as in the report. Without any traffic the sample
+    /// shows nothing, so it must not read as a clean result.
+    public nonisolated static func emptyText(_ sample: AiSample) -> (title: String, description: String) {
+        if sample.totals.connectionsSeen == 0 {
+            return ("No Traffic Captured",
+                    "No traffic from devices in scope was captured, so this sample says nothing about AI use. Check the mirror port.")
+        }
+        return sample.state == "running"
+            ? ("No AI Service Use So Far", "No device used a known AI service so far.")
+            : ("No AI Service Use", "No device used a known AI service.")
+    }
+
+    /// The report's Limits section, line by line (`crates/aiusage/src/limits.txt`; a test
+    /// compares the two).
+    public nonisolated static let limits = [
+        "Only what the mirror port carries. The switch must mirror both directions of the right ports or VLAN. Behind NAT, every device appears as one. Behind a router, devices are told apart by address only, and IPv6 traffic can't be tied to a device.",
+        "Hidden names: encrypted DNS (DoH and DoT), iCloud Private Relay, VPNs, Encrypted ClientHello and QUIC whose DNS lookup was not seen all hide names, so those connections are missed. Counts are a lower bound.",
+        "A connection that the client's firewall blocked after it was named can still be counted as one connection with a small upload.",
+        "No content: upload volume is a signal of risk, not proof of what was sent.",
+        "The catalogue covers known services only. AI features inside other products (for example an office suite's assistant on the suite's own domains) may not be told apart.",
+        "A DNS lookup is counted for the device that received the answer. An internal DNS server therefore shows lookups it made for other devices.",
+        "Where the mirror shows both sides of a router or firewall, a device's use can in rare cases be credited to that router or firewall.",
+        "Byte counts are whole packet sizes and include protocol overhead.",
+        "If the mirror delivers each packet twice (for example when a whole VLAN is mirrored), byte counts are doubled.",
+    ]
 
     /// A sample's rows by service: not approved, then not set, then approved; within each,
     /// the most uploaded first (as the report orders them).
