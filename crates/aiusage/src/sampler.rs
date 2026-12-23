@@ -232,7 +232,8 @@ struct Segment<'a> {
 enum Phase {
     /// Waiting for the ClientHello.
     Hello(HelloBuf),
-    /// No name of its own; waiting for a DNS answer that names the server address.
+    /// No name of its own; waiting for a DNS answer that names the server address, and over UDP
+    /// for the server's first packet.
     ByAddress,
     Matched(Named),
     /// Decided: not counted.
@@ -501,11 +502,12 @@ impl Owner {
             }
             return Claim::Owner;
         }
-        if s.ttl > self.ttl && s.ttl - self.ttl <= MAX_HOPS {
-            return Claim::GoesTo(mac);
-        }
+        // After a silence it may be another device that was given the address.
         if s.now - self.last > IDLE {
             return Claim::Free;
+        }
+        if s.ttl > self.ttl && s.ttl - self.ttl <= MAX_HOPS {
+            return Claim::GoesTo(mac);
         }
         if s.ttl == self.ttl
             && let Some(mark) = s.mark
@@ -907,11 +909,7 @@ impl Sampler {
             Some(o) => {
                 let mac = o.mac;
                 let hops = s.ttl.checked_sub(o.ttl);
-                let copied = match hops {
-                    Some(0) => s.now - o.last <= IDLE,
-                    Some(n) => n <= MAX_HOPS,
-                    None => false,
-                };
+                let copied = s.now - o.last <= IDLE && hops.is_some_and(|n| n <= MAX_HOPS);
                 if copied { self.detach(mac, ip) } else { None }
             }
         };
@@ -1294,6 +1292,11 @@ impl Sampler {
             c.phase = Phase::Ignored;
             return;
         }
+        // Without an answer a UDP packet is only an attempt, for example one that the client's
+        // firewall blocks. It is forgotten uncounted if none comes.
+        if !key.tcp && c.down == 0 {
+            return;
+        }
         let start = c.first + REORDER;
         let entry = self.addrs.entries.get(&key.server);
         let before = entry.and_then(|e| {
@@ -1640,6 +1643,40 @@ mod tests {
     }
 
     #[test]
+    fn unanswered_quic_is_not_use() {
+        // The client's firewall blocks QUIC: the browser tries, tries again, and gives up.
+        let mut r = Rig::new();
+        r.lookup(DEV, IP, &["chat.test"], SRV);
+        for port in 50000..50003 {
+            for _ in 0..3 {
+                r.feed(v4(DEV, IP, SRV, udp(port, 443, &[0xc0; 1200])));
+            }
+        }
+        assert_eq!((r.row().connections, r.row().bytes_up), (0, 0));
+        r.wait_s(75);
+        r.feed(v4(DEV, IP, RESOLVER, udp(5000, 53, b"q")));
+        assert_eq!(r.s.conns.len(), 0);
+        assert_eq!((r.row().connections, r.row().bytes_up), (0, 0));
+        let t = r.s.totals();
+        assert_eq!((t.connections_seen, t.connections_matched), (3, 0));
+    }
+
+    #[test]
+    fn answered_quic_counts_with_the_bytes_held_until_then() {
+        let mut r = Rig::new();
+        r.lookup(DEV, IP, &["chat.test"], SRV);
+        r.feed(v4(DEV, IP, SRV, udp(50000, 443, &[0xc0; 100])));
+        r.wait_s(5);
+        r.feed(v4(DEV, IP, SRV, udp(50000, 443, &[0xc0; 100])));
+        assert_eq!(r.row().connections, 0);
+        r.feed(v4(GW, SRV, IP, udp(443, 50000, &[0xc0; 200])));
+        let row = r.row();
+        assert_eq!(row.connections, 1);
+        assert_eq!((row.bytes_up, row.bytes_down), (256, 228));
+        assert_eq!(r.s.totals().connections_matched, 1);
+    }
+
+    #[test]
     fn cname_chain_ties_address_to_service() {
         // The CDN's name in the chain is not another name for the address.
         let mut r = Rig::new();
@@ -1969,6 +2006,7 @@ mod tests {
         let m = dns(&["chat.test"], Ipv6Addr::from(V6_SRV).into());
         r.feed(v6(GW, resolver, V6_DEV, udp(53, 5000, &m)));
         r.feed(v6(DEV, V6_DEV, V6_SRV, udp(50000, 443, b"x")));
+        r.feed(v6(GW, V6_SRV, V6_DEV, udp(443, 50000, b"x")));
         assert_eq!((r.row().lookups, r.row().connections), (1, 1));
     }
 
@@ -2449,6 +2487,39 @@ mod tests {
         assert!(rows.iter().all(|r| r.connections == 1));
     }
 
+    #[test]
+    fn address_reused_after_a_silence_keeps_the_history_of_the_first_device() {
+        // DEV was last seen a hop further away than DEV2, which gets its address later.
+        let far = |mut f: Vec<u8>| {
+            f[14 + 8] = 63;
+            f
+        };
+        let mut r = Rig::new();
+        for f in tls_up(DEV, IP, 50000) {
+            r.feed(far(f));
+        }
+        r.wait_s(3_600);
+        for f in tls_up(DEV2, IP, 50001) {
+            r.feed(f);
+        }
+        let rows = r.s.rows();
+        let devices: Vec<_> = rows.iter().map(|r| r.device.as_str()).collect();
+        assert_eq!(devices, ["02:00:00:00:00:01", "02:00:00:00:00:02"]);
+        assert!(rows.iter().all(|r| r.connections == 1));
+
+        // The same when this Mac gets the address.
+        let mut r = Rig::with(Limits::default(), vec![DEV2]);
+        for f in tls_up(DEV, IP, 50000) {
+            r.feed(far(f));
+        }
+        r.wait_s(3_600);
+        for f in tls_up(DEV2, IP, 50001) {
+            r.feed(f);
+        }
+        assert_eq!(r.row().device, "02:00:00:00:00:01");
+        assert_eq!(r.s.totals().connections_matched, 1);
+    }
+
     /// A lookup, a TLS and a QUIC connection, each packet seen on both sides of a router.
     fn use_seen_twice(r: &mut Rig) {
         let answer = dns(&["chat.test"], SRV.into());
@@ -2461,6 +2532,7 @@ mod tests {
             v4(DEV, IP, SRV, tcp(50000, 443, 99, SYN, b"")),
             v4(DEV, IP, SRV, tcp(50000, 443, 100, ACK, &h)),
             v4(DEV, IP, SRV, udp(50000, 443, b"x")),
+            v4(DEV2, SRV, IP, udp(443, 50000, b"x")),
             v6(DEV, V6_DEV, [0xfd; 16], udp(5000, 53, b"q")),
             v6(DEV2, [0xfd; 16], V6_DEV, udp(53, 5000, &answer)),
             v6(DEV, V6_DEV, V6_SRV, tcp(50000, 443, 100, ACK, &h)),
