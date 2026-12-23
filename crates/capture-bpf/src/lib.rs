@@ -160,6 +160,7 @@ impl PacketSource for PktapSource {
             }
             if last_stats.elapsed() > Duration::from_secs(2) {
                 last_stats = Instant::now();
+                own.log_foreign();
                 if let Ok(s) = cap.stats() {
                     self.stats
                         .kernel_dropped
@@ -245,6 +246,7 @@ impl PacketSource for BpfSource {
             }
             if last_stats.elapsed() > Duration::from_secs(2) {
                 last_stats = Instant::now();
+                own.log_foreign();
                 if let Ok(s) = cap.stats() {
                     self.stats
                         .kernel_dropped

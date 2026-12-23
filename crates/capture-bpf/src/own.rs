@@ -22,6 +22,8 @@ pub type MacLookup = Arc<dyn Fn(&str) -> Option<Mac> + Send + Sync>;
 
 /// A MAC address is read again at most this often.
 const REREAD: Duration = Duration::from_secs(1);
+/// The count of dropped frames is logged at most this often per interface.
+const LOG_EVERY: Duration = Duration::from_secs(60);
 /// Interfaces remembered. More only appear when names keep changing.
 const MAX_INTERFACES: usize = 1024;
 
@@ -32,11 +34,42 @@ struct Known {
     read_at: Instant,
 }
 
+/// Foreign frames of one interface.
+#[derive(Default)]
+struct Foreign {
+    dropped: u64,
+    /// When the count was last logged, and what it was.
+    logged: Option<(Instant, u64)>,
+}
+
+impl Foreign {
+    /// The count, when it is time to log it: at the first frame, then at most once per
+    /// [`LOG_EVERY`] and only when it has changed.
+    fn due(&mut self, now: Instant) -> Option<u64> {
+        let due = match self.logged {
+            None => self.dropped > 0,
+            Some((at, count)) => self.dropped != count && now.duration_since(at) >= LOG_EVERY,
+        };
+        due.then(|| {
+            self.logged = Some((now, self.dropped));
+            self.dropped
+        })
+    }
+
+    fn log(&mut self, iface: &[u8], now: Instant) {
+        if let Some(foreign_dropped) = self.due(now) {
+            let device = String::from_utf8_lossy(iface);
+            tracing::info!(%device, foreign_dropped, "foreign frames dropped");
+        }
+    }
+}
+
 /// Writes a live source's packets to the pool, without foreign Ethernet frames.
 pub(crate) struct OwnFrames {
     lookup: MacLookup,
     stats: Arc<CaptureStats>,
     known: HashMap<Vec<u8>, Known>,
+    foreign: HashMap<Vec<u8>, Foreign>,
     reread: Duration,
 }
 
@@ -46,6 +79,7 @@ impl OwnFrames {
             lookup,
             stats,
             known: HashMap::new(),
+            foreign: HashMap::new(),
             reread: REREAD,
         }
     }
@@ -59,20 +93,43 @@ impl OwnFrames {
         device: &str,
         data: &[u8],
     ) {
-        let own = match meta.link {
-            LinkType::Ethernet => self.is_own(device.as_bytes(), data),
+        let ethernet = match meta.link {
+            LinkType::Ethernet => Some((device.as_bytes(), data)),
             LinkType::Pktap => match parse_pktap(data) {
-                Some((h, frame)) if h.dlt == dlt::EN10MB => self.is_own(h.ifname_trimmed(), frame),
+                Some((h, frame)) if h.dlt == dlt::EN10MB => Some((h.ifname_trimmed(), frame)),
                 // No Ethernet header inside, or nothing the parser can read either.
-                _ => true,
+                _ => None,
             },
             // Loopback, tunnels: no addresses, and no other device's traffic.
-            LinkType::Null | LinkType::Raw => true,
+            LinkType::Null | LinkType::Raw => None,
         };
-        if own {
-            out.write(meta, data);
-        } else {
-            self.stats.foreign_dropped.fetch_add(1, Ordering::Relaxed);
+        match ethernet {
+            Some((iface, frame)) if !self.is_own(iface, frame) => self.drop_foreign(iface),
+            _ => {
+                out.write(meta, data);
+            }
+        }
+    }
+
+    fn drop_foreign(&mut self, iface: &[u8]) {
+        self.stats.foreign_dropped.fetch_add(1, Ordering::Relaxed);
+        if let Some(f) = self.foreign.get_mut(iface) {
+            f.dropped += 1;
+            return;
+        }
+        if self.foreign.len() >= MAX_INTERFACES {
+            self.foreign.clear();
+        }
+        let f = self.foreign.entry(iface.to_vec()).or_default();
+        f.dropped = 1;
+        f.log(iface, Instant::now());
+    }
+
+    /// Logs the counts that are due. Called every few seconds by the source.
+    pub(crate) fn log_foreign(&mut self) {
+        let now = Instant::now();
+        for (iface, f) in &mut self.foreign {
+            f.log(iface, now);
         }
     }
 
@@ -325,6 +382,37 @@ mod tests {
         live.feed(LinkType::Ethernet, &syn(NEW, A, 6));
         assert_eq!(live.delta().counters.pkts, 5);
         assert_eq!(live.foreign_dropped(), 1);
+    }
+
+    #[test]
+    fn foreign_frames_are_logged_first_then_at_most_once_a_minute() {
+        let start = Instant::now();
+        let at = |s| start + Duration::from_secs(s);
+        let mut f = Foreign::default();
+        assert_eq!(f.due(at(0)), None, "nothing dropped, nothing to say");
+        f.dropped = 1;
+        assert_eq!(f.due(at(0)), Some(1));
+        f.dropped = 500;
+        assert_eq!(f.due(at(59)), None);
+        assert_eq!(f.due(at(60)), Some(500));
+        assert_eq!(f.due(at(600)), None, "unchanged");
+        f.dropped = 501;
+        assert_eq!(f.due(at(601)), Some(501));
+    }
+
+    #[test]
+    fn foreign_frames_are_counted_per_interface() {
+        let mut live = Live::new(Arc::new(|_| Some(OWN)));
+        let f = syn(A, B, 1);
+        live.feed(LinkType::Ethernet, &f);
+        live.feed(LinkType::Pktap, &pktap("en7", dlt::EN10MB, &f));
+        live.feed(LinkType::Pktap, &pktap("en8", dlt::EN10MB, &f));
+        live.feed(LinkType::Pktap, &pktap("en8", dlt::EN10MB, &syn(OWN, A, 1)));
+        let count = |name: &str| live.own.foreign[name.as_bytes()].dropped;
+        assert_eq!((count("en7"), count("en8")), (2, 1));
+        // The first frame of each was logged when it came.
+        assert!(live.own.foreign.values().all(|f| f.logged.is_some()));
+        assert_eq!(live.foreign_dropped(), 3);
     }
 
     #[test]
