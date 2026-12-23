@@ -64,7 +64,7 @@ pub fn epss_pct(score: f32) -> String {
 }
 
 /// UTC civil date (YYYY-MM-DD) from epoch milliseconds.
-pub(crate) fn date(ms: i64) -> String {
+pub fn date(ms: i64) -> String {
     let z = ms.div_euclid(86_400_000) + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
@@ -77,7 +77,8 @@ pub(crate) fn date(ms: i64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
-pub(crate) fn datetime(ms: i64) -> String {
+/// UTC date and time from epoch milliseconds.
+pub fn datetime(ms: i64) -> String {
     let s = ms.div_euclid(1000).rem_euclid(86_400);
     format!(
         "{} {:02}:{:02}:{:02} UTC",

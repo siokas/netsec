@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use netsec_assess::engagement::Engagement;
-use netsec_assess::report::{CSS, esc};
+use netsec_assess::report::{CSS, date, datetime, esc};
 
 use crate::catalogue::{Catalogue, Kind};
 use crate::sampler::{Row, Totals};
@@ -88,32 +88,6 @@ fn bytes(n: u64) -> String {
         unit = next;
     }
     format!("{v:.1} {unit}")
-}
-
-/// UTC date and time from epoch milliseconds. netsec-assess has the same, but not public.
-fn datetime(ms: i64) -> String {
-    let s = ms.div_euclid(1000).rem_euclid(86_400);
-    format!(
-        "{} {:02}:{:02}:{:02} UTC",
-        date(ms),
-        s / 3600,
-        s % 3600 / 60,
-        s % 60
-    )
-}
-
-/// UTC civil date (YYYY-MM-DD) from epoch milliseconds.
-fn date(ms: i64) -> String {
-    let z = ms.div_euclid(86_400_000) + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    format!("{y:04}-{m:02}-{d:02}")
 }
 
 /// Render the report of one sample. `approved` maps catalogue ids to the client's answer, an
