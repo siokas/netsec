@@ -47,6 +47,106 @@ fn engagement() -> ProtoEngagement {
     }
 }
 
+const AI_SAMPLE_ID: &str = "7d1e2c90-4a5b-4c3d-8e2f-1a6b9c0d4e55";
+const AI_RUNNING_ID: &str = "c4a8f017-92d3-4b6e-a1c5-3f7e8d2b9a04";
+
+/// A running sample (newest first) and a finished one.
+fn ai_usage_view() -> AiUsageView {
+    let running_totals = AiTotals {
+        devices: 3,
+        connections_seen: 120,
+        connections_matched: 4,
+        ..AiTotals::default()
+    };
+    AiUsageView {
+        id: Some(100),
+        engagement_id: ENGAGEMENT_ID.into(),
+        catalogue_version: "2026.1".into(),
+        catalogue_status: "draft".into(),
+        services: vec![
+            AiService {
+                id: "openai-api".into(),
+                name: "OpenAI API".into(),
+                vendor: "OpenAI".into(),
+                kind: "api".into(),
+            },
+            AiService {
+                id: "chatgpt".into(),
+                name: "ChatGPT".into(),
+                vendor: "OpenAI".into(),
+                kind: "chat".into(),
+            },
+        ],
+        approved: [("chatgpt".to_string(), true)].into(),
+        samples: vec![
+            AiSample {
+                id: AI_RUNNING_ID.into(),
+                interface: "en7".into(),
+                started_ms: 1_765_900_000_000,
+                ended_ms: None,
+                planned_end_ms: 1_765_914_400_000,
+                state: "running".into(),
+                by_address_only: false,
+                totals: running_totals,
+                rows: vec![],
+            },
+            AiSample {
+                id: AI_SAMPLE_ID.into(),
+                interface: "en7".into(),
+                started_ms: 1_765_810_000_000,
+                ended_ms: Some(1_765_813_600_000),
+                planned_end_ms: 1_765_813_600_000,
+                state: "done".into(),
+                by_address_only: false,
+                totals: AiTotals {
+                    devices: 12,
+                    connections_seen: 4_310,
+                    connections_matched: 57,
+                    over_limit: 0,
+                    ipv6_unattributed: 2,
+                    shared_address: 1,
+                    capture_dropped: 0,
+                },
+                rows: vec![
+                    AiRow {
+                        device: "aa:bb:cc:00:11:22".into(),
+                        name: Some("reception-pc".into()),
+                        ip: "192.168.1.31".into(),
+                        service_id: "chatgpt".into(),
+                        connections: 41,
+                        lookups: 9,
+                        bytes_up: 184_320,
+                        bytes_down: 2_457_600,
+                        first_ms: 1_765_810_060_000,
+                        last_ms: 1_765_813_000_000,
+                    },
+                    AiRow {
+                        device: "192.168.1.44".into(),
+                        name: None,
+                        ip: "192.168.1.44".into(),
+                        service_id: "openai-api".into(),
+                        connections: 16,
+                        lookups: 2,
+                        bytes_up: 5_242_880,
+                        bytes_down: 614_400,
+                        first_ms: 1_765_810_500_000,
+                        last_ms: 1_765_812_900_000,
+                    },
+                ],
+            },
+        ],
+        running: Some(AiRunning {
+            sample_id: AI_RUNNING_ID.into(),
+            engagement_id: ENGAGEMENT_ID.into(),
+            interface: "en7".into(),
+            started_ms: 1_765_900_000_000,
+            planned_end_ms: 1_765_914_400_000,
+            totals: running_totals,
+        }),
+        unavailable: None,
+    }
+}
+
 fn flow() -> Flow {
     Flow {
         id: 812_734,
@@ -664,6 +764,56 @@ pub fn client_messages() -> Vec<(&'static str, ClientMessage)> {
             ClientMessage::GetNis2Report(EngagementRef {
                 id: Some(93),
                 engagement_id: ENGAGEMENT_ID.into(),
+            }),
+        ),
+        (
+            "client_get_ai_usage",
+            ClientMessage::GetAiUsage(EngagementRef {
+                id: Some(100),
+                engagement_id: ENGAGEMENT_ID.into(),
+            }),
+        ),
+        (
+            "client_list_capture_interfaces",
+            ClientMessage::ListCaptureInterfaces(Simple { id: Some(101) }),
+        ),
+        (
+            "client_start_ai_sample",
+            ClientMessage::StartAiSample(StartAiSample {
+                id: Some(102),
+                engagement_id: ENGAGEMENT_ID.into(),
+                interface: "en7".into(),
+                duration_s: 14_400,
+            }),
+        ),
+        (
+            "client_stop_ai_sample",
+            ClientMessage::StopAiSample(Simple { id: Some(103) }),
+        ),
+        (
+            "client_delete_ai_sample",
+            ClientMessage::DeleteAiSample(DeleteAiSample {
+                id: Some(104),
+                engagement_id: ENGAGEMENT_ID.into(),
+                sample_id: AI_SAMPLE_ID.into(),
+            }),
+        ),
+        (
+            "client_set_ai_approved",
+            ClientMessage::SetAiApproved(SetAiApproved {
+                id: Some(105),
+                engagement_id: ENGAGEMENT_ID.into(),
+                service_id: "openai-api".into(),
+                approved: Some(false),
+            }),
+        ),
+        (
+            "client_get_ai_usage_report",
+            ClientMessage::GetAiUsageReport(GetAiUsageReport {
+                id: Some(106),
+                engagement_id: ENGAGEMENT_ID.into(),
+                sample_id: AI_SAMPLE_ID.into(),
+                show_device_names: false,
             }),
         ),
         (
@@ -1483,6 +1633,34 @@ pub fn server_messages() -> Vec<(&'static str, ServerMessage)> {
                 html: "<!doctype html><html lang=\"en\"><body><h1>NIS2 readiness: Acme Ltd</h1></body></html>".into(),
             }),
         ),
+        ("server_ai_usage", ServerMessage::AiUsage(ai_usage_view())),
+        (
+            "server_capture_interfaces",
+            ServerMessage::CaptureInterfaces(CaptureInterfaces {
+                id: Some(101),
+                interfaces: vec![
+                    CaptureInterface {
+                        name: "en7".into(),
+                        description: Some("USB 10/100/1000 LAN".into()),
+                        wired: true,
+                        has_address: false,
+                    },
+                    CaptureInterface {
+                        name: "en0".into(),
+                        description: None,
+                        wired: false,
+                        has_address: true,
+                    },
+                ],
+            }),
+        ),
+        (
+            "server_ai_usage_report",
+            ServerMessage::AiUsageReport(Report {
+                id: Some(106),
+                html: "<!doctype html><html lang=\"en\"><body><h1>AI usage sample: Acme Ltd</h1></body></html>".into(),
+            }),
+        ),
         (
             "server_import_session",
             ServerMessage::ImportSession(ImportSession {
@@ -1553,4 +1731,46 @@ pub fn rendered() -> Vec<(String, String)> {
             .map(|(n, m)| (format!("{n}.json"), pretty(m))),
     );
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ai_usage_fixtures_cover_every_message_and_both_sample_kinds() {
+        let names: Vec<String> = rendered().into_iter().map(|(n, _)| n).collect();
+        for n in [
+            "client_get_ai_usage",
+            "client_list_capture_interfaces",
+            "client_start_ai_sample",
+            "client_stop_ai_sample",
+            "client_delete_ai_sample",
+            "client_set_ai_approved",
+            "client_get_ai_usage_report",
+            "server_ai_usage",
+            "server_capture_interfaces",
+            "server_ai_usage_report",
+        ] {
+            assert!(names.contains(&format!("{n}.json")), "{n}");
+        }
+        let view = server_messages()
+            .into_iter()
+            .find_map(|(_, m)| match m {
+                ServerMessage::AiUsage(v) => Some(v),
+                _ => None,
+            })
+            .expect("an ai_usage fixture");
+        let running = view.running.expect("a running sample");
+        assert!(
+            view.samples
+                .iter()
+                .any(|s| s.id == running.sample_id && s.state == "running" && s.ended_ms.is_none())
+        );
+        assert!(
+            view.samples
+                .iter()
+                .any(|s| s.state == "done" && s.ended_ms.is_some() && !s.rows.is_empty())
+        );
+    }
 }

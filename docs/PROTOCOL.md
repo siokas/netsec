@@ -200,6 +200,43 @@ Errors:
 - `invalid_request`: a bad answer (status, priority or date not valid, a limit exceeded), an unknown `control_id`, or an override of an automatic control without `override_reason`.
 - `unavailable`: NIS2 is off (`--no-assess`, replay mode, `[assess] enabled = false` or `[nis2] enabled = false`), the stored `nis2.json` is damaged (the message says so; the file is never overwritten), or the report is too large for one frame. A `nis2` reply that would not fit in one frame has each `evidence` list cut to its first 20 lines plus a line saying how many more there are; if it still does not fit, `get_nis2` and `set_nis2_answer` answer `unavailable` (a saved answer stays saved).
 
+### AI usage (still protocol 1)
+
+AI usage is additive: nothing in v1 changed. For one engagement, a timed sample on an interface connected to a switch mirror port counts which in-scope devices used which AI services: connections, DNS lookups and bytes. No payloads, URLs or prompts are read or stored, and of other traffic only run totals are kept. The capability string is `ai_usage`; clients check `welcome.capabilities` and do not send these messages without it. It is advertised when `[ai_usage] enabled` is true, assessment is allowed and the daemon is not in replay mode.
+
+| Request | Notes |
+|---|---|
+| `get_ai_usage` `{engagement_id}` | replies `ai_usage` |
+| `list_capture_interfaces` `{}` | replies `capture_interfaces` |
+| `start_ai_sample` `{engagement_id, interface, duration_s}` | the engagement must be active, inside its dates and list `traffic_sample` in `intrusive`; one sample runs at a time. The sample ends after `duration_s` or at the engagement's end, whichever comes first. Replies `ai_usage` |
+| `stop_ai_sample` `{}` | stops the running sample and keeps its counts. Replies `ai_usage` for that sample's engagement, or `ok` when none is running |
+| `delete_ai_sample` `{engagement_id, sample_id}` | replies `ai_usage` |
+| `set_ai_approved` `{engagement_id, service_id, approved}` | `approved` is `true`, `false` or `null` (not set). Belongs to the engagement, so it applies to all its samples. Replies `ai_usage` |
+| `get_ai_usage_report` `{engagement_id, sample_id, show_device_names?}` | `show_device_names` defaults to `false`: devices are named "Device 1…n". Replies `ai_usage_report` |
+
+| Reply | Notes |
+|---|---|
+| `ai_usage` `{engagement_id, catalogue_version, catalogue_status, services, approved, samples, running?, unavailable?}` | `catalogue_status` is `draft` while the service catalogue has not been reviewed; clients show it. `services`: `{id, name, vendor, kind}`, `kind` `chat`, `api`, `coding` or `other`. `approved` maps a service id to `true` or `false`; an absent service is not set. `samples` are newest first. `running` is the sample in progress, of any engagement. `unavailable` says why samples cannot be read or started |
+| `capture_interfaces` `{interfaces}` | `{name, description?, wired, has_address}`, wired first |
+| `ai_usage_report` `{html}` | the same `Report` shape as `get_report`: one frame holding a complete HTML page |
+
+Fields:
+
+- A sample is `{id, interface, started_ms, ended_ms?, planned_end_ms, state, by_address_only, totals, rows}`. `state` is `running`, `done` (ran its whole duration), `stopped` (ended on request, or the engagement no longer allows it) or `interrupted` (capture error or daemon restart). `by_address_only` is true when a router sits between the mirror port and some devices, which are then told apart by address.
+- `totals`: `{devices, connections_seen, connections_matched, over_limit, ipv6_unattributed, shared_address, capture_dropped}`.
+- `rows`, one per device and service: `{device, name?, ip, service_id, connections, lookups, bytes_up, bytes_down, first_ms, last_ms}`. `device` is a MAC address, or an IPv4 address behind a router or while the MAC is unknown; `name` is the inventory's name.
+- `running`: `{sample_id, engagement_id, interface, started_ms, planned_end_ms, totals}`.
+- Limits: `engagement_id` is checked like every other engagement request; `interface` 1..=32 characters from `A-Z a-z 0-9 _ . -`; `duration_s` 900..=86400 (the daemon's `max_duration_s` may be lower); `service_id` 1..=64 characters from `a-z 0-9 . _ -`; `sample_id` 1..=64 characters from `A-Z a-z 0-9 -`. An engagement holds at most 20 samples.
+
+Errors:
+
+- `invalid_request`: a field outside the limits above, a duration over `max_duration_s`, an unknown `service_id`, or an interface that is not Ethernet.
+- `not_authorised`: the engagement is unknown, closed or outside its dates, or does not list `traffic_sample` (`start_ai_sample`).
+- `not_found`: the interface is not in the list, or an unknown engagement or sample.
+- `busy`: a sample is already running.
+- `limit_reached`: the engagement already has 20 samples.
+- `unavailable`: AI usage is off or the daemon is in replay mode, the stored `ai-usage.json` is damaged (the message says so; the file is never overwritten; `get_ai_usage` still replies, with `unavailable` set and no samples), or the report is too large for one frame.
+
 ### Imported results (still protocol 1)
 
 Import is additive: nothing in v1 changed. It stores what an Nmap XML file or a Nessus `.nessus` file says about the hosts of an engagement's scope. The app parses the file and sends bounded records; the daemon never reads a file, never runs a program and sends nothing on the network. The capability string is `import` and is always advertised; `get_tools` lists `assess.import`, enabled when assessment is allowed, `import.enabled` is true and `imports.json` is not damaged. An app that talks to a daemon without `import` does not send these messages, and does not send `offset` or `limit` (see below). There is no import topic. A commit, `rematch_imports` and `remove_import` push `assessment_status` on the `assess` topic (`state` `done`, `device_done` and `device_total` 0, `finding_count` the open findings).

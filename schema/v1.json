@@ -16,6 +16,308 @@
     "server"
   ],
   "$defs": {
+    "AiRow": {
+      "description": "One device's use of one service.",
+      "type": "object",
+      "properties": {
+        "bytes_down": {
+          "description": "Bytes of IP packets, server to client.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "bytes_up": {
+          "description": "Bytes of IP packets, client to server.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "connections": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "device": {
+          "description": "Stable key: the MAC, or the IPv4 address behind a router or while the MAC is unknown.",
+          "type": "string"
+        },
+        "first_ms": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "ip": {
+          "description": "Latest IPv4 address.",
+          "type": "string"
+        },
+        "last_ms": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "lookups": {
+          "description": "DNS lookups (A and AAAA).",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "name": {
+          "description": "The inventory's name for the device, when it has one.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "service_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "device",
+        "ip",
+        "service_id",
+        "connections",
+        "lookups",
+        "bytes_up",
+        "bytes_down",
+        "first_ms",
+        "last_ms"
+      ]
+    },
+    "AiRunning": {
+      "description": "The sample in progress, of this or another engagement.",
+      "type": "object",
+      "properties": {
+        "engagement_id": {
+          "type": "string"
+        },
+        "interface": {
+          "type": "string"
+        },
+        "planned_end_ms": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "sample_id": {
+          "type": "string"
+        },
+        "started_ms": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "totals": {
+          "$ref": "#/$defs/AiTotals"
+        }
+      },
+      "required": [
+        "sample_id",
+        "engagement_id",
+        "interface",
+        "started_ms",
+        "planned_end_ms",
+        "totals"
+      ]
+    },
+    "AiSample": {
+      "description": "One saved sample. `state` is `running`, `done`, `stopped` or `interrupted`.",
+      "type": "object",
+      "properties": {
+        "by_address_only": {
+          "description": "A router sits between the mirror port and some devices, so they are told\napart by address only.",
+          "type": "boolean"
+        },
+        "ended_ms": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "int64"
+        },
+        "id": {
+          "type": "string"
+        },
+        "interface": {
+          "type": "string"
+        },
+        "planned_end_ms": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "rows": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AiRow"
+          }
+        },
+        "started_ms": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "state": {
+          "type": "string"
+        },
+        "totals": {
+          "$ref": "#/$defs/AiTotals"
+        }
+      },
+      "required": [
+        "id",
+        "interface",
+        "started_ms",
+        "planned_end_ms",
+        "state",
+        "by_address_only",
+        "totals",
+        "rows"
+      ]
+    },
+    "AiService": {
+      "description": "One AI service of the catalogue. `kind` is `chat`, `api`, `coding` or `other`.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "vendor": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "name",
+        "vendor",
+        "kind"
+      ]
+    },
+    "AiTotals": {
+      "description": "Totals of a whole run: the only trace of traffic that is not an AI service's.",
+      "type": "object",
+      "properties": {
+        "capture_dropped": {
+          "description": "Packets lost by the capture.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "connections_matched": {
+          "description": "Connections counted for an AI service.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "connections_seen": {
+          "description": "Connections of those devices to public addresses.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "devices": {
+          "description": "Devices seen in scope.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "ipv6_unattributed": {
+          "description": "AI connections over IPv6 that could not be tied to a device.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "over_limit": {
+          "description": "Connections and lookups not counted because a limit was reached.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "shared_address": {
+          "description": "Connections not counted because the address also answers for other names.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "devices",
+        "connections_seen",
+        "connections_matched",
+        "over_limit",
+        "ipv6_unattributed",
+        "shared_address",
+        "capture_dropped"
+      ]
+    },
+    "AiUsageView": {
+      "description": "An engagement's AI usage: its samples, approvals and the running sample.",
+      "type": "object",
+      "properties": {
+        "approved": {
+          "description": "Service id to the client's answer; a service that is absent is not set.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "boolean"
+          }
+        },
+        "catalogue_status": {
+          "description": "`draft` while the catalogue has not been reviewed; clients show it.",
+          "type": "string"
+        },
+        "catalogue_version": {
+          "type": "string"
+        },
+        "engagement_id": {
+          "type": "string"
+        },
+        "id": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "running": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AiRunning"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "samples": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AiSample"
+          }
+        },
+        "services": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/AiService"
+          }
+        },
+        "unavailable": {
+          "description": "Why samples cannot be read or started, when they cannot.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "engagement_id",
+        "catalogue_version",
+        "catalogue_status",
+        "services",
+        "approved",
+        "samples"
+      ]
+    },
     "AppRef": {
       "type": "object",
       "properties": {
@@ -254,6 +556,56 @@
       "enum": [
         "missing",
         "present"
+      ]
+    },
+    "CaptureInterface": {
+      "description": "An interface a sample can run on.",
+      "type": "object",
+      "properties": {
+        "description": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "has_address": {
+          "description": "A mirror port adapter usually has none.",
+          "type": "boolean"
+        },
+        "name": {
+          "type": "string"
+        },
+        "wired": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "name",
+        "wired",
+        "has_address"
+      ]
+    },
+    "CaptureInterfaces": {
+      "description": "Reply to `list_capture_interfaces`, wired first.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "interfaces": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CaptureInterface"
+          }
+        }
+      },
+      "required": [
+        "interfaces"
       ]
     },
     "CaptureMode": {
@@ -1936,6 +2288,214 @@
           "required": [
             "type",
             "engagement_id"
+          ]
+        },
+        {
+          "description": "Names one engagement (`close_engagement`, `get_assess_findings`, `get_report`).",
+          "type": "object",
+          "properties": {
+            "engagement_id": {
+              "type": "string"
+            },
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "get_ai_usage"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "engagement_id"
+          ]
+        },
+        {
+          "description": "A request with no parameters besides the optional correlation id.",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "list_capture_interfaces"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Starts a timed sample on an interface connected to a switch mirror port.\nReplies `ai_usage`.",
+          "type": "object",
+          "properties": {
+            "duration_s": {
+              "description": "Seconds, 900 to 86400.",
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "engagement_id": {
+              "type": "string"
+            },
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "interface": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "start_ai_sample"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "engagement_id",
+            "interface",
+            "duration_s"
+          ]
+        },
+        {
+          "description": "A request with no parameters besides the optional correlation id.",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "type": {
+              "type": "string",
+              "const": "stop_ai_sample"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Removes one saved sample. Replies `ai_usage`.",
+          "type": "object",
+          "properties": {
+            "engagement_id": {
+              "type": "string"
+            },
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "sample_id": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "delete_ai_sample"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "engagement_id",
+            "sample_id"
+          ]
+        },
+        {
+          "description": "Records whether the client approves a service; `approved: null` puts it back\nto not set. Replies `ai_usage`.",
+          "type": "object",
+          "properties": {
+            "approved": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
+            "engagement_id": {
+              "type": "string"
+            },
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "service_id": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "set_ai_approved"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "engagement_id",
+            "service_id"
+          ]
+        },
+        {
+          "description": "The HTML report of one sample. Replies `ai_usage_report`.",
+          "type": "object",
+          "properties": {
+            "engagement_id": {
+              "type": "string"
+            },
+            "id": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "minimum": 0
+            },
+            "sample_id": {
+              "type": "string"
+            },
+            "show_device_names": {
+              "description": "Inventory names instead of \"Device 1…n\".",
+              "type": "boolean",
+              "default": false
+            },
+            "type": {
+              "type": "string",
+              "const": "get_ai_usage_report"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "type",
+            "engagement_id",
+            "sample_id"
           ]
         },
         {
@@ -6136,6 +6696,48 @@
             "type": {
               "type": "string",
               "const": "nis2_report"
+            }
+          },
+          "$ref": "#/$defs/Report",
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Reply to `get_ai_usage` and the requests that change a sample or an approval.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "ai_usage"
+            }
+          },
+          "$ref": "#/$defs/AiUsageView",
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Reply to `list_capture_interfaces`.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "capture_interfaces"
+            }
+          },
+          "$ref": "#/$defs/CaptureInterfaces",
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "description": "Reply to `get_ai_usage_report`.",
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "ai_usage_report"
             }
           },
           "$ref": "#/$defs/Report",

@@ -1,0 +1,103 @@
+{
+  "type": "ai_usage",
+  "id": 100,
+  "engagement_id": "0b9f3a52-6c1e-4f0e-9a39-2f4f5d6a7c11",
+  "catalogue_version": "2026.1",
+  "catalogue_status": "draft",
+  "services": [
+    {
+      "id": "openai-api",
+      "name": "OpenAI API",
+      "vendor": "OpenAI",
+      "kind": "api"
+    },
+    {
+      "id": "chatgpt",
+      "name": "ChatGPT",
+      "vendor": "OpenAI",
+      "kind": "chat"
+    }
+  ],
+  "approved": {
+    "chatgpt": true
+  },
+  "samples": [
+    {
+      "id": "c4a8f017-92d3-4b6e-a1c5-3f7e8d2b9a04",
+      "interface": "en7",
+      "started_ms": 1765900000000,
+      "planned_end_ms": 1765914400000,
+      "state": "running",
+      "by_address_only": false,
+      "totals": {
+        "devices": 3,
+        "connections_seen": 120,
+        "connections_matched": 4,
+        "over_limit": 0,
+        "ipv6_unattributed": 0,
+        "shared_address": 0,
+        "capture_dropped": 0
+      },
+      "rows": []
+    },
+    {
+      "id": "7d1e2c90-4a5b-4c3d-8e2f-1a6b9c0d4e55",
+      "interface": "en7",
+      "started_ms": 1765810000000,
+      "ended_ms": 1765813600000,
+      "planned_end_ms": 1765813600000,
+      "state": "done",
+      "by_address_only": false,
+      "totals": {
+        "devices": 12,
+        "connections_seen": 4310,
+        "connections_matched": 57,
+        "over_limit": 0,
+        "ipv6_unattributed": 2,
+        "shared_address": 1,
+        "capture_dropped": 0
+      },
+      "rows": [
+        {
+          "device": "aa:bb:cc:00:11:22",
+          "name": "reception-pc",
+          "ip": "192.168.1.31",
+          "service_id": "chatgpt",
+          "connections": 41,
+          "lookups": 9,
+          "bytes_up": 184320,
+          "bytes_down": 2457600,
+          "first_ms": 1765810060000,
+          "last_ms": 1765813000000
+        },
+        {
+          "device": "192.168.1.44",
+          "ip": "192.168.1.44",
+          "service_id": "openai-api",
+          "connections": 16,
+          "lookups": 2,
+          "bytes_up": 5242880,
+          "bytes_down": 614400,
+          "first_ms": 1765810500000,
+          "last_ms": 1765812900000
+        }
+      ]
+    }
+  ],
+  "running": {
+    "sample_id": "c4a8f017-92d3-4b6e-a1c5-3f7e8d2b9a04",
+    "engagement_id": "0b9f3a52-6c1e-4f0e-9a39-2f4f5d6a7c11",
+    "interface": "en7",
+    "started_ms": 1765900000000,
+    "planned_end_ms": 1765914400000,
+    "totals": {
+      "devices": 3,
+      "connections_seen": 120,
+      "connections_matched": 4,
+      "over_limit": 0,
+      "ipv6_unattributed": 0,
+      "shared_address": 0,
+      "capture_dropped": 0
+    }
+  }
+}

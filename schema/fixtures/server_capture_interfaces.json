@@ -1,0 +1,17 @@
+{
+  "type": "capture_interfaces",
+  "id": 101,
+  "interfaces": [
+    {
+      "name": "en7",
+      "description": "USB 10/100/1000 LAN",
+      "wired": true,
+      "has_address": false
+    },
+    {
+      "name": "en0",
+      "wired": false,
+      "has_address": true
+    }
+  ]
+}

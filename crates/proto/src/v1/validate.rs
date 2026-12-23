@@ -44,6 +44,10 @@ pub mod limits {
     pub const MAX_IMPORT_CPES: usize = 8;
     pub const MAX_IMPORT_CVES: usize = 100;
     pub const MAX_ASSESS_PAGE: u32 = 200;
+    pub const MAX_CAPTURE_IFACE: usize = 32;
+    pub const MIN_AI_SAMPLE_SECS: u32 = 900;
+    pub const MAX_AI_SAMPLE_SECS: u32 = 86_400;
+    pub const MAX_AI_ID: usize = 64;
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -203,6 +207,7 @@ impl ClientMessage {
             | Self::GetExternal(r)
             | Self::GetNis2(r)
             | Self::GetNis2Report(r)
+            | Self::GetAiUsage(r)
             | Self::RematchImports(r)
             | Self::GetImports(r) => {
                 engagement_id(&r.engagement_id)?;
@@ -242,6 +247,27 @@ impl ClientMessage {
                         nis2_text("override_reason", r, 500)?;
                     }
                 }
+            }
+            Self::StartAiSample(s) => {
+                engagement_id(&s.engagement_id)?;
+                if !capture_iface(&s.interface) {
+                    return Err(err("interface", "not an interface name"));
+                }
+                if !(MIN_AI_SAMPLE_SECS..=MAX_AI_SAMPLE_SECS).contains(&s.duration_s) {
+                    return Err(err("duration_s", "must be 900..=86400"));
+                }
+            }
+            Self::DeleteAiSample(d) => {
+                engagement_id(&d.engagement_id)?;
+                ai_sample_id(&d.sample_id)?;
+            }
+            Self::SetAiApproved(s) => {
+                engagement_id(&s.engagement_id)?;
+                ai_service_id(&s.service_id)?;
+            }
+            Self::GetAiUsageReport(g) => {
+                engagement_id(&g.engagement_id)?;
+                ai_sample_id(&g.sample_id)?;
             }
             Self::StartAssessment(s) => {
                 engagement_id(&s.engagement_id)?;
@@ -321,6 +347,8 @@ impl ClientMessage {
             | Self::ListEngagements(_)
             | Self::CancelAssessment(_)
             | Self::CancelExternal(_)
+            | Self::ListCaptureInterfaces(_)
+            | Self::StopAiSample(_)
             | Self::CancelCveUpdate(_)
             | Self::GetCveDbStatus(_)
             | Self::DeleteRule(_)
@@ -525,6 +553,36 @@ fn engagement_id(v: &str) -> Result<(), ValidationError> {
         || !v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
     {
         return Err(err("engagement_id", "not an engagement id"));
+    }
+    Ok(())
+}
+
+/// An interface to sample on; the daemon checks it against the ones it can open. Wider than
+/// [`valid_iface`], which covers only the names macOS gives its own interfaces.
+fn capture_iface(v: &str) -> bool {
+    (1..=limits::MAX_CAPTURE_IFACE).contains(&v.len())
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+fn ai_sample_id(v: &str) -> Result<(), ValidationError> {
+    if v.is_empty()
+        || v.len() > limits::MAX_AI_ID
+        || !v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err(err("sample_id", "not a sample id"));
+    }
+    Ok(())
+}
+
+fn ai_service_id(v: &str) -> Result<(), ValidationError> {
+    if v.is_empty()
+        || v.len() > limits::MAX_AI_ID
+        || !v
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
+    {
+        return Err(err("service_id", "not a service id ([a-z0-9._-])"));
     }
     Ok(())
 }
@@ -760,5 +818,135 @@ impl RuleSpec {
             return Err(err("rule.match.ja4", "not a JA4 fingerprint"));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ENG: &str = "0b9f3a52-6c1e-4f0e-9a39-2f4f5d6a7c11";
+
+    fn start(interface: &str, duration_s: u32) -> Result<(), ValidationError> {
+        ClientMessage::StartAiSample(StartAiSample {
+            id: None,
+            engagement_id: ENG.into(),
+            interface: interface.into(),
+            duration_s,
+        })
+        .validate()
+    }
+
+    #[test]
+    fn start_ai_sample_duration_bounds() {
+        assert!(start("en7", 899).is_err());
+        assert!(start("en7", 900).is_ok());
+        assert!(start("en7", 86_400).is_ok());
+        assert!(start("en7", 86_401).is_err());
+    }
+
+    #[test]
+    fn start_ai_sample_interface_charset() {
+        assert!(start("en7", 900).is_ok());
+        assert!(start("USB_10.1-lan", 900).is_ok());
+        assert!(start(&"e".repeat(32), 900).is_ok());
+        for bad in ["en 7", "", "../x", "en7\n", &"e".repeat(33)] {
+            assert!(start(bad, 900).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn set_ai_approved_service_id_charset() {
+        let set = |service_id: &str| {
+            ClientMessage::SetAiApproved(SetAiApproved {
+                id: None,
+                engagement_id: ENG.into(),
+                service_id: service_id.into(),
+                approved: Some(true),
+            })
+            .validate()
+        };
+        assert!(set("openai-api").is_ok());
+        assert!(set("x.ai_2").is_ok());
+        assert!(set(&"a".repeat(64)).is_ok());
+        for bad in ["", "OpenAI", "a b", "a/b", &"a".repeat(65)] {
+            assert!(set(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn ai_sample_id_charset() {
+        let delete = |sample_id: &str| {
+            ClientMessage::DeleteAiSample(DeleteAiSample {
+                id: None,
+                engagement_id: ENG.into(),
+                sample_id: sample_id.into(),
+            })
+            .validate()
+        };
+        let report = |sample_id: &str| {
+            ClientMessage::GetAiUsageReport(GetAiUsageReport {
+                id: None,
+                engagement_id: ENG.into(),
+                sample_id: sample_id.into(),
+                show_device_names: false,
+            })
+            .validate()
+        };
+        for good in [ENG, "A-1", &"a".repeat(64)] {
+            assert!(delete(good).is_ok() && report(good).is_ok(), "{good:?}");
+        }
+        for bad in ["", "a_b", "a.b", "../x", &"a".repeat(65)] {
+            assert!(delete(bad).is_err() && report(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn ai_usage_requests_check_the_engagement_id() {
+        let bad = "../etc";
+        let messages = [
+            ClientMessage::GetAiUsage(EngagementRef {
+                id: None,
+                engagement_id: bad.into(),
+            }),
+            ClientMessage::StartAiSample(StartAiSample {
+                id: None,
+                engagement_id: bad.into(),
+                interface: "en7".into(),
+                duration_s: 900,
+            }),
+            ClientMessage::DeleteAiSample(DeleteAiSample {
+                id: None,
+                engagement_id: bad.into(),
+                sample_id: "a".into(),
+            }),
+            ClientMessage::SetAiApproved(SetAiApproved {
+                id: None,
+                engagement_id: bad.into(),
+                service_id: "a".into(),
+                approved: None,
+            }),
+            ClientMessage::GetAiUsageReport(GetAiUsageReport {
+                id: None,
+                engagement_id: bad.into(),
+                sample_id: "a".into(),
+                show_device_names: true,
+            }),
+        ];
+        for m in messages {
+            assert_eq!(m.validate().unwrap_err().field, "engagement_id", "{m:?}");
+        }
+    }
+
+    #[test]
+    fn ai_usage_report_show_names_defaults_false() {
+        let m: ClientMessage = serde_json::from_str(&format!(
+            r#"{{"type":"get_ai_usage_report","engagement_id":"{ENG}","sample_id":"a"}}"#
+        ))
+        .unwrap();
+        let ClientMessage::GetAiUsageReport(r) = m else {
+            panic!("wrong variant: {m:?}");
+        };
+        assert!(!r.show_device_names);
     }
 }

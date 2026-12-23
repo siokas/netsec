@@ -611,6 +611,21 @@ async fn handle(
         | ClientMessage::GetNis2(_)
         | ClientMessage::SetNis2Answer(_)
         | ClientMessage::GetNis2Report(_)) => send_msg(conn, &assess.call(m).await).await,
+        // AI usage sample: nothing serves it yet, and `ai_usage` is not advertised.
+        ClientMessage::GetAiUsage(_)
+        | ClientMessage::ListCaptureInterfaces(_)
+        | ClientMessage::StartAiSample(_)
+        | ClientMessage::StopAiSample(_)
+        | ClientMessage::DeleteAiSample(_)
+        | ClientMessage::SetAiApproved(_)
+        | ClientMessage::GetAiUsageReport(_) => {
+            let e = error(
+                id,
+                ErrorCode::Unavailable,
+                "AI usage sampling is not available",
+            );
+            send_msg(conn, &e).await
+        }
         // Import sessions belong to the connection that began them.
         m @ (ClientMessage::ImportBegin(_)
         | ClientMessage::ImportBatch(_)

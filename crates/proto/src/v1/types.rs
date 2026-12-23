@@ -1,5 +1,6 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// Unique for the lifetime of one daemon process.
 pub type FlowId = u64;
@@ -1635,4 +1636,171 @@ pub struct Nis2Snapshot {
     pub draft: bool,
     pub measures: Vec<Nis2Measure>,
     pub controls: Vec<Nis2Control>,
+}
+
+// ---------------------------------------------------------------- AI usage sample
+
+/// Starts a timed sample on an interface connected to a switch mirror port.
+/// Replies `ai_usage`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StartAiSample {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub engagement_id: String,
+    pub interface: String,
+    /// Seconds, 900 to 86400.
+    pub duration_s: u32,
+}
+
+/// Removes one saved sample. Replies `ai_usage`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DeleteAiSample {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub engagement_id: String,
+    pub sample_id: String,
+}
+
+/// Records whether the client approves a service; `approved: null` puts it back
+/// to not set. Replies `ai_usage`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SetAiApproved {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub engagement_id: String,
+    pub service_id: String,
+    pub approved: Option<bool>,
+}
+
+/// The HTML report of one sample. Replies `ai_usage_report`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GetAiUsageReport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub engagement_id: String,
+    pub sample_id: String,
+    /// Inventory names instead of "Device 1…n".
+    #[serde(default)]
+    pub show_device_names: bool,
+}
+
+/// One AI service of the catalogue. `kind` is `chat`, `api`, `coding` or `other`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AiService {
+    pub id: String,
+    pub name: String,
+    pub vendor: String,
+    pub kind: String,
+}
+
+/// Totals of a whole run: the only trace of traffic that is not an AI service's.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct AiTotals {
+    /// Devices seen in scope.
+    pub devices: u64,
+    /// Connections of those devices to public addresses.
+    pub connections_seen: u64,
+    /// Connections counted for an AI service.
+    pub connections_matched: u64,
+    /// Connections and lookups not counted because a limit was reached.
+    pub over_limit: u64,
+    /// AI connections over IPv6 that could not be tied to a device.
+    pub ipv6_unattributed: u64,
+    /// Connections not counted because the address also answers for other names.
+    pub shared_address: u64,
+    /// Packets lost by the capture.
+    pub capture_dropped: u64,
+}
+
+/// One device's use of one service.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AiRow {
+    /// Stable key: the MAC, or the IPv4 address behind a router or while the MAC is unknown.
+    pub device: String,
+    /// The inventory's name for the device, when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Latest IPv4 address.
+    pub ip: String,
+    pub service_id: String,
+    pub connections: u64,
+    /// DNS lookups (A and AAAA).
+    pub lookups: u64,
+    /// Bytes of IP packets, client to server.
+    pub bytes_up: u64,
+    /// Bytes of IP packets, server to client.
+    pub bytes_down: u64,
+    pub first_ms: i64,
+    pub last_ms: i64,
+}
+
+/// One saved sample. `state` is `running`, `done`, `stopped` or `interrupted`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AiSample {
+    pub id: String,
+    pub interface: String,
+    pub started_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended_ms: Option<i64>,
+    pub planned_end_ms: i64,
+    pub state: String,
+    /// A router sits between the mirror port and some devices, so they are told
+    /// apart by address only.
+    pub by_address_only: bool,
+    pub totals: AiTotals,
+    pub rows: Vec<AiRow>,
+}
+
+/// The sample in progress, of this or another engagement.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AiRunning {
+    pub sample_id: String,
+    pub engagement_id: String,
+    pub interface: String,
+    pub started_ms: i64,
+    pub planned_end_ms: i64,
+    pub totals: AiTotals,
+}
+
+/// An engagement's AI usage: its samples, approvals and the running sample.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AiUsageView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub engagement_id: String,
+    pub catalogue_version: String,
+    /// `draft` while the catalogue has not been reviewed; clients show it.
+    pub catalogue_status: String,
+    pub services: Vec<AiService>,
+    /// Service id to the client's answer; a service that is absent is not set.
+    pub approved: BTreeMap<String, bool>,
+    pub samples: Vec<AiSample>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub running: Option<AiRunning>,
+    /// Why samples cannot be read or started, when they cannot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable: Option<String>,
+}
+
+/// An interface a sample can run on.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CaptureInterface {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    pub wired: bool,
+    /// A mirror port adapter usually has none.
+    pub has_address: bool,
+}
+
+/// Reply to `list_capture_interfaces`, wired first.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CaptureInterfaces {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub interfaces: Vec<CaptureInterface>,
 }

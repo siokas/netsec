@@ -1327,7 +1327,14 @@ impl Actor {
             | ClientMessage::ClearExchanges(_)
             | ClientMessage::GetIntelStatus(_)
             | ClientMessage::UpdateIntel(_)
-            | ClientMessage::CancelIntelUpdate(_) => {
+            | ClientMessage::CancelIntelUpdate(_)
+            | ClientMessage::GetAiUsage(_)
+            | ClientMessage::ListCaptureInterfaces(_)
+            | ClientMessage::StartAiSample(_)
+            | ClientMessage::StopAiSample(_)
+            | ClientMessage::DeleteAiSample(_)
+            | ClientMessage::SetAiApproved(_)
+            | ClientMessage::GetAiUsageReport(_) => {
                 error(id, ErrorCode::Internal, "not an assessment request")
             }
         }
