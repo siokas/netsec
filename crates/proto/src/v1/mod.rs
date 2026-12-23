@@ -85,7 +85,7 @@ pub enum ClientMessage {
     SetNis2Answer(Box<SetNis2Answer>),
     GetNis2Report(EngagementRef),
     // AI usage sample (see `docs/PROTOCOL.md`, "AI usage"). Capability `ai_usage`.
-    GetAiUsage(EngagementRef),
+    GetAiUsage(GetAiUsage),
     ListCaptureInterfaces(Simple),
     StartAiSample(StartAiSample),
     StopAiSample(Simple),

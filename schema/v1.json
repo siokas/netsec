@@ -142,10 +142,17 @@
           "format": "int64"
         },
         "rows": {
+          "description": "Empty unless `get_ai_usage` named this sample; then at most 2,000,\nthe ones that uploaded most.",
           "type": "array",
           "items": {
             "$ref": "#/$defs/AiRow"
           }
+        },
+        "rows_total": {
+          "description": "How many rows the sample has, whether or not they are sent.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
         },
         "started_ms": {
           "type": "integer",
@@ -166,7 +173,8 @@
         "state",
         "by_address_only",
         "totals",
-        "rows"
+        "rows",
+        "rows_total"
       ]
     },
     "AiService": {
@@ -2291,7 +2299,7 @@
           ]
         },
         {
-          "description": "Names one engagement (`close_engagement`, `get_assess_findings`, `get_report`).",
+          "description": "An engagement's samples, approvals and the running sample. Replies `ai_usage`,\nwith rows only for the sample named by `sample_id`.",
           "type": "object",
           "properties": {
             "engagement_id": {
@@ -2304,6 +2312,12 @@
               ],
               "format": "uint64",
               "minimum": 0
+            },
+            "sample_id": {
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "type": {
               "type": "string",

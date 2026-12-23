@@ -206,7 +206,7 @@ AI usage is additive: nothing in v1 changed. For one engagement, a timed sample 
 
 | Request | Notes |
 |---|---|
-| `get_ai_usage` `{engagement_id}` | replies `ai_usage` |
+| `get_ai_usage` `{engagement_id, sample_id?}` | replies `ai_usage`; only the sample named by `sample_id` comes with its rows |
 | `list_capture_interfaces` `{}` | replies `capture_interfaces` |
 | `start_ai_sample` `{engagement_id, interface, duration_s}` | the engagement must be active, inside its dates and list `traffic_sample` in `intrusive`; one sample runs at a time. The sample ends after `duration_s` or at the engagement's end, whichever comes first. Replies `ai_usage` |
 | `stop_ai_sample` `{}` | stops the running sample and keeps its counts. Replies `ai_usage` for that sample's engagement, or `ok` when none is running |
@@ -222,11 +222,13 @@ AI usage is additive: nothing in v1 changed. For one engagement, a timed sample 
 
 Fields:
 
-- A sample is `{id, interface, started_ms, ended_ms?, planned_end_ms, state, by_address_only, totals, rows}`. `state` is `running`, `done` (ran its whole duration), `stopped` (ended on request, or the engagement no longer allows it) or `interrupted` (capture error or daemon restart). `by_address_only` is true when a router sits between the mirror port and some devices, which are then told apart by address.
+- A sample is `{id, interface, started_ms, ended_ms?, planned_end_ms, state, by_address_only, totals, rows, rows_total}`. `state` is `running`, `done` (ran its whole duration), `stopped` (ended on request, or the engagement no longer allows it) or `interrupted` (capture error or daemon restart). `by_address_only` is true when a router sits between the mirror port and some devices, which are then told apart by address.
+- An `ai_usage` reply must fit in one frame, so the daemon limits its rows. `rows` is empty on every sample except the one whose id is the request's `sample_id`; replies to other requests name no sample. `rows_total` is how many rows the sample has, set on every sample.
+- The selected sample's `rows` are capped by the daemon at 2,000, chosen by `bytes_up`, then `connections`, then `lookups`, each descending. When `rows_total` is larger, the app says "showing 2,000 of N". The full detail is in the exported report, which has its own caps.
 - `totals`: `{devices, connections_seen, connections_matched, over_limit, ipv6_unattributed, shared_address, capture_dropped}`.
 - `rows`, one per device and service: `{device, name?, ip, service_id, connections, lookups, bytes_up, bytes_down, first_ms, last_ms}`. `device` is a MAC address, or an IPv4 address behind a router or while the MAC is unknown; `name` is the inventory's name.
 - `running`: `{sample_id, engagement_id, interface, started_ms, planned_end_ms, totals}`.
-- Limits: `engagement_id` is checked like every other engagement request; `interface` 1..=32 characters from `A-Z a-z 0-9 _ . -`; `duration_s` 900..=86400 (the daemon's `max_duration_s` may be lower); `service_id` 1..=64 characters from `a-z 0-9 . _ -`; `sample_id` 1..=64 characters from `A-Z a-z 0-9 -`. An engagement holds at most 20 samples.
+- Limits: `engagement_id` is checked like every other engagement request; `interface` 1..=32 characters from `A-Z a-z 0-9 _ . -`; `duration_s` 900..=86400 (the daemon's `max_duration_s` may be lower); `service_id` 1..=64 characters from `a-z 0-9 . _ -`; `sample_id` (also on `get_ai_usage`) 1..=64 characters from `A-Z a-z 0-9 -`. An engagement holds at most 20 samples.
 
 Errors:
 

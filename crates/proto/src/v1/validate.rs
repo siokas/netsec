@@ -207,7 +207,6 @@ impl ClientMessage {
             | Self::GetExternal(r)
             | Self::GetNis2(r)
             | Self::GetNis2Report(r)
-            | Self::GetAiUsage(r)
             | Self::RematchImports(r)
             | Self::GetImports(r) => {
                 engagement_id(&r.engagement_id)?;
@@ -255,6 +254,12 @@ impl ClientMessage {
                 }
                 if !(MIN_AI_SAMPLE_SECS..=MAX_AI_SAMPLE_SECS).contains(&s.duration_s) {
                     return Err(err("duration_s", "must be 900..=86400"));
+                }
+            }
+            Self::GetAiUsage(g) => {
+                engagement_id(&g.engagement_id)?;
+                if let Some(s) = &g.sample_id {
+                    ai_sample_id(s)?;
                 }
             }
             Self::DeleteAiSample(d) => {
@@ -902,12 +907,42 @@ mod tests {
     }
 
     #[test]
+    fn get_ai_usage_sample_id_charset() {
+        let get = |sample_id: Option<&str>| {
+            ClientMessage::GetAiUsage(GetAiUsage {
+                id: None,
+                engagement_id: ENG.into(),
+                sample_id: sample_id.map(Into::into),
+            })
+            .validate()
+        };
+        assert!(get(None).is_ok());
+        assert!(get(Some(ENG)).is_ok());
+        for bad in ["", "a_b", "../x", &"a".repeat(65)] {
+            assert_eq!(get(Some(bad)).unwrap_err().field, "sample_id", "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn get_ai_usage_sample_id_defaults_to_none() {
+        let m: ClientMessage = serde_json::from_str(&format!(
+            r#"{{"type":"get_ai_usage","engagement_id":"{ENG}"}}"#
+        ))
+        .unwrap();
+        let ClientMessage::GetAiUsage(g) = m else {
+            panic!("wrong variant: {m:?}");
+        };
+        assert_eq!(g.sample_id, None);
+    }
+
+    #[test]
     fn ai_usage_requests_check_the_engagement_id() {
         let bad = "../etc";
         let messages = [
-            ClientMessage::GetAiUsage(EngagementRef {
+            ClientMessage::GetAiUsage(GetAiUsage {
                 id: None,
                 engagement_id: bad.into(),
+                sample_id: None,
             }),
             ClientMessage::StartAiSample(StartAiSample {
                 id: None,

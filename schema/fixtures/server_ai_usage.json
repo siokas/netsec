@@ -38,7 +38,8 @@
         "shared_address": 0,
         "capture_dropped": 0
       },
-      "rows": []
+      "rows": [],
+      "rows_total": 3
     },
     {
       "id": "7d1e2c90-4a5b-4c3d-8e2f-1a6b9c0d4e55",
@@ -81,7 +82,28 @@
           "first_ms": 1765810500000,
           "last_ms": 1765812900000
         }
-      ]
+      ],
+      "rows_total": 2
+    },
+    {
+      "id": "2f6b8d41-0c3a-4e97-b5d2-9a1f4c7e6038",
+      "interface": "en7",
+      "started_ms": 1765720000000,
+      "ended_ms": 1765721800000,
+      "planned_end_ms": 1765723600000,
+      "state": "stopped",
+      "by_address_only": true,
+      "totals": {
+        "devices": 8,
+        "connections_seen": 960,
+        "connections_matched": 22,
+        "over_limit": 0,
+        "ipv6_unattributed": 0,
+        "shared_address": 0,
+        "capture_dropped": 0
+      },
+      "rows": [],
+      "rows_total": 11
     }
   ],
   "running": {

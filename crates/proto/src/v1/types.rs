@@ -1640,6 +1640,18 @@ pub struct Nis2Snapshot {
 
 // ---------------------------------------------------------------- AI usage sample
 
+/// An engagement's samples, approvals and the running sample. Replies `ai_usage`,
+/// with rows only for the sample named by `sample_id`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GetAiUsage {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    pub engagement_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sample_id: Option<String>,
+}
+
 /// Starts a timed sample on an interface connected to a switch mirror port.
 /// Replies `ai_usage`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1752,7 +1764,11 @@ pub struct AiSample {
     /// apart by address only.
     pub by_address_only: bool,
     pub totals: AiTotals,
+    /// Empty unless `get_ai_usage` named this sample; then at most 2,000,
+    /// the ones that uploaded most.
     pub rows: Vec<AiRow>,
+    /// How many rows the sample has, whether or not they are sent.
+    pub rows_total: u64,
 }
 
 /// The sample in progress, of this or another engagement.

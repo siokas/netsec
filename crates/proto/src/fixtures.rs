@@ -49,8 +49,10 @@ fn engagement() -> ProtoEngagement {
 
 const AI_SAMPLE_ID: &str = "7d1e2c90-4a5b-4c3d-8e2f-1a6b9c0d4e55";
 const AI_RUNNING_ID: &str = "c4a8f017-92d3-4b6e-a1c5-3f7e8d2b9a04";
+const AI_OLDER_ID: &str = "2f6b8d41-0c3a-4e97-b5d2-9a1f4c7e6038";
 
-/// A running sample (newest first) and a finished one.
+/// A running sample (newest first), the selected finished one with its rows and an
+/// older one without.
 fn ai_usage_view() -> AiUsageView {
     let running_totals = AiTotals {
         devices: 3,
@@ -89,6 +91,7 @@ fn ai_usage_view() -> AiUsageView {
                 by_address_only: false,
                 totals: running_totals,
                 rows: vec![],
+                rows_total: 3,
             },
             AiSample {
                 id: AI_SAMPLE_ID.into(),
@@ -133,6 +136,24 @@ fn ai_usage_view() -> AiUsageView {
                         last_ms: 1_765_812_900_000,
                     },
                 ],
+                rows_total: 2,
+            },
+            AiSample {
+                id: AI_OLDER_ID.into(),
+                interface: "en7".into(),
+                started_ms: 1_765_720_000_000,
+                ended_ms: Some(1_765_721_800_000),
+                planned_end_ms: 1_765_723_600_000,
+                state: "stopped".into(),
+                by_address_only: true,
+                totals: AiTotals {
+                    devices: 8,
+                    connections_seen: 960,
+                    connections_matched: 22,
+                    ..AiTotals::default()
+                },
+                rows: vec![],
+                rows_total: 11,
             },
         ],
         running: Some(AiRunning {
@@ -768,9 +789,10 @@ pub fn client_messages() -> Vec<(&'static str, ClientMessage)> {
         ),
         (
             "client_get_ai_usage",
-            ClientMessage::GetAiUsage(EngagementRef {
+            ClientMessage::GetAiUsage(GetAiUsage {
                 id: Some(100),
                 engagement_id: ENGAGEMENT_ID.into(),
+                sample_id: Some(AI_SAMPLE_ID.into()),
             }),
         ),
         (
@@ -1767,10 +1789,27 @@ mod tests {
                 .iter()
                 .any(|s| s.id == running.sample_id && s.state == "running" && s.ended_ms.is_none())
         );
+        // Only the sample the request names carries its rows.
+        let selected = client_messages()
+            .into_iter()
+            .find_map(|(_, m)| match m {
+                ClientMessage::GetAiUsage(g) => g.sample_id,
+                _ => None,
+            })
+            .expect("a get_ai_usage fixture naming a sample");
+        for s in &view.samples {
+            if s.id == selected {
+                assert_eq!(s.state, "done");
+                assert!(s.ended_ms.is_some() && !s.rows.is_empty());
+                assert_eq!(s.rows_total, s.rows.len() as u64);
+            } else {
+                assert!(s.rows.is_empty(), "{}", s.id);
+            }
+        }
         assert!(
             view.samples
                 .iter()
-                .any(|s| s.state == "done" && s.ended_ms.is_some() && !s.rows.is_empty())
+                .any(|s| s.ended_ms.is_some() && s.rows.is_empty() && s.rows_total > 0)
         );
     }
 }
