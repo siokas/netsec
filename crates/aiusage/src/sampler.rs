@@ -9,6 +9,7 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::ops::RangeInclusive;
 
 use netsec_core::parse::dns::{AnswerData, parse_response};
 use netsec_core::parse::tls::{Extract, MAX_HELLO_STREAM, extract_handshake, parse_client_hello};
@@ -36,6 +37,9 @@ const HELLO_GRACE: i64 = SECOND;
 const REORDER: i64 = SECOND;
 /// A DNS response seen again within this time is a copy of the same packet.
 const DNS_COPY: i64 = SECOND;
+/// The most routers expected between two places one mirror covers. A larger TTL difference means
+/// two systems with different defaults (64, 128, 255), not one packet seen twice.
+const MAX_HOPS: u8 = 16;
 const SWEEP_EVERY: i64 = 10 * SECOND;
 /// More in-scope addresses than this on one MAC at once make it a router.
 const MAX_DEVICE_ADDRS: usize = 4;
@@ -147,6 +151,11 @@ enum Device {
 /// What counts are kept under. Finer than [`Device`], so the counts of a MAC that turns out to be
 /// a router can still be split by address. The address is `None` for IPv6 traffic.
 type Ident = (Option<Mac>, Option<Ipv4Addr>);
+
+/// Every identity of one MAC.
+fn all_of(mac: Mac) -> RangeInclusive<Ident> {
+    (Some(mac), None)..=(Some(mac), Some(Ipv4Addr::BROADCAST))
+}
 
 struct MacState {
     latest: Ipv4Addr,
@@ -401,13 +410,39 @@ impl AddrCache {
 struct Owner {
     mac: Mac,
     last: i64,
+    /// Highest TTL its packets had.
+    ttl: u8,
 }
 
 impl Owner {
-    /// True when a packet from `mac` is a routed copy: the address still belongs to another MAC.
-    fn holds_against(&self, mac: Mac, now: i64) -> bool {
-        self.mac != mac && now - self.last <= IDLE
+    /// True when a packet with this TTL was seen before the router that `self` is.
+    fn is_behind(&self, ttl: u8) -> bool {
+        ttl > self.ttl && ttl - self.ttl <= MAX_HOPS
     }
+
+    /// The owner after another packet from `mac`.
+    fn renewed(held: Option<&Owner>, mac: Mac, ttl: u8, now: i64) -> Owner {
+        let ttl = match held {
+            Some(o) if o.mac == mac => o.ttl.max(ttl),
+            _ => ttl,
+        };
+        Owner {
+            mac,
+            last: now,
+            ttl,
+        }
+    }
+}
+
+/// What a packet says about who has its source address.
+enum Claim {
+    /// The address is the sender's, or free.
+    Accept,
+    /// A routed copy: the owner keeps the address.
+    Copy,
+    /// The owner is a router that sent on this sender's packets: the address goes to the sender,
+    /// with what was counted for it.
+    Reclaim,
 }
 
 struct DnsNamed {
@@ -503,7 +538,10 @@ impl Sampler {
             self.next_sweep = now + SWEEP_EVERY;
         }
         if let Some(mac) = p.src_mac {
-            self.sender(mac, src, dport, now);
+            // TTL or hop limit, straight from the IP header.
+            let at = if src.is_ipv4() { 8 } else { 7 };
+            let ttl = p.net_bytes.get(at).copied().unwrap_or(0);
+            self.sender(mac, src, dport, ttl, now);
         }
         if sport == DNS {
             self.dns(src, dst, dport, tcp, payload, now);
@@ -625,9 +663,42 @@ impl Sampler {
             || (self.devices.len() < self.cfg.limits.devices && self.devices.insert(d))
     }
 
-    /// Takes in who sent a packet from `src`. A packet can be seen again after a router sent it
-    /// on, with the router's MAC, so an address stays with its MAC until that has been silent.
-    fn sender(&mut self, mac: Mac, src: IpAddr, dport: u16, now: i64) {
+    /// Decides who has an address when `mac` sends from it. A mirror that covers both sides of a
+    /// router shows a packet twice, and either copy can be lost or come first, so being first
+    /// proves nothing. The higher TTL is nearer to the device. Where the TTL does not tell,
+    /// because a firewall leaves it alone, the MAC with fewer other addresses is the device.
+    fn claim(&self, held: Option<&Owner>, mac: Mac, src: IpAddr, ttl: u8, now: i64) -> Claim {
+        let Some(o) = held.filter(|o| o.mac != mac) else {
+            return Claim::Accept;
+        };
+        if o.is_behind(ttl) {
+            Claim::Reclaim
+        } else if now - o.last > IDLE {
+            Claim::Accept
+        } else if ttl == o.ttl
+            && self.other_addresses(mac, src, now) < self.other_addresses(o.mac, src, now)
+        {
+            Claim::Reclaim
+        } else {
+            Claim::Copy
+        }
+    }
+
+    /// How many in-scope addresses other than `except` a MAC is using.
+    fn other_addresses(&self, mac: Mac, except: IpAddr, now: i64) -> usize {
+        match self.macs.get(&mac) {
+            Some(s) if s.router => usize::MAX,
+            Some(s) => s
+                .active
+                .iter()
+                .filter(|(ip, last)| IpAddr::V4(**ip) != except && now - **last <= IDLE)
+                .count(),
+            None => 0,
+        }
+    }
+
+    /// Takes in who sent a packet from `src`.
+    fn sender(&mut self, mac: Mac, src: IpAddr, dport: u16, ttl: u8, now: i64) {
         if self.cfg.own_macs.contains(&mac) {
             // Only as a client: with internet sharing on, this Mac also passes on servers' packets.
             let client = match src {
@@ -638,7 +709,7 @@ impl Sampler {
                 && self.own_ips.insert(src, now).is_none()
                 && let IpAddr::V4(ip) = src
             {
-                self.forget_own(ip);
+                self.forget_own(mac, ip, ttl, now);
             }
             return;
         }
@@ -650,24 +721,95 @@ impl Sampler {
         }
         match src {
             IpAddr::V4(ip) if self.in_scope(ip) => {
-                let held = self.owner.get(&ip);
-                if !held.is_some_and(|o| o.holds_against(mac, now)) {
-                    self.learn(mac, ip, now);
+                let held = self.owner.get(&ip).copied();
+                match self.claim(held.as_ref(), mac, src, ttl, now) {
+                    Claim::Accept => self.learn(mac, ip, ttl, now),
+                    Claim::Copy => {}
+                    Claim::Reclaim => {
+                        if let Some(o) = held {
+                            self.reclaim(o.mac, mac, ip, ttl, now);
+                        }
+                    }
                 }
             }
             IpAddr::V6(ip) if dport == DNS && self.is_device_mac(&mac) => {
                 let held = self.owner6.get(&ip);
-                if held.is_some_and(|o| o.holds_against(mac, now)) {
+                if matches!(self.claim(held, mac, src, ttl, now), Claim::Copy) {
                     return;
                 }
+                let owner = Owner::renewed(held, mac, ttl, now);
                 // Every response follows a query, so a cleared map fills itself again.
                 if self.owner6.len() >= self.cfg.limits.devices.saturating_mul(4) {
                     self.owner6.clear();
                 }
-                self.owner6.insert(ip, Owner { mac, last: now });
+                self.owner6.insert(ip, owner);
             }
             _ => {}
         }
+    }
+
+    /// Moves `ip` from the router `from` to the device `to`, with its counts and connections.
+    fn reclaim(&mut self, from: Mac, to: Mac, ip: Ipv4Addr, ttl: u8, now: i64) {
+        let counts = self.detach(from, ip);
+        self.learn(to, ip, ttl, now);
+        // At the device limit `to` can be refused. The counts then stay where they were.
+        let moved = self.owner.get(&ip).is_some_and(|o| o.mac == to);
+        if moved {
+            for (key, c) in &mut self.conns {
+                if key.client == IpAddr::V4(ip) && c.mac == Some(from) {
+                    c.mac = Some(to);
+                }
+            }
+        }
+        if let Some(counts) = counts {
+            let mac = if moved { to } else { from };
+            let mac = self.macs.contains_key(&mac).then_some(mac);
+            self.give((mac, Some(ip)), counts);
+        }
+    }
+
+    /// Takes `ip` away from `mac` and returns what was counted for it. A MAC left with nothing is
+    /// no device.
+    fn detach(&mut self, mac: Mac, ip: Ipv4Addr) -> Option<Services> {
+        let counts = self.take((Some(mac), Some(ip)));
+        self.owner.remove(&ip);
+        let router = match self.macs.get_mut(&mac) {
+            Some(s) => {
+                s.active.remove(&ip);
+                s.router
+            }
+            None => return counts,
+        };
+        if router {
+            let elsewhere = self
+                .counts
+                .keys()
+                .any(|&(m, i)| i == Some(ip) && self.device((m, i)) == Some(Device::Ip(ip)));
+            if !elsewhere {
+                self.devices.remove(&Device::Ip(ip));
+            }
+        }
+        let owned = self.owner.iter().filter(|(_, o)| o.mac == mac);
+        let latest = owned.max_by_key(|(_, o)| o.last).map(|(ip, _)| *ip);
+        let mut counted = self.counts.range(all_of(mac)).map(|((_, ip), _)| *ip);
+        let left = latest.or_else(|| counted.clone().find_map(|ip| ip));
+        if left.is_none() && counted.next().is_none() {
+            self.macs.remove(&mac);
+            self.devices.remove(&Device::Mac(mac));
+        } else if let (Some(ip), Some(s)) = (left, self.macs.get_mut(&mac)) {
+            s.latest = ip;
+        }
+        counts
+    }
+
+    /// Adds counts to those of an identity.
+    fn give(&mut self, ident: Ident, counts: Services) {
+        let row = self.counts.entry(ident).or_default();
+        let before = withdrawable(row);
+        for (named, c) in counts {
+            row.entry(named).and_modify(|e| e.add(&c)).or_insert(c);
+        }
+        self.withdrawable += withdrawable(row) - before;
     }
 
     /// Removes the counts of an identity.
@@ -677,29 +819,33 @@ impl Sampler {
         Some(s)
     }
 
-    /// `ip` is this Mac's: whatever was counted for the address alone was its own.
-    fn forget_own(&mut self, ip: Ipv4Addr) {
-        if !self.owner.contains_key(&ip) {
-            self.devices.remove(&Device::Ip(ip));
-            if let Some(own) = self.take((None, Some(ip))) {
-                self.totals.connections_matched -= connections(&own);
+    /// `ip` is this Mac's: what was counted for the address alone, or for a router that sent on
+    /// this Mac's packets, was its own.
+    fn forget_own(&mut self, own: Mac, ip: Ipv4Addr, ttl: u8, now: i64) {
+        let held = self.owner.get(&ip).copied();
+        let counts = match held {
+            None => {
+                self.devices.remove(&Device::Ip(ip));
+                self.take((None, Some(ip)))
             }
+            Some(o) => match self.claim(Some(&o), own, ip.into(), ttl, now) {
+                Claim::Reclaim => self.detach(o.mac, ip),
+                Claim::Accept | Claim::Copy => None,
+            },
+        };
+        if let Some(counts) = counts {
+            self.totals.connections_matched -= connections(&counts);
         }
     }
 
     /// `mac` sent from the in-scope address `ip`, which is free or its own.
-    fn learn(&mut self, mac: Mac, ip: Ipv4Addr, now: i64) {
+    fn learn(&mut self, mac: Mac, ip: Ipv4Addr, ttl: u8, now: i64) {
         // Counted by address only so far: that device now gets its MAC.
         if !self.owner.contains_key(&ip)
             && self.devices.remove(&Device::Ip(ip))
             && let Some(early) = self.take((None, Some(ip)))
         {
-            let row = self.counts.entry((Some(mac), Some(ip))).or_default();
-            let before = withdrawable(row);
-            for (named, c) in early {
-                row.entry(named).and_modify(|e| e.add(&c)).or_insert(c);
-            }
-            self.withdrawable += withdrawable(row) - before;
+            self.give((Some(mac), Some(ip)), early);
         }
         if !self.macs.contains_key(&mac) {
             if !self.admit(Device::Mac(mac)) {
@@ -729,7 +875,8 @@ impl Sampler {
             self.owner.remove(&ip);
             return;
         }
-        self.owner.insert(ip, Owner { mac, last: now });
+        let owner = Owner::renewed(self.owner.get(&ip), mac, ttl, now);
+        self.owner.insert(ip, owner);
     }
 
     /// `mac` is a router: each address it sent from becomes its own device. These devices were
@@ -743,7 +890,7 @@ impl Sampler {
         self.devices.remove(&Device::Mac(mac));
         let counted = self
             .counts
-            .range((Some(mac), None)..=(Some(mac), Some(Ipv4Addr::BROADCAST)))
+            .range(all_of(mac))
             .filter_map(|((_, ip), _)| *ip);
         self.devices
             .extend(counted.chain(active.into_keys()).map(Device::Ip));
@@ -768,9 +915,7 @@ impl Sampler {
             return true;
         }
         let siblings = match (device, ident.0) {
-            (Device::Mac(_), Some(mac)) => {
-                (Some(mac), None)..=(Some(mac), Some(Ipv4Addr::BROADCAST))
-            }
+            (Device::Mac(_), Some(mac)) => all_of(mac),
             _ => ident..=ident,
         };
         let have: HashSet<&str> = self
@@ -1937,8 +2082,151 @@ mod tests {
 
     /// The same IP packet as the router sends it on.
     fn routed(mut frame: Vec<u8>) -> Vec<u8> {
+        let ttl = if frame[12] == 0x86 { 14 + 7 } else { 14 + 8 };
+        frame[ttl] -= 1;
+        same_ttl(frame)
+    }
+
+    /// As sent on by a firewall that leaves the TTL alone.
+    fn same_ttl(mut frame: Vec<u8>) -> Vec<u8> {
         frame[6..12].copy_from_slice(&GW);
         frame
+    }
+
+    /// The client's packets of a TLS connection.
+    fn tls_up(mac: Mac, ip: [u8; 4], port: u16) -> [Vec<u8>; 2] {
+        [
+            v4(mac, ip, SRV, tcp(port, 443, 99, SYN, b"")),
+            v4(mac, ip, SRV, tcp(port, 443, 100, ACK, &hello("chat.test"))),
+        ]
+    }
+
+    /// A copy whose original was lost, or arrived after it, must not leave the address with the
+    /// router: neither at first sight nor when the device was silent before.
+    fn check_early_copy(copy: fn(Vec<u8>) -> Vec<u8>, gateway: bool) {
+        for (known, swapped) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut r = Rig::new();
+            let own = |r: &mut Rig| {
+                if gateway {
+                    let q = udp(5000, 53, b"q");
+                    r.feed(v4(GW, [192, 168, 1, 254], RESOLVER, q));
+                }
+            };
+            let mut expect = 0;
+            own(&mut r);
+            if known {
+                for f in tls_up(DEV, IP, 40000) {
+                    r.feed(f);
+                }
+                expect += 1;
+                r.wait_s(61);
+                own(&mut r);
+            }
+            // A whole connection seen only, or first, through the router.
+            for f in tls_up(DEV, IP, 40001) {
+                r.feed(copy(f.clone()));
+                if swapped {
+                    r.feed(f);
+                }
+            }
+            expect += 1;
+            // The connection credited to the router goes on on the device's row.
+            r.feed(v4(DEV, IP, SRV, tcp(40001, 443, 900, ACK, b"more")));
+            for port in 1..=20 {
+                r.wait_s(30);
+                own(&mut r);
+                for f in tls_up(DEV, IP, 50000 + port) {
+                    r.feed(f.clone());
+                    r.feed(copy(f));
+                }
+                expect += 1;
+            }
+            let row = r.row();
+            assert_eq!(row.device, "02:00:00:00:00:01", "{known} {swapped}");
+            assert_eq!(row.ip, "192.168.1.10");
+            assert_eq!(row.connections, expect, "{known} {swapped}");
+            let t = r.s.totals();
+            assert_eq!(t.connections_matched, expect);
+            assert_eq!(t.connections_seen, expect);
+            assert_eq!(t.devices, 1 + u64::from(gateway));
+            let per_conn: u64 = tls_up(DEV, IP, 1).iter().map(|f| f.len() as u64 - 14).sum();
+            let twice = 20 + u64::from(swapped);
+            assert_eq!(row.bytes_up, per_conn * (expect + twice) + 44);
+        }
+    }
+
+    #[test]
+    fn early_or_lone_routed_copy_does_not_keep_the_address() {
+        check_early_copy(routed, false);
+        check_early_copy(routed, true);
+    }
+
+    #[test]
+    fn early_copy_with_the_same_ttl_goes_to_the_mac_with_fewer_addresses() {
+        check_early_copy(same_ttl, true);
+    }
+
+    #[test]
+    fn early_copies_of_many_devices_do_not_leave_address_only_devices() {
+        let mut r = Rig::new();
+        let devs: Vec<(Mac, [u8; 4])> = (1..=6)
+            .map(|i| ([2, 0, 0, 0, 1, i], [192, 168, 1, 100 + i]))
+            .collect();
+        for &(mac, ip) in &devs {
+            for f in tls_up(mac, ip, 50000) {
+                r.feed(routed(f));
+            }
+        }
+        assert!(r.s.by_address_only());
+        for &(mac, ip) in &devs {
+            for f in tls_up(mac, ip, 50001) {
+                r.feed(f.clone());
+                r.feed(routed(f));
+            }
+        }
+        let rows = r.s.rows();
+        assert_eq!(rows.len(), 6, "{rows:?}");
+        assert!(rows.iter().all(|r| r.mac.is_some() && r.connections == 2));
+        assert_eq!(r.s.totals().devices, 6);
+        assert!(!r.s.by_address_only());
+    }
+
+    #[test]
+    fn early_copy_of_own_traffic_leaves_nothing() {
+        for silent in [false, true] {
+            let mut r = Rig::with(Limits::default(), vec![DEV]);
+            if silent {
+                r.lookup(DEV, IP, &["chat.test"], SRV);
+                r.wait_s(61);
+            }
+            for f in tls_up(DEV, IP, 50000) {
+                r.feed(routed(f));
+            }
+            assert_eq!(r.row().connections, 1);
+            for f in tls_up(DEV, IP, 50001) {
+                r.feed(f.clone());
+                r.feed(routed(f));
+            }
+            assert!(r.s.rows().is_empty(), "{:?}", r.s.rows());
+            assert_eq!(r.s.totals().connections_matched, 0);
+        }
+    }
+
+    #[test]
+    fn address_given_to_another_kind_of_device_does_not_take_its_counts() {
+        // A TTL of 128 against 64 is another system, not the same packet before a router.
+        let mut r = Rig::new();
+        for f in tls_up(DEV, IP, 50000) {
+            r.feed(f);
+        }
+        r.wait_s(61);
+        for mut f in tls_up(DEV2, IP, 50001) {
+            f[14 + 8] = 128;
+            r.feed(f);
+        }
+        let rows = r.s.rows();
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert!(rows.iter().all(|r| r.connections == 1));
     }
 
     /// A lookup, a TLS and a QUIC connection, each packet seen on both sides of a router.
