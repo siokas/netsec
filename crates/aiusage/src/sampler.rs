@@ -97,6 +97,7 @@ pub struct Row {
     /// Stable key: the MAC, or the IPv4 address behind a router or while the MAC is unknown.
     pub device: String,
     /// MAC address, when it identifies the device.
+    #[serde(default)]
     pub mac: Option<String>,
     /// Latest IPv4 address.
     pub ip: String,
@@ -118,6 +119,7 @@ pub struct Row {
 
 /// Totals of the whole run: the only trace of traffic that is not an AI service's.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Totals {
     /// Devices seen in scope.
     pub devices: u64,

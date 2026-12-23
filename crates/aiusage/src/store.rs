@@ -31,14 +31,17 @@ pub struct SampleRecord {
     pub id: String,
     pub interface: String,
     pub started_ms: i64,
+    #[serde(default)]
     pub ended_ms: Option<i64>,
     pub planned_end_ms: i64,
     pub state: SampleState,
     pub catalogue_version: String,
+    #[serde(default)]
     pub by_address_only: bool,
     pub totals: Totals,
     pub rows: Vec<Row>,
     /// Device key to inventory name, filled when the sample is saved.
+    #[serde(default)]
     pub names: BTreeMap<String, String>,
 }
 
@@ -54,6 +57,7 @@ pub enum StoreError {
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 struct EngagementUsage {
     samples: Vec<SampleRecord>,
     /// Catalogue id to approved or not approved. An id that is absent is not set.
@@ -266,6 +270,73 @@ mod tests {
         std::fs::write(&p, b"{not json").unwrap();
         assert!(matches!(AiUsageStore::load(&p), Err(StoreError::Parse(_))));
         assert_eq!(std::fs::read(&p).unwrap(), b"{not json");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn files_of_other_versions_load() {
+        let d = tmpdir("versions");
+        let p = d.join("ai-usage.json");
+        let mut s = AiUsageStore::default();
+        s.upsert_sample(ENG, rec("s1", SampleState::Done)).unwrap();
+        let body = serde_json::to_value(&s).unwrap();
+        let load = |v: &serde_json::Value| {
+            std::fs::write(&p, serde_json::to_vec(v).unwrap()).unwrap();
+            AiUsageStore::load(&p)
+        };
+        let engagement = format!("/engagements/{ENG}");
+        let sample = format!("{engagement}/samples/0");
+
+        // Written by a later version.
+        let mut later = body.clone();
+        for at in [
+            String::new(),
+            engagement.clone(),
+            sample.clone(),
+            format!("{sample}/totals"),
+            format!("{sample}/rows/0"),
+        ] {
+            later.pointer_mut(&at).unwrap()["added_later"] = serde_json::json!({"x": 1});
+        }
+        assert_eq!(load(&later).unwrap(), s);
+
+        // Written before these fields existed.
+        let mut earlier = body.clone();
+        for (at, field) in [
+            (&engagement, "approved"),
+            (&sample, "names"),
+            (&sample, "by_address_only"),
+            (&sample, "ended_ms"),
+            (&format!("{sample}/totals"), "shared_address"),
+            (&format!("{sample}/rows/0"), "mac"),
+        ] {
+            let o = earlier.pointer_mut(at).unwrap().as_object_mut().unwrap();
+            assert!(o.remove(field).is_some(), "{field}");
+        }
+        let back = load(&earlier).unwrap();
+        let got = &back.samples(ENG)[0];
+        assert!(got.names.is_empty() && !got.by_address_only);
+        assert_eq!(
+            (got.rows[0].mac.as_ref(), got.rows[0].connections),
+            (None, 2)
+        );
+        assert_eq!(got.totals, rec("s1", SampleState::Done).totals);
+
+        // Without its counts a sample would read as an empty one, and without its engagements the
+        // file as an empty store: that is damage.
+        for (at, field) in [
+            (&sample, "rows"),
+            (&sample, "totals"),
+            (&String::new(), "engagements"),
+        ] {
+            let mut cut = body.clone();
+            cut.pointer_mut(at)
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+            assert!(matches!(load(&cut), Err(StoreError::Parse(_))), "{field}");
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 
