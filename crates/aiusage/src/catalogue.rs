@@ -180,6 +180,7 @@ mod tests {
         assert_eq!(id("api.anthropic.com"), Some("anthropic.api"));
         assert_eq!(id("claude.ai"), Some("anthropic.chat"));
         assert_eq!(id("api.grok.com"), Some("xai.api"));
+        assert_eq!(id("api.x.ai"), Some("xai.api"));
         assert_eq!(id("grok.com"), Some("xai.chat"));
         assert_eq!(id("router.huggingface.co"), Some("huggingface.api"));
     }

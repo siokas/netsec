@@ -71,9 +71,9 @@
       "vendor": "Microsoft",
       "kind": "chat",
       "domains": [
-        "copilot.microsoft.com"
+        "copilot.com"
       ],
-      "source": "https://copilot.microsoft.com/"
+      "source": "https://copilot.com/"
     },
     {
       "id": "microsoft.copilot-work",
@@ -113,7 +113,7 @@
       "domains": [
         "chat.deepseek.com"
       ],
-      "source": "https://chat.deepseek.com/"
+      "source": "https://www.deepseek.com/en/"
     },
     {
       "id": "deepseek.api",
@@ -161,19 +161,10 @@
       "vendor": "xAI",
       "kind": "api",
       "domains": [
-        "api.grok.com"
-      ],
-      "source": "https://docs.grok.com/developers/api-reference"
-    },
-    {
-      "id": "xai.api-x",
-      "name": "Grok API (api.x.ai)",
-      "vendor": "xAI",
-      "kind": "api",
-      "domains": [
+        "api.grok.com",
         "api.x.ai"
       ],
-      "source": "https://docs.grok.com/build/agents-window/enterprise/network-configuration"
+      "source": "https://docs.grok.com/developers/api-reference"
     },
     {
       "id": "xai.build",
@@ -204,9 +195,9 @@
       "vendor": "Cursor",
       "kind": "coding",
       "domains": [
-        "cursor.sh"
+        "api2.cursor.sh"
       ],
-      "source": "https://docs.grok.com/build/agents-window/enterprise/network-configuration"
+      "source": "https://cursor.com/fedramp/secure-configuration-guide"
     },
     {
       "id": "huggingface.hub",
