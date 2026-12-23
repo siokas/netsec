@@ -25,7 +25,7 @@ BACKLOG is building a cybersecurity service for its clients from several kinds o
 
 ## Anti-goals (a failure even if it works)
 
-- Other devices' traffic reaching the live pipeline: the flow table, rules, pf blocking, alerts, threat intel, procmap attribution or the inventory. The sample runs beside the live pipeline and shares no state with it except read-only device names.
+- Other devices' traffic reaching the live pipeline: the flow table, rules, pf blocking, alerts, threat intel, procmap attribution or the inventory. The sample runs beside the live pipeline and shares no state with it except read-only device names. *(Amended 2026-12-23: promiscuous mode belongs to the interface, so the live capture now always drops foreign Ethernet frames, those neither to nor from this Mac, except broadcast and multicast.)*
 - Storing anything about non-AI traffic beyond counts: no non-AI domain names, addresses or per-device browsing history.
 - Capturing without the client's recorded authorisation, outside the engagement's dates, or for devices outside its scope.
 - A report that reads as complete monitoring, or names employees by default.
@@ -56,7 +56,7 @@ The user chose 1.
 ### Capture
 
 - The consultant picks an interface from the Mac's interfaces, usually a wired adapter on the mirror port. It may have no IP address.
-- The daemon opens it with libpcap, promiscuous, with the capture filter `udp port 53 or tcp port 53 or tcp port 443 or udp port 443` (IPv4 and IPv6). Other traffic never reaches the process.
+- The daemon opens it with libpcap, promiscuous, with the capture filter `udp port 53 or tcp port 53 or tcp port 443 or udp port 443` (IPv4 and IPv6). Other traffic never reaches the process. *(Amended 2026-12-23: the filter also accepts the same traffic in single-tagged 802.1Q VLAN frames.)*
 - A capture thread feeds a counting thread over a bounded channel. Drops are counted and shown, never silent.
 - The run ends at its chosen length (15 minutes to 24 hours, and never past the engagement's end), on Stop, or when the daemon stops. Progress is saved every 60 seconds. A run cut short is saved with state `stopped` or `interrupted` and its partial counts.
 - Only one sample runs at a time. A sample is refused in replay mode and with `--no-assess`.
@@ -67,9 +67,9 @@ The user chose 1.
 - **Naming a connection:**
   - TCP 443: the SNI from the ClientHello.
   - Any connection: DNS answers seen during the sample map server addresses to names. These answers can come from any resolver the in-scope device used. This covers QUIC (UDP 443) and connections whose ClientHello was missed.
-  - DNS queries from in-scope devices for AI names also count as **lookups**, so a device that only resolves an AI name still shows up.
+  - DNS queries from in-scope devices for AI names also count as **lookups**, so a device that only resolves an AI name still shows up. *(Amended 2026-12-23: lookups count A and AAAA responses, not queries, and are credited to the device that received the response.)*
 - **Matching:** names are matched against the AI service catalogue by domain suffix (`openai.com` matches `api.openai.com`).
-- **Counters:** per (device, service): connections, lookups, bytes uploaded (client to server, IP payload length) and bytes downloaded, plus first and last seen. A connection that never matches is dropped.
+- **Counters:** per (device, service): connections, lookups, bytes uploaded (client to server, IP payload length) and bytes downloaded, plus first and last seen. *(Amended 2026-12-23: bytes are whole IP packet lengths, headers included, not payload.)* A connection that never matches is dropped.
 - **Run totals:** devices seen in scope, connections seen, connections matched, packets dropped by capture, connections not counted because a limit was reached, AI connections over IPv6 not attributed, and connections not counted because the address was shared.
 - **Device identity** *(designer's call)*: a device is a source MAC that has been seen with an in-scope IPv4 address. If that MAC changes IPv4 during the sample, it stays one device. The display name is the inventory name for that MAC if one exists, otherwise its latest IPv4 address. The sample only reads the inventory; it never writes to it.
   - **Routed traffic:** a MAC seen with more than 4 in-scope IPv4 addresses at once is a router, so the mirror sits behind a layer-3 hop. For that MAC, each IPv4 address is its own device, with no inventory name. The page and report say "devices are identified by address only on this sample".
@@ -104,7 +104,7 @@ The user chose 1.
 
 - Capability: `ai_usage`.
 - Client messages:
-  - `GetAiUsage { engagement_id }` returns samples (rows included), approved list, catalogue summary and the running sample's status.
+  - `GetAiUsage { engagement_id }` returns samples (rows included), approved list, catalogue summary and the running sample's status. *(Amended 2026-12-23: rows are sent for one sample, the one the request names, and at most 2,000 of them.)*
   - `ListCaptureInterfaces` returns names and descriptions of interfaces the daemon can open, wired first. Reuse an existing call if one already lists interfaces.
   - `StartAiSample { engagement_id, interface, duration_s }`
   - `StopAiSample`

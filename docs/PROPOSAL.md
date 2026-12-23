@@ -332,7 +332,7 @@ Goal: alert when someone is scanning this network or this Mac.
 
 **What a passive capture on this Mac can and cannot see** (to set expectations):
 - **Visible:** scans aimed at this Mac (any source); **ARP sweeps** on the local segment (ARP requests are broadcast, so every host sees them); ICMP/ping sweeps when they hit this Mac or go to broadcast; mDNS/SSDP/NetBIOS discovery floods (multicast/broadcast).
-- **Not visible on a switched or Wi-Fi network:** TCP/UDP port scans between *other* hosts. Seeing those needs a mirror/SPAN port or running the sensor on the router. The detector would work unchanged on such a feed, because it only consumes `PacketSource` events.
+- **Not visible on a switched or Wi-Fi network:** TCP/UDP port scans between *other* hosts. Seeing those needs a mirror/SPAN port or running the sensor on the router. The detector would work unchanged on such a feed, because it only consumes `PacketSource` events (changed in Phase 8, see section 16).
 
 **Detector design (`analyzer/scan.rs`):**
 - Per source IP/MAC, sliding windows (bounded memory, LRU of sources) counting: distinct destination ports on this Mac; half-open or rejected TCP attempts (SYN followed by RST from us, or no SYN-ACK); distinct UDP ports that got ICMP port-unreachable from us; distinct target IPs in ARP requests; distinct ICMP echo targets.
@@ -490,6 +490,6 @@ Goal: help BACKLOG show a client which AI services the devices on its network us
 
 **Open questions.**
 - Who reviews the service catalogue before it leaves draft, and how it is kept up to date and shipped (today it is compiled into the daemon).
-- The wording of the client's written consent and of the information to staff. Both are the client's and BACKLOG's to arrange; netsec supplies no text.
+- The wording of the client's written consent and of the information to staff. netsec records who authorised the engagement. It cannot check that consent was obtained or that staff were informed. It supplies no text.
 - How the sample pairs with the Microsoft 365 tools in the BACKLOG service, which cover company-wide use for clients that license them.
 
