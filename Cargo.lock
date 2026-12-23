@@ -1465,6 +1465,8 @@ dependencies = [
 name = "netsec-aiusage"
 version = "0.1.0"
 dependencies = [
+ "netsec-core",
+ "netsec-scan",
  "serde",
  "serde_json",
 ]

@@ -1,0 +1,1680 @@
+//! The packet counter: takes parsed packets from a mirror port and counts, per in-scope device
+//! and AI service, connections, DNS lookups and bytes. Pure: no I/O and no clock of its own, time
+//! comes from the packets.
+//!
+//! Names and addresses that are not an AI service's are held in memory only as long as they are
+//! needed to decide, and never leave this module.
+
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+use netsec_core::parse::dns::{AnswerData, DnsResponse, parse_response};
+use netsec_core::parse::tls::{Extract, MAX_HELLO_STREAM, extract_handshake, parse_client_hello};
+use netsec_core::parse::{L4, Net, ParsedPacket, TcpFlags};
+use netsec_scan::Ipv4Net;
+use serde::{Deserialize, Serialize};
+
+use crate::catalogue::Catalogue;
+
+type Mac = [u8; 6];
+
+const DNS: u16 = 53;
+const HTTPS: u16 = 443;
+const SECOND: i64 = 1_000_000;
+/// An unmatched or closed connection is forgotten after this long without a packet. Also the
+/// window in which the addresses of one MAC count as in use at once.
+const IDLE: i64 = 60 * SECOND;
+/// A matched, open connection is kept longer, so a quiet one is not counted twice.
+const MATCHED_IDLE: i64 = 600 * SECOND;
+/// How long after the server's first data the ClientHello may still turn up.
+const HELLO_GRACE: i64 = SECOND;
+const SWEEP_EVERY: i64 = 10 * SECOND;
+/// More in-scope addresses than this on one MAC at once make it a router.
+const MAX_DEVICE_ADDRS: usize = 4;
+
+/// Upper bounds on what the counter keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    /// Open connections.
+    pub connections: usize,
+    /// Devices.
+    pub devices: usize,
+    /// Services per device.
+    pub services_per_device: usize,
+    /// Addresses remembered from DNS answers.
+    pub dns_cache: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            connections: 100_000,
+            devices: 4_096,
+            services_per_device: 200,
+            dns_cache: 65_536,
+        }
+    }
+}
+
+/// What to count.
+#[derive(Debug, Clone)]
+pub struct SamplerConfig {
+    /// The engagement's networks. Only devices inside them are counted.
+    pub scope: Vec<Ipv4Net>,
+    /// This Mac's own addresses, never counted as a device.
+    pub own_macs: Vec<[u8; 6]>,
+    /// Upper bounds.
+    pub limits: Limits,
+}
+
+/// One device's use of one service.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Row {
+    /// Stable key: the MAC, or the IPv4 address behind a router or while the MAC is unknown.
+    pub device: String,
+    /// MAC address, when it identifies the device.
+    pub mac: Option<String>,
+    /// Latest IPv4 address.
+    pub ip: String,
+    /// Catalogue id.
+    pub service_id: String,
+    /// Connections.
+    pub connections: u64,
+    /// DNS lookups (A and AAAA).
+    pub lookups: u64,
+    /// Bytes of IP packets, client to server.
+    pub bytes_up: u64,
+    /// Bytes of IP packets, server to client.
+    pub bytes_down: u64,
+    /// First seen, Unix milliseconds.
+    pub first_ms: i64,
+    /// Last seen, Unix milliseconds.
+    pub last_ms: i64,
+}
+
+/// Totals of the whole run: the only trace of traffic that is not an AI service's.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Totals {
+    /// Devices seen in scope.
+    pub devices: u64,
+    /// Connections of those devices to public addresses.
+    pub connections_seen: u64,
+    /// Connections counted for an AI service.
+    pub connections_matched: u64,
+    /// Connections and lookups not counted because a limit was reached.
+    pub over_limit: u64,
+    /// AI connections over IPv6 that could not be tied to a device.
+    pub ipv6_unattributed: u64,
+    /// Connections not counted because the address also answers for other names.
+    pub shared_address: u64,
+    /// Packets lost by the capture. Set by the caller.
+    pub capture_dropped: u64,
+}
+
+/// Removes one or two 802.1Q/802.1ad tags from an Ethernet frame.
+pub fn strip_vlan(frame: &[u8]) -> Cow<'_, [u8]> {
+    const ADDRS: usize = 12;
+    let tagged = |at: usize| {
+        matches!(frame.get(at..at + 2), Some([0x81, 0x00] | [0x88, 0xa8])) && frame.len() >= at + 6
+    };
+    let mut at = ADDRS;
+    while at < ADDRS + 8 && tagged(at) {
+        at += 4;
+    }
+    if at == ADDRS {
+        Cow::Borrowed(frame)
+    } else {
+        Cow::Owned([&frame[..ADDRS], &frame[at..]].concat())
+    }
+}
+
+/// A device as the report sees it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum Device {
+    Mac(Mac),
+    Ip(Ipv4Addr),
+}
+
+/// What counts are kept under. Finer than [`Device`], so the counts of a MAC that turns out to be
+/// a router can still be split by address. The address is `None` for IPv6 traffic.
+type Ident = (Option<Mac>, Option<Ipv4Addr>);
+
+struct MacState {
+    latest: Ipv4Addr,
+    /// Addresses in use, with the time of their last packet. Not kept up for a router.
+    active: HashMap<Ipv4Addr, i64>,
+    router: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Counts {
+    connections: u64,
+    lookups: u64,
+    up: u64,
+    down: u64,
+    first: i64,
+    last: i64,
+}
+
+impl Counts {
+    fn add(&mut self, o: &Counts) {
+        self.connections += o.connections;
+        self.lookups += o.lookups;
+        self.up += o.up;
+        self.down += o.down;
+        self.first = self.first.min(o.first);
+        self.last = self.last.max(o.last);
+    }
+}
+
+type Services = HashMap<&'static str, Counts>;
+
+fn merge(into: &mut Services, from: Services) {
+    for (id, c) in from {
+        into.entry(id).and_modify(|e| e.add(&c)).or_insert(c);
+    }
+}
+
+/// The server's port is always 443.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct ConnKey {
+    client: IpAddr,
+    port: u16,
+    server: IpAddr,
+    tcp: bool,
+}
+
+/// One TCP or UDP packet of a connection, seen from the client.
+struct Segment<'a> {
+    up: bool,
+    len: u64,
+    now: i64,
+    flags: TcpFlags,
+    seq: u32,
+    payload: &'a [u8],
+}
+
+enum Phase {
+    /// Waiting for the ClientHello.
+    Hello(HelloBuf),
+    /// No name of its own; waiting for a DNS answer that names the server address.
+    ByAddress,
+    Matched(&'static str),
+    /// Decided: not counted.
+    Ignored,
+}
+
+struct Conn {
+    phase: Phase,
+    mac: Option<Mac>,
+    /// Sequence number of the client's SYN.
+    syn: Option<u32>,
+    client_seen: bool,
+    /// Time of the first data from the server.
+    server_data: Option<i64>,
+    /// Data went either way, so this is more than an attempt.
+    data: bool,
+    closed: bool,
+    up: u64,
+    down: u64,
+    first: i64,
+    last: i64,
+}
+
+impl Conn {
+    fn new(tcp: bool, now: i64) -> Self {
+        Conn {
+            phase: if tcp {
+                Phase::Hello(HelloBuf::default())
+            } else {
+                Phase::ByAddress
+            },
+            mac: None,
+            syn: None,
+            client_seen: false,
+            server_data: None,
+            data: false,
+            closed: false,
+            up: 0,
+            down: 0,
+            first: now,
+            last: now,
+        }
+    }
+
+    fn expired(&self, now: i64) -> bool {
+        let keep = match self.phase {
+            Phase::Matched(_) if !self.closed => MATCHED_IDLE,
+            _ => IDLE,
+        };
+        now - self.last > keep
+    }
+}
+
+/// The client's first bytes, put in order by sequence number.
+#[derive(Default)]
+struct HelloBuf {
+    /// Sequence number of the first byte.
+    base: Option<u32>,
+    data: Vec<u8>,
+    /// Segments that arrived ahead of a gap, by offset.
+    ahead: BTreeMap<usize, Vec<u8>>,
+}
+
+impl HelloBuf {
+    fn push(&mut self, seq: u32, mut payload: &[u8]) {
+        let base = *self.base.get_or_insert(seq);
+        let off = seq.wrapping_sub(base).cast_signed();
+        let off = if off < 0 {
+            // A retransmit from before the start.
+            let skip = off.unsigned_abs() as usize;
+            payload = payload.get(skip..).unwrap_or_default();
+            0
+        } else {
+            off as usize
+        };
+        payload = &payload[..payload.len().min(MAX_HELLO_STREAM.saturating_sub(off))];
+        if payload.is_empty() {
+            return;
+        }
+        if off > self.data.len() {
+            let held: usize = self.ahead.values().map(Vec::len).sum();
+            if held + payload.len() <= MAX_HELLO_STREAM {
+                let slot = self.ahead.entry(off).or_default();
+                if slot.len() < payload.len() {
+                    *slot = payload.to_vec();
+                }
+            }
+            return;
+        }
+        self.join(off, payload);
+        while let Some(e) = self.ahead.first_entry()
+            && *e.key() <= self.data.len()
+        {
+            let (off, seg) = e.remove_entry();
+            self.join(off, &seg);
+        }
+    }
+
+    /// Appends what of `seg` is new; `off` is at most the current length.
+    fn join(&mut self, off: usize, seg: &[u8]) {
+        if let Some(new) = seg.get(self.data.len() - off..) {
+            self.data.extend_from_slice(new);
+        }
+    }
+
+    fn read(&self) -> Hello {
+        match extract_handshake(&self.data) {
+            Extract::Done(msg) => match parse_client_hello(&msg).and_then(|h| h.sni) {
+                Some(sni) => Hello::Name(sni),
+                None => Hello::Missed,
+            },
+            Extract::NeedMore if self.data.len() < MAX_HELLO_STREAM => Hello::NeedMore,
+            Extract::NeedMore | Extract::NotTls => Hello::Missed,
+        }
+    }
+}
+
+enum Hello {
+    NeedMore,
+    Name(String),
+    /// There will be no name: not a ClientHello, or one without SNI.
+    Missed,
+}
+
+/// Which service a server address belongs to, from DNS answers. Oldest entries leave first.
+struct AddrCache {
+    cap: usize,
+    tick: u64,
+    entries: HashMap<IpAddr, AddrEntry>,
+    by_age: BTreeMap<u64, IpAddr>,
+}
+
+#[derive(Clone, Copy)]
+struct AddrEntry {
+    service: Option<&'static str>,
+    has_other_names: bool,
+    tick: u64,
+}
+
+impl AddrCache {
+    fn new(cap: usize) -> Self {
+        AddrCache {
+            cap,
+            tick: 0,
+            entries: HashMap::new(),
+            by_age: BTreeMap::new(),
+        }
+    }
+
+    /// Records that a name of `service`, or of none, stands for `addr`.
+    fn note(&mut self, addr: IpAddr, service: Option<&'static str>) {
+        self.tick += 1;
+        let e = self.entries.entry(addr).or_insert(AddrEntry {
+            service,
+            has_other_names: false,
+            tick: self.tick,
+        });
+        self.by_age.remove(&e.tick);
+        e.tick = self.tick;
+        // A second service is another name as well.
+        e.has_other_names |= service.is_none() || e.service.is_some_and(|s| Some(s) != service);
+        e.service = e.service.or(service);
+        self.by_age.insert(self.tick, addr);
+        while self.entries.len() > self.cap
+            && let Some((_, old)) = self.by_age.pop_first()
+        {
+            self.entries.remove(&old);
+        }
+    }
+}
+
+/// The counter. Feed it packets with [`Sampler::packet`].
+pub struct Sampler {
+    cfg: SamplerConfig,
+    cat: &'static Catalogue,
+    totals: Totals,
+    devices: HashSet<Device>,
+    macs: HashMap<Mac, MacState>,
+    /// The MAC that last sent from an address.
+    owner: HashMap<Ipv4Addr, Mac>,
+    /// The same for IPv6, to tell whose a DNS response is.
+    owner6: HashMap<Ipv6Addr, Mac>,
+    /// This Mac's own addresses.
+    own_ips: HashSet<Ipv4Addr>,
+    counts: BTreeMap<Ident, Services>,
+    conns: HashMap<ConnKey, Conn>,
+    /// Connections refused at the limit, with their last packet, so each is counted once.
+    refused: HashMap<ConnKey, i64>,
+    addrs: AddrCache,
+    next_sweep: i64,
+}
+
+/// Counts only: no name or address may reach a log line.
+impl fmt::Debug for Sampler {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Sampler")
+            .field("totals", &self.totals())
+            .field("open_connections", &self.conns.len())
+            .field("dns_cache", &self.addrs.entries.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Sampler {
+    /// An empty counter.
+    pub fn new(cfg: SamplerConfig, cat: &'static Catalogue) -> Self {
+        Sampler {
+            addrs: AddrCache::new(cfg.limits.dns_cache),
+            cfg,
+            cat,
+            totals: Totals::default(),
+            devices: HashSet::new(),
+            macs: HashMap::new(),
+            owner: HashMap::new(),
+            owner6: HashMap::new(),
+            own_ips: HashSet::new(),
+            counts: BTreeMap::new(),
+            conns: HashMap::new(),
+            refused: HashMap::new(),
+            next_sweep: 0,
+        }
+    }
+
+    /// Counts one packet.
+    pub fn packet(&mut self, p: &ParsedPacket<'_>) {
+        let Net::Ip { src, dst, len, .. } = p.net else {
+            return;
+        };
+        let now = p.meta.ts.0;
+        let (tcp, sport, dport, flags, seq, payload) = match p.l4 {
+            L4::Tcp {
+                sport,
+                dport,
+                flags,
+                seq,
+                payload,
+            } => (true, sport, dport, flags, seq, payload),
+            L4::Udp {
+                sport,
+                dport,
+                payload,
+            } => (false, sport, dport, TcpFlags::default(), 0, payload),
+            _ => return,
+        };
+        if now >= self.next_sweep {
+            self.sweep(now);
+            self.next_sweep = now + SWEEP_EVERY;
+        }
+        let own = p.src_mac.is_some_and(|m| self.cfg.own_macs.contains(&m));
+        match src {
+            IpAddr::V4(ip) if self.in_scope(ip) => {
+                if own {
+                    self.learn_own(ip);
+                } else if let Some(mac) = p.src_mac {
+                    self.learn(mac, ip, now);
+                }
+            }
+            IpAddr::V6(ip) if dport == DNS => {
+                if let Some(mac) = p.src_mac.filter(|m| self.is_device_mac(m)) {
+                    // Every response follows a query, so a cleared map fills itself again.
+                    if self.owner6.len() >= self.cfg.limits.devices.saturating_mul(4) {
+                        self.owner6.clear();
+                    }
+                    self.owner6.insert(ip, mac);
+                }
+            }
+            _ => {}
+        }
+        if sport == DNS {
+            self.dns(src, dst, tcp, payload, now);
+            return;
+        }
+        // The client is the in-scope side of a connection to a public server.
+        let known_client = |ip| match ip {
+            IpAddr::V4(ip) => self.in_scope(ip),
+            IpAddr::V6(_) => true,
+        };
+        let up = if dport == HTTPS && known_client(src) && is_public(dst) {
+            true
+        } else if sport == HTTPS && known_client(dst) && is_public(src) {
+            false
+        } else {
+            return;
+        };
+        let (client, port, server) = if up {
+            (src, sport, dst)
+        } else {
+            (dst, dport, src)
+        };
+        let own_client = if up {
+            own
+        } else {
+            matches!(client, IpAddr::V4(ip) if self.own_ips.contains(&ip))
+        };
+        if own_client {
+            return;
+        }
+        let key = ConnKey {
+            client,
+            port,
+            server,
+            tcp,
+        };
+        let seg = Segment {
+            up,
+            len: u64::from(len),
+            now,
+            flags,
+            seq,
+            payload,
+        };
+        self.connection(key, p.src_mac.filter(|_| up), &seg);
+    }
+
+    /// One row per device and service, ordered by device.
+    pub fn rows(&self) -> Vec<Row> {
+        let mut merged: BTreeMap<(Device, &'static str), Counts> = BTreeMap::new();
+        for (&ident, services) in &self.counts {
+            let Some(device) = self.device(ident) else {
+                continue;
+            };
+            for (&id, c) in services {
+                merged
+                    .entry((device, id))
+                    .and_modify(|e| e.add(c))
+                    .or_insert(*c);
+            }
+        }
+        merged
+            .into_iter()
+            .map(|((device, id), c)| {
+                let (mac, ip) = match device {
+                    Device::Mac(m) => (Some(mac_text(&m)), self.macs.get(&m).map(|s| s.latest)),
+                    Device::Ip(ip) => (None, Some(ip)),
+                };
+                let ip = ip.map(|ip| ip.to_string()).unwrap_or_default();
+                Row {
+                    device: mac.clone().unwrap_or_else(|| ip.clone()),
+                    mac,
+                    ip,
+                    service_id: id.to_owned(),
+                    connections: c.connections,
+                    lookups: c.lookups,
+                    bytes_up: c.up,
+                    bytes_down: c.down,
+                    first_ms: c.first / 1000,
+                    last_ms: c.last / 1000,
+                }
+            })
+            .collect()
+    }
+
+    /// The run's totals so far.
+    pub fn totals(&self) -> Totals {
+        Totals {
+            devices: self.devices.len() as u64,
+            ..self.totals
+        }
+    }
+
+    /// True once a router was seen: some devices are identified by address only.
+    pub fn by_address_only(&self) -> bool {
+        self.macs.values().any(|m| m.router)
+    }
+
+    fn in_scope(&self, ip: Ipv4Addr) -> bool {
+        self.cfg.scope.iter().any(|n| n.contains(ip))
+    }
+
+    /// The MAC of a known device, not of a router.
+    fn is_device_mac(&self, mac: &Mac) -> bool {
+        self.macs.get(mac).is_some_and(|s| !s.router)
+    }
+
+    /// The device counts belong to. `None` for a router's IPv6 traffic.
+    fn device(&self, (mac, ip): Ident) -> Option<Device> {
+        match mac {
+            Some(m) if !self.macs.get(&m).is_some_and(|s| s.router) => Some(Device::Mac(m)),
+            _ => ip.map(Device::Ip),
+        }
+    }
+
+    /// Takes a place for a device. False when the limit is reached.
+    fn admit(&mut self, d: Device) -> bool {
+        self.devices.contains(&d)
+            || (self.devices.len() < self.cfg.limits.devices && self.devices.insert(d))
+    }
+
+    /// This Mac sent from `ip`: whatever was counted for the address before was its own.
+    fn learn_own(&mut self, ip: Ipv4Addr) {
+        if self.own_ips.insert(ip) && !self.owner.contains_key(&ip) {
+            self.devices.remove(&Device::Ip(ip));
+            if let Some(own) = self.counts.remove(&(None, Some(ip))) {
+                let n: u64 = own.values().map(|c| c.connections).sum();
+                self.totals.connections_matched -= n;
+            }
+        }
+    }
+
+    /// `mac` sent from the in-scope address `ip`.
+    fn learn(&mut self, mac: Mac, ip: Ipv4Addr, now: i64) {
+        self.own_ips.remove(&ip);
+        // Counted by address only so far: that device now gets its MAC.
+        if !self.owner.contains_key(&ip)
+            && self.devices.remove(&Device::Ip(ip))
+            && let Some(early) = self.counts.remove(&(None, Some(ip)))
+        {
+            merge(self.counts.entry((Some(mac), Some(ip))).or_default(), early);
+        }
+        if !self.macs.contains_key(&mac) {
+            if !self.admit(Device::Mac(mac)) {
+                // Not the previous device's address any more.
+                self.owner.remove(&ip);
+                return;
+            }
+            let state = MacState {
+                latest: ip,
+                active: HashMap::new(),
+                router: false,
+            };
+            self.macs.insert(mac, state);
+        }
+        let Some(state) = self.macs.get_mut(&mac) else {
+            return;
+        };
+        state.latest = ip;
+        if !state.router {
+            if state.active.insert(ip, now).is_none() {
+                state.active.retain(|_, last| now - *last <= IDLE);
+                if state.active.len() > MAX_DEVICE_ADDRS {
+                    self.split_router(mac);
+                }
+            }
+        } else if !self.admit(Device::Ip(ip)) {
+            self.owner.remove(&ip);
+            return;
+        }
+        self.owner.insert(ip, mac);
+    }
+
+    /// `mac` is a router: each address it sent from becomes its own device. These devices were
+    /// all seen already, so none is refused here, even at the device limit.
+    fn split_router(&mut self, mac: Mac) {
+        let Some(state) = self.macs.get_mut(&mac) else {
+            return;
+        };
+        state.router = true;
+        let active = std::mem::take(&mut state.active);
+        self.devices.remove(&Device::Mac(mac));
+        let counted = self
+            .counts
+            .range((Some(mac), None)..=(Some(mac), Some(Ipv4Addr::BROADCAST)))
+            .filter_map(|((_, ip), _)| *ip);
+        self.devices
+            .extend(counted.chain(active.into_keys()).map(Device::Ip));
+        // Behind a router IPv6 cannot be tied to a device.
+        if let Some(v6) = self.counts.remove(&(Some(mac), None)) {
+            let n: u64 = v6.values().map(|c| c.connections).sum();
+            self.totals.connections_matched -= n;
+            self.totals.ipv6_unattributed += n;
+        }
+    }
+
+    /// Adds to a row, creating it if the limits allow. False when they do not.
+    fn credit(&mut self, ident: Ident, service: &'static str, c: Counts) -> bool {
+        let Some(device) = self.device(ident) else {
+            return false;
+        };
+        if !self.devices.contains(&device) {
+            return false;
+        }
+        if let Some(row) = self.row_mut(ident, service) {
+            row.add(&c);
+            return true;
+        }
+        let siblings = match (device, ident.0) {
+            (Device::Mac(_), Some(mac)) => {
+                (Some(mac), None)..=(Some(mac), Some(Ipv4Addr::BROADCAST))
+            }
+            _ => ident..=ident,
+        };
+        let have: HashSet<&str> = self
+            .counts
+            .range(siblings)
+            .flat_map(|(_, s)| s.keys().copied())
+            .collect();
+        if !have.contains(service) && have.len() >= self.cfg.limits.services_per_device {
+            return false;
+        }
+        self.counts.entry(ident).or_default().insert(service, c);
+        true
+    }
+
+    fn row_mut(&mut self, ident: Ident, service: &str) -> Option<&mut Counts> {
+        self.counts.get_mut(&ident)?.get_mut(service)
+    }
+
+    fn dns(&mut self, src: IpAddr, dst: IpAddr, tcp: bool, payload: &[u8], now: i64) {
+        // An out-of-scope device's answers are not looked at. IPv6 has no scope to check.
+        if let (IpAddr::V4(s), IpAddr::V4(d)) = (src, dst)
+            && !self.in_scope(s)
+            && !self.in_scope(d)
+        {
+            return;
+        }
+        if !tcp {
+            if let Some(r) = parse_response(payload) {
+                self.dns_response(&r, dst, now);
+            }
+            return;
+        }
+        // Over TCP each message has a length in front. Only whole messages in one segment are
+        // read.
+        let mut rest = payload;
+        while let Some((len, tail)) = rest.split_first_chunk::<2>() {
+            let Some((msg, next)) = tail.split_at_checked(usize::from(u16::from_be_bytes(*len)))
+            else {
+                return;
+            };
+            if let Some(r) = parse_response(msg) {
+                self.dns_response(&r, dst, now);
+            }
+            rest = next;
+        }
+    }
+
+    fn dns_response(&mut self, r: &DnsResponse, dst: IpAddr, now: i64) {
+        // Any name in the CNAME chain ties the whole answer to the service.
+        let cat = self.cat;
+        let targets = r.answers.iter().filter_map(|a| match &a.data {
+            AnswerData::Cname(c) => Some(c),
+            AnswerData::Addr(_) => None,
+        });
+        let service = std::iter::once(&r.query)
+            .chain(r.answers.iter().map(|a| &a.name))
+            .chain(targets)
+            .find_map(|n| cat.match_name(n))
+            .map(|s| s.id.as_str());
+        for a in &r.answers {
+            if let AnswerData::Addr(addr) = a.data
+                && is_public(addr)
+            {
+                self.addrs.note(addr, service);
+            }
+        }
+        // Clients ask for A and AAAA; each response is one lookup.
+        let Some(service) = service.filter(|_| matches!(r.qtype.as_str(), "A" | "AAAA")) else {
+            return;
+        };
+        let ident = match dst {
+            IpAddr::V4(ip) if self.in_scope(ip) && !self.own_ips.contains(&ip) => {
+                self.address_ident(ip, None)
+            }
+            IpAddr::V6(ip) => match self.owner6.get(&ip) {
+                Some(mac) if self.is_device_mac(mac) => (Some(*mac), None),
+                _ => return,
+            },
+            IpAddr::V4(_) => return,
+        };
+        let lookup = Counts {
+            connections: 0,
+            lookups: 1,
+            up: 0,
+            down: 0,
+            first: now,
+            last: now,
+        };
+        if !self.credit(ident, service, lookup) {
+            self.totals.over_limit += 1;
+        }
+    }
+
+    /// Who an in-scope address is, taking a place for it while its MAC is unknown.
+    fn address_ident(&mut self, ip: Ipv4Addr, mac: Option<Mac>) -> Ident {
+        let mac = mac.or_else(|| self.owner.get(&ip).copied());
+        if mac.is_none() {
+            self.admit(Device::Ip(ip));
+        }
+        (mac, Some(ip))
+    }
+
+    /// Who a connection's client is. `None` for IPv6 from an unknown MAC.
+    fn client_ident(&mut self, client: IpAddr, mac: Option<Mac>) -> Option<Ident> {
+        match client {
+            IpAddr::V4(ip) => Some(self.address_ident(ip, mac)),
+            IpAddr::V6(_) => mac
+                .filter(|m| self.is_device_mac(m))
+                .map(|m| (Some(m), None)),
+        }
+    }
+
+    fn connection(&mut self, key: ConnKey, mac: Option<Mac>, seg: &Segment<'_>) {
+        let syn = seg.up && seg.flags.has(TcpFlags::SYN) && !seg.flags.has(TcpFlags::ACK);
+        let mut conn = self.conns.remove(&key);
+        if let Some(c) = &mut conn {
+            let reused = syn && c.client_seen && c.syn != Some(seg.seq);
+            if reused || c.expired(seg.now) {
+                self.finish(&key, c);
+                conn = None;
+            }
+        }
+        let mut c = match conn {
+            Some(c) => c,
+            None => match self.open(&key, mac, seg) {
+                Some(c) => c,
+                None => return,
+            },
+        };
+        c.last = c.last.max(seg.now);
+        if seg.up {
+            c.client_seen = true;
+            c.mac = c.mac.or(mac);
+            c.up += seg.len;
+        } else {
+            c.down += seg.len;
+            if !seg.payload.is_empty() {
+                c.server_data.get_or_insert(seg.now);
+            }
+        }
+        c.data |= !seg.payload.is_empty();
+        c.closed |= seg.flags.has(TcpFlags::FIN) || seg.flags.has(TcpFlags::RST);
+        if syn {
+            c.syn = Some(seg.seq);
+        }
+        if let Phase::Matched(service) = c.phase {
+            if let Some(ident) = self.client_ident(key.client, c.mac)
+                && let Some(row) = self.row_mut(ident, service)
+            {
+                if seg.up {
+                    row.up += seg.len;
+                } else {
+                    row.down += seg.len;
+                }
+                row.last = row.last.max(seg.now);
+            }
+        } else {
+            self.name(&key, &mut c, syn, seg);
+        }
+        self.conns.insert(key, c);
+    }
+
+    /// A connection seen for the first time. `None` when it is not followed.
+    fn open(&mut self, key: &ConnKey, mac: Option<Mac>, seg: &Segment<'_>) -> Option<Conn> {
+        let known = self.client_ident(key.client, mac).is_some();
+        // IPv6 from an unknown MAC: only its ClientHello matters, for one total. An inbound
+        // packet says nothing about whose connection it is.
+        if !known && !(seg.up && key.tcp) {
+            return None;
+        }
+        if let Some(last) = self.refused.get_mut(key) {
+            *last = seg.now;
+            return None;
+        }
+        if known {
+            self.totals.connections_seen += 1;
+        }
+        if self.conns.len() >= self.cfg.limits.connections {
+            self.totals.over_limit += 1;
+            if self.refused.len() < self.cfg.limits.connections {
+                self.refused.insert(*key, seg.now);
+            }
+            return None;
+        }
+        Some(Conn::new(key.tcp, seg.now))
+    }
+
+    /// Tries to name an undecided connection after a packet.
+    fn name(&mut self, key: &ConnKey, c: &mut Conn, syn: bool, seg: &Segment<'_>) {
+        if let Phase::Hello(buf) = &mut c.phase {
+            // A SYN takes one sequence number.
+            let start = seg.seq.wrapping_add(u32::from(syn));
+            if syn {
+                buf.base = Some(start);
+            }
+            let mut hello = Hello::NeedMore;
+            if seg.up && !seg.payload.is_empty() {
+                buf.push(start, seg.payload);
+                hello = buf.read();
+            }
+            match hello {
+                Hello::Name(sni) => {
+                    let cat = self.cat;
+                    if let Some(s) = cat.match_name(&sni) {
+                        self.matched(key, c, &s.id);
+                    } else {
+                        // Another name for this address, as good as a DNS answer.
+                        self.addrs.note(key.server, None);
+                        c.phase = Phase::Ignored;
+                    }
+                }
+                Hello::Missed => c.phase = Phase::ByAddress,
+                // The server only sends data after a whole ClientHello.
+                Hello::NeedMore => {
+                    if c.server_data.is_some_and(|t| seg.now - t > HELLO_GRACE) {
+                        c.phase = Phase::ByAddress;
+                    }
+                }
+            }
+        }
+        if matches!(c.phase, Phase::ByAddress) {
+            self.by_address(key, c);
+        }
+    }
+
+    /// Names a connection from DNS answers, when they are clear.
+    fn by_address(&mut self, key: &ConnKey, c: &mut Conn) {
+        if self.client_ident(key.client, c.mac).is_none() {
+            c.phase = Phase::Ignored;
+            return;
+        }
+        let Some(e) = self.addrs.entries.get(&key.server) else {
+            return;
+        };
+        let Some(service) = e.service else {
+            return;
+        };
+        if e.has_other_names {
+            self.totals.shared_address += 1;
+            c.phase = Phase::Ignored;
+        } else {
+            self.matched(key, c, service);
+        }
+    }
+
+    fn matched(&mut self, key: &ConnKey, c: &mut Conn, service: &'static str) {
+        c.phase = Phase::Ignored;
+        let Some(ident) = self.client_ident(key.client, c.mac) else {
+            self.totals.ipv6_unattributed += 1;
+            return;
+        };
+        let counts = Counts {
+            connections: 1,
+            lookups: 0,
+            up: c.up,
+            down: c.down,
+            first: c.first,
+            last: c.last,
+        };
+        if self.credit(ident, service, counts) {
+            self.totals.connections_matched += 1;
+            c.mac = ident.0;
+            c.phase = Phase::Matched(service);
+        } else {
+            self.totals.over_limit += 1;
+        }
+    }
+
+    /// Last chance to name a connection that is about to be forgotten: its ClientHello was missed
+    /// and too few packets followed to notice.
+    fn finish(&mut self, key: &ConnKey, c: &mut Conn) {
+        let own = matches!(key.client, IpAddr::V4(ip) if self.own_ips.contains(&ip));
+        if matches!(c.phase, Phase::Hello(_)) && c.data && !own {
+            self.by_address(key, c);
+        }
+    }
+
+    fn sweep(&mut self, now: i64) {
+        let expired: Vec<(ConnKey, Conn)> = self.conns.extract_if(|_, c| c.expired(now)).collect();
+        for (key, mut c) in expired {
+            self.finish(&key, &mut c);
+        }
+        self.refused.retain(|_, last| now - *last <= IDLE);
+    }
+}
+
+/// Not private, loopback, link-local, multicast or unspecified.
+fn is_public(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(a) => {
+            !(a.is_private()
+                || a.is_loopback()
+                || a.is_link_local()
+                || a.is_multicast()
+                || a.is_unspecified())
+        }
+        IpAddr::V6(a) => {
+            !(a.is_unique_local()
+                || a.is_loopback()
+                || a.is_unicast_link_local()
+                || a.is_multicast()
+                || a.is_unspecified())
+        }
+    }
+}
+
+fn mac_text(m: &Mac) -> String {
+    m.map(|b| format!("{b:02x}")).join(":")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalogue::{Kind, Service};
+    use netsec_core::Timestamp;
+    use netsec_core::parse::parse_packet;
+    use netsec_core::source::{IfaceId, LinkType, PacketMeta};
+    use std::net::Ipv6Addr;
+
+    const DEV: Mac = [2, 0, 0, 0, 0, 1];
+    const DEV2: Mac = [2, 0, 0, 0, 0, 2];
+    const GW: Mac = [2, 0, 0, 0, 0, 0xfe];
+    const IP: [u8; 4] = [192, 168, 1, 10];
+    const RESOLVER: [u8; 4] = [192, 168, 1, 1];
+    const SRV: [u8; 4] = [93, 184, 215, 14];
+    const V6_DEV: [u8; 16] = [0x20, 1, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x10];
+    const V6_SRV: [u8; 16] = [0x26, 6, 0x47, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    const SYN: u8 = 0x02;
+    const ACK: u8 = 0x10;
+    const RST: u8 = 0x04;
+
+    fn cat() -> &'static Catalogue {
+        let svc = |id: &str, domain: &str| Service {
+            id: id.into(),
+            name: id.into(),
+            vendor: "v".into(),
+            kind: Kind::Chat,
+            domains: vec![domain.into()],
+            source: "https://example.ai".into(),
+        };
+        Box::leak(Box::new(Catalogue {
+            version: "t".into(),
+            status: "t".into(),
+            services: vec![svc("a.chat", "chat.test"), svc("b.api", "api.test")],
+        }))
+    }
+
+    fn eth(src: Mac, ethertype: u16, body: &[u8]) -> Vec<u8> {
+        let mut f = vec![2, 9, 9, 9, 9, 9];
+        f.extend(src);
+        f.extend(ethertype.to_be_bytes());
+        f.extend(body);
+        f
+    }
+
+    fn v4(mac: Mac, src: [u8; 4], dst: [u8; 4], (proto, l4): (u8, Vec<u8>)) -> Vec<u8> {
+        let mut h = vec![0x45, 0];
+        h.extend((20 + l4.len() as u16).to_be_bytes());
+        h.extend([0, 0, 0, 0, 64, proto, 0, 0]);
+        h.extend(src);
+        h.extend(dst);
+        h.extend(l4);
+        eth(mac, 0x0800, &h)
+    }
+
+    fn v6(mac: Mac, src: [u8; 16], dst: [u8; 16], (proto, l4): (u8, Vec<u8>)) -> Vec<u8> {
+        let mut h = vec![0x60, 0, 0, 0];
+        h.extend((l4.len() as u16).to_be_bytes());
+        h.extend([proto, 64]);
+        h.extend(src);
+        h.extend(dst);
+        h.extend(l4);
+        eth(mac, 0x86dd, &h)
+    }
+
+    fn tcp(sport: u16, dport: u16, seq: u32, flags: u8, payload: &[u8]) -> (u8, Vec<u8>) {
+        let mut t = Vec::new();
+        t.extend(sport.to_be_bytes());
+        t.extend(dport.to_be_bytes());
+        t.extend(seq.to_be_bytes());
+        t.extend([0, 0, 0, 0, 0x50, flags, 0xff, 0xff, 0, 0, 0, 0]);
+        t.extend(payload);
+        (6, t)
+    }
+
+    fn udp(sport: u16, dport: u16, payload: &[u8]) -> (u8, Vec<u8>) {
+        let mut u = Vec::new();
+        u.extend(sport.to_be_bytes());
+        u.extend(dport.to_be_bytes());
+        u.extend((8 + payload.len() as u16).to_be_bytes());
+        u.extend([0, 0]);
+        u.extend(payload);
+        (17, u)
+    }
+
+    /// A TLS record holding a ClientHello, with SNI when `sni` is not empty.
+    fn hello(sni: &str) -> Vec<u8> {
+        let mut ext = Vec::new();
+        if !sni.is_empty() {
+            let n = sni.len() as u16;
+            ext.extend([0, 0]);
+            ext.extend((n + 5).to_be_bytes());
+            ext.extend((n + 3).to_be_bytes());
+            ext.push(0);
+            ext.extend(n.to_be_bytes());
+            ext.extend(sni.as_bytes());
+        }
+        ext.extend([0, 43, 0, 3, 2, 3, 4]); // supported_versions: 1.3
+        let mut body = vec![3, 3];
+        body.extend([7u8; 32]);
+        body.extend([0, 0, 2, 0x13, 0x01, 1, 0]);
+        body.extend((ext.len() as u16).to_be_bytes());
+        body.extend(ext);
+        let mut hs = vec![1];
+        hs.extend(&(body.len() as u32).to_be_bytes()[1..]);
+        hs.extend(body);
+        let mut rec = vec![0x16, 3, 1];
+        rec.extend((hs.len() as u16).to_be_bytes());
+        rec.extend(hs);
+        rec
+    }
+
+    fn dns_name(n: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        for l in n.split('.') {
+            out.push(l.len() as u8);
+            out.extend(l.as_bytes());
+        }
+        out.push(0);
+        out
+    }
+
+    /// A DNS response: `names[0]` is the query, each next name its CNAME, the last one has `addr`.
+    fn dns(names: &[&str], addr: IpAddr) -> Vec<u8> {
+        let (qtype, rdata) = match addr {
+            IpAddr::V4(a) => (1u16, a.octets().to_vec()),
+            IpAddr::V6(a) => (28, a.octets().to_vec()),
+        };
+        let mut m = vec![0, 1, 0x81, 0x80, 0, 1];
+        m.extend((names.len() as u16).to_be_bytes());
+        m.extend([0, 0, 0, 0]);
+        m.extend(dns_name(names[0]));
+        m.extend(qtype.to_be_bytes());
+        m.extend([0, 1]);
+        let mut rr = |name: &str, ty: u16, rdata: &[u8]| {
+            m.extend(dns_name(name));
+            m.extend(ty.to_be_bytes());
+            m.extend([0, 1, 0, 0, 0, 60]);
+            m.extend((rdata.len() as u16).to_be_bytes());
+            m.extend(rdata);
+        };
+        for w in names.windows(2) {
+            rr(w[0], 5, &dns_name(w[1]));
+        }
+        rr(names[names.len() - 1], qtype, &rdata);
+        m
+    }
+
+    struct Rig {
+        s: Sampler,
+        us: i64,
+    }
+
+    impl Rig {
+        fn new() -> Self {
+            Self::with(Limits::default(), vec![])
+        }
+
+        fn with(limits: Limits, own_macs: Vec<Mac>) -> Self {
+            let cfg = SamplerConfig {
+                scope: vec!["192.168.1.0/24".parse().unwrap()],
+                own_macs,
+                limits,
+            };
+            Rig {
+                s: Sampler::new(cfg, cat()),
+                us: 1_000_000_000,
+            }
+        }
+
+        /// Feeds one frame, 1 ms after the previous one.
+        fn feed(&mut self, frame: Vec<u8>) {
+            self.us += 1_000;
+            let meta = PacketMeta {
+                ts: Timestamp(self.us as _),
+                iface: IfaceId(0),
+                caplen: frame.len() as u32,
+                origlen: frame.len() as u32,
+                link: LinkType::Ethernet,
+            };
+            let frame = strip_vlan(&frame);
+            self.s.packet(&parse_packet(&meta, &frame).unwrap());
+        }
+
+        fn wait_s(&mut self, s: i64) {
+            self.us += s * 1_000_000;
+        }
+
+        /// Handshake, ClientHello and one server reply.
+        fn tls(&mut self, mac: Mac, ip: [u8; 4], port: u16, srv: [u8; 4], sni: &str) {
+            self.feed(v4(mac, ip, srv, tcp(port, 443, 99, SYN, b"")));
+            self.feed(v4(GW, srv, ip, tcp(443, port, 499, SYN | ACK, b"")));
+            self.feed(v4(mac, ip, srv, tcp(port, 443, 100, ACK, &hello(sni))));
+            self.feed(v4(GW, srv, ip, tcp(443, port, 500, ACK, b"\x16\x03\x03xx")));
+        }
+
+        /// Query and response through the internal resolver.
+        fn lookup(&mut self, mac: Mac, ip: [u8; 4], names: &[&str], addr: impl Into<IpAddr>) {
+            self.feed(v4(mac, ip, RESOLVER, udp(5000, 53, b"query")));
+            let r = dns(names, addr.into());
+            self.feed(v4(GW, RESOLVER, ip, udp(53, 5000, &r)));
+        }
+
+        fn quic(&mut self, mac: Mac, ip: [u8; 4], port: u16, srv: [u8; 4]) {
+            self.feed(v4(mac, ip, srv, udp(port, 443, &[0xc0; 100])));
+            self.feed(v4(GW, srv, ip, udp(443, port, &[0xc0; 200])));
+        }
+
+        fn row(&self) -> Row {
+            let rows = self.s.rows();
+            assert_eq!(rows.len(), 1, "{rows:?}");
+            rows.into_iter().next().unwrap()
+        }
+    }
+
+    #[test]
+    fn sni_match_counts_connection_and_bytes() {
+        let mut r = Rig::new();
+        r.tls(DEV, IP, 50000, SRV, "www.chat.test");
+        let row = r.row();
+        assert_eq!(row.device, "02:00:00:00:00:01");
+        assert_eq!(row.mac.as_deref(), Some("02:00:00:00:00:01"));
+        assert_eq!(
+            (row.ip.as_str(), row.service_id.as_str()),
+            ("192.168.1.10", "a.chat")
+        );
+        assert_eq!((row.connections, row.lookups), (1, 0));
+        // Whole IP packets, the handshake before the match included.
+        assert_eq!(row.bytes_up, 40 + 40 + hello("www.chat.test").len() as u64);
+        assert_eq!(row.bytes_down, 40 + 45);
+        assert_eq!((row.first_ms, row.last_ms), (1_000_001, 1_000_004));
+        let t = r.s.totals();
+        assert_eq!(
+            (t.devices, t.connections_seen, t.connections_matched),
+            (1, 1, 1)
+        );
+        assert!(!r.s.by_address_only());
+    }
+
+    #[test]
+    fn dns_only_quic_connection_is_counted() {
+        let mut r = Rig::new();
+        r.lookup(DEV, IP, &["chat.test"], SRV);
+        r.quic(DEV, IP, 50000, SRV);
+        let row = r.row();
+        assert_eq!((row.connections, row.lookups), (1, 1));
+        assert_eq!((row.bytes_up, row.bytes_down), (128, 228));
+    }
+
+    #[test]
+    fn cname_chain_ties_address_to_service() {
+        // The CDN's name in the chain is not another name for the address.
+        let mut r = Rig::new();
+        r.lookup(
+            DEV,
+            IP,
+            &["chat.test", "x.cdn.example", "y.cdn.example"],
+            SRV,
+        );
+        r.quic(DEV, IP, 50000, SRV);
+        assert_eq!((r.row().connections, r.row().lookups), (1, 1));
+        assert_eq!(r.s.totals().shared_address, 0);
+
+        let mut r = Rig::new();
+        r.lookup(DEV, IP, &["alias.example", "chat.test"], SRV);
+        r.quic(DEV, IP, 50000, SRV);
+        assert_eq!(r.row().connections, 1);
+    }
+
+    #[test]
+    fn dns_over_tcp_single_segment_is_read() {
+        let mut r = Rig::new();
+        let m = dns(&["chat.test"], SRV.into());
+        let mut framed = (m.len() as u16).to_be_bytes().to_vec();
+        framed.extend(m);
+        r.feed(v4(DEV, IP, RESOLVER, tcp(5000, 53, 1, ACK, b"q")));
+        r.feed(v4(GW, RESOLVER, IP, tcp(53, 5000, 1, ACK, &framed)));
+        r.feed(v4(GW, RESOLVER, IP, tcp(53, 5000, 1, ACK, &framed[..20])));
+        assert_eq!(r.row().lookups, 1);
+    }
+
+    #[test]
+    fn lookup_only_device_appears_with_lookups() {
+        let mut r = Rig::new();
+        r.lookup(DEV, IP, &["chat.test"], SRV);
+        let row = r.row();
+        assert_eq!((row.lookups, row.connections), (1, 0));
+        assert_eq!(row.device, "02:00:00:00:00:01");
+        assert!(row.first_ms > 0 && row.first_ms == row.last_ms);
+    }
+
+    #[test]
+    fn device_is_keyed_by_address_until_its_mac_is_seen() {
+        let mut r = Rig::new();
+        let m = dns(&["chat.test"], SRV.into());
+        r.feed(v4(GW, [9, 9, 9, 9], IP, udp(53, 5000, &m)));
+        assert_eq!(
+            (r.row().device.as_str(), r.row().mac),
+            ("192.168.1.10", None)
+        );
+        assert_eq!(r.s.totals().devices, 1);
+        r.quic(DEV, IP, 50000, SRV);
+        let row = r.row();
+        assert_eq!(row.device, "02:00:00:00:00:01");
+        assert_eq!((row.lookups, row.connections), (1, 1));
+        assert_eq!(r.s.totals().devices, 1);
+    }
+
+    #[test]
+    fn out_of_scope_client_is_dropped() {
+        let mut r = Rig::new();
+        r.tls(DEV, [10, 0, 0, 5], 50000, SRV, "chat.test");
+        let m = dns(&["chat.test"], SRV.into());
+        r.feed(v4(GW, [9, 9, 9, 9], [10, 0, 0, 5], udp(53, 5000, &m)));
+        assert!(r.s.rows().is_empty());
+        assert_eq!(r.s.totals(), Totals::default());
+    }
+
+    #[test]
+    fn private_servers_and_inbound_connections_are_not_counted() {
+        let mut r = Rig::new();
+        r.tls(DEV, IP, 50000, [10, 0, 0, 5], "chat.test");
+        // A public client connecting to an in-scope web server.
+        r.feed(v4(
+            GW,
+            SRV,
+            IP,
+            tcp(40000, 443, 1, ACK, &hello("chat.test")),
+        ));
+        r.feed(v4(DEV, IP, SRV, tcp(443, 40000, 1, ACK, b"x")));
+        assert!(r.s.rows().is_empty());
+        assert_eq!(r.s.totals().connections_seen, 0);
+    }
+
+    #[test]
+    fn non_ai_traffic_leaves_only_totals() {
+        let mut r = Rig::new();
+        r.lookup(DEV, IP, &["example.org"], SRV);
+        r.tls(DEV, IP, 50000, SRV, "example.org");
+        assert!(r.s.rows().is_empty());
+        let t = r.s.totals();
+        assert_eq!((t.connections_seen, t.connections_matched), (1, 0));
+        let dbg = format!("{:?}", r.s);
+        assert!(!dbg.contains("example.org"), "{dbg}");
+        assert!(!dbg.contains("93.184") && !dbg.contains("192.168"), "{dbg}");
+        // After 60 s idle nothing of the connection is left.
+        assert_eq!(r.s.conns.len(), 1);
+        r.wait_s(75);
+        r.feed(v4(DEV, IP, RESOLVER, udp(5000, 53, b"q")));
+        assert_eq!(r.s.conns.len(), 0);
+    }
+
+    #[test]
+    fn shared_address_dns_only_is_not_counted() {
+        for names in [["chat.test", "example.org"], ["example.org", "chat.test"]] {
+            let mut r = Rig::new();
+            for n in names {
+                r.lookup(DEV2, [192, 168, 1, 11], &[n], SRV);
+            }
+            r.quic(DEV, IP, 50000, SRV);
+            r.quic(DEV, IP, 50000, SRV);
+            assert_eq!(r.s.totals().shared_address, 1);
+            // Only the other device's lookup is there.
+            assert_eq!(r.row().device, "02:00:00:00:00:02");
+            assert_eq!(r.row().connections, 0);
+        }
+    }
+
+    #[test]
+    fn address_of_two_services_is_shared() {
+        let mut r = Rig::new();
+        r.lookup(DEV, IP, &["chat.test"], SRV);
+        r.lookup(DEV, IP, &["api.test"], SRV);
+        r.quic(DEV, IP, 50000, SRV);
+        assert_eq!(r.s.totals().shared_address, 1);
+        assert_eq!(r.s.totals().connections_matched, 0);
+    }
+
+    #[test]
+    fn shared_address_with_sni_is_counted() {
+        let mut r = Rig::new();
+        r.lookup(DEV, IP, &["chat.test"], SRV);
+        r.lookup(DEV, IP, &["example.org"], SRV);
+        r.tls(DEV, IP, 50000, SRV, "chat.test");
+        assert_eq!(r.row().connections, 1);
+        assert_eq!(r.s.totals().shared_address, 0);
+    }
+
+    #[test]
+    fn split_and_retransmitted_client_hello_counts_once() {
+        let h = hello("chat.test");
+        let (a, b) = h.split_at(30);
+        let orders: [&[(u32, &[u8])]; 3] = [
+            &[(100, a), (100, a), (130, b), (130, b)],
+            &[(130, b), (100, a), (100, a)],        // out of order
+            &[(100, a), (110, &h[10..]), (100, a)], // overlapping retransmit
+        ];
+        // The second start makes the sequence numbers wrap inside the hello.
+        for base in [0u32, u32::MAX - 110] {
+            for segs in orders {
+                let mut r = Rig::new();
+                let seq = |s: u32| base.wrapping_add(s);
+                r.feed(v4(DEV, IP, SRV, tcp(50000, 443, seq(99), SYN, b"")));
+                r.feed(v4(DEV, IP, SRV, tcp(50000, 443, seq(99), SYN, b"")));
+                for (s, data) in segs {
+                    r.feed(v4(DEV, IP, SRV, tcp(50000, 443, seq(*s), ACK, data)));
+                }
+                r.feed(v4(GW, SRV, IP, tcp(443, 50000, 1, ACK, b"x")));
+                assert_eq!(r.row().connections, 1);
+                assert_eq!(r.s.totals().connections_seen, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn missed_hello_is_named_from_dns() {
+        // The sample saw the lookup, then only the middle of the connection.
+        let mut r = Rig::new();
+        r.lookup(DEV, IP, &["chat.test"], SRV);
+        r.feed(v4(
+            DEV,
+            IP,
+            SRV,
+            tcp(50000, 443, 9, ACK, b"\x17\x03\x03\x00\x01x"),
+        ));
+        assert_eq!(r.row().connections, 1);
+
+        // The hello was dropped by the capture: the server's data shows it was sent.
+        let mut r = Rig::new();
+        r.lookup(DEV, IP, &["chat.test"], SRV);
+        r.feed(v4(DEV, IP, SRV, tcp(50000, 443, 99, SYN, b"")));
+        r.feed(v4(GW, SRV, IP, tcp(443, 50000, 1, ACK, b"x")));
+        assert_eq!(r.row().connections, 0);
+        r.wait_s(2);
+        r.feed(v4(GW, SRV, IP, tcp(443, 50000, 2, ACK, b"x")));
+        assert_eq!(r.row().connections, 1);
+
+        // A refused connection attempt carried no data and is not use.
+        let mut r = Rig::new();
+        r.lookup(DEV, IP, &["chat.test"], SRV);
+        r.feed(v4(DEV, IP, SRV, tcp(50000, 443, 99, SYN, b"")));
+        r.feed(v4(GW, SRV, IP, tcp(443, 50000, 0, RST | ACK, b"")));
+        assert_eq!(r.row().connections, 0);
+    }
+
+    #[test]
+    fn hello_without_sni_is_named_from_dns() {
+        let mut r = Rig::new();
+        r.lookup(DEV, IP, &["chat.test"], SRV);
+        r.tls(DEV, IP, 50000, SRV, "");
+        assert_eq!(r.row().connections, 1);
+    }
+
+    #[test]
+    fn reused_port_is_a_new_connection() {
+        let mut r = Rig::new();
+        r.tls(DEV, IP, 50000, SRV, "chat.test");
+        r.feed(v4(DEV, IP, SRV, tcp(50000, 443, 7000, SYN, b"")));
+        let h = hello("chat.test");
+        r.feed(v4(DEV, IP, SRV, tcp(50000, 443, 7001, ACK, &h)));
+        assert_eq!(r.row().connections, 2);
+        assert_eq!(r.s.totals().connections_seen, 2);
+    }
+
+    #[test]
+    fn vlan_tagged_frame_is_counted() {
+        let tag = |f: Vec<u8>, tags: &[u8]| [&f[..12], tags, &f[12..]].concat();
+        let run = |tags: &[u8]| {
+            let mut r = Rig::new();
+            r.feed(tag(v4(DEV, IP, SRV, tcp(50000, 443, 99, SYN, b"")), tags));
+            let h = tcp(50000, 443, 100, ACK, &hello("chat.test"));
+            r.feed(tag(v4(DEV, IP, SRV, h), tags));
+            r.row()
+        };
+        let plain = run(&[]);
+        assert_eq!(plain.connections, 1);
+        assert_eq!(run(&[0x81, 0, 0, 5]), plain);
+        assert_eq!(run(&[0x88, 0xa8, 0, 9, 0x81, 0, 0, 5]), plain);
+    }
+
+    #[test]
+    fn strip_vlan_borrows_untagged_and_short_frames() {
+        let f = v4(DEV, IP, SRV, udp(1, 443, b"x"));
+        assert!(matches!(strip_vlan(&f), Cow::Borrowed(b) if b == f));
+        for short in [&f[..0], &f[..12], &f[..13]] {
+            assert!(matches!(strip_vlan(short), Cow::Borrowed(b) if b == short));
+        }
+        let cut = [&f[..12], &[0x81, 0, 0][..]].concat();
+        assert_eq!(strip_vlan(&cut), &cut[..]);
+        let tagged = [&f[..12], &[0x81, 0, 0, 5][..], &f[12..]].concat();
+        assert_eq!(strip_vlan(&tagged), &f[..]);
+    }
+
+    #[test]
+    fn mac_that_changes_ip_stays_one_device() {
+        let mut r = Rig::new();
+        r.tls(DEV, IP, 50000, SRV, "chat.test");
+        r.tls(DEV, [192, 168, 1, 77], 50000, SRV, "chat.test");
+        let row = r.row();
+        assert_eq!(row.device, "02:00:00:00:00:01");
+        assert_eq!(row.ip, "192.168.1.77");
+        assert_eq!(row.connections, 2);
+        assert_eq!(r.s.totals().devices, 1);
+    }
+
+    #[test]
+    fn router_mac_falls_back_to_per_address_devices() {
+        let mut r = Rig::new();
+        for i in 1..=5u8 {
+            r.tls(DEV, [192, 168, 1, 100 + i], 50000, SRV, "chat.test");
+            assert_eq!(r.s.by_address_only(), i == 5);
+        }
+        let rows = r.s.rows();
+        let devices: Vec<_> = rows.iter().map(|r| r.device.as_str()).collect();
+        assert_eq!(
+            devices,
+            [
+                "192.168.1.101",
+                "192.168.1.102",
+                "192.168.1.103",
+                "192.168.1.104",
+                "192.168.1.105"
+            ]
+        );
+        for row in &rows {
+            assert_eq!((row.mac.as_deref(), row.connections), (None, 1));
+            assert_eq!(row.ip, row.device);
+        }
+        assert_eq!(r.s.totals().devices, 5);
+    }
+
+    #[test]
+    fn addresses_used_one_after_another_are_not_a_router() {
+        let mut r = Rig::new();
+        for i in 1..=8u8 {
+            r.tls(DEV, [192, 168, 1, 100 + i], 50000, SRV, "chat.test");
+            r.wait_s(30);
+        }
+        assert!(!r.s.by_address_only());
+        assert_eq!(r.row().connections, 8);
+    }
+
+    #[test]
+    fn ipv6_from_known_mac_is_counted_unknown_goes_to_total() {
+        let up = |mac, port| {
+            v6(
+                mac,
+                V6_DEV,
+                V6_SRV,
+                tcp(port, 443, 1, ACK, &hello("chat.test")),
+            )
+        };
+        let mut r = Rig::new();
+        r.feed(up(DEV, 50000));
+        assert!(r.s.rows().is_empty());
+        assert_eq!(r.s.totals().ipv6_unattributed, 1);
+
+        // The gateway is a known device too, and its MAC is on every inbound packet.
+        r.feed(v4(GW, RESOLVER, IP, udp(53, 5000, b"")));
+        r.feed(v4(DEV, IP, RESOLVER, udp(5000, 53, b"q")));
+        r.feed(up(DEV, 50001));
+        r.feed(v6(GW, V6_SRV, V6_DEV, tcp(443, 50001, 1, ACK, b"reply")));
+        let row = r.row();
+        assert_eq!(row.device, "02:00:00:00:00:01");
+        assert_eq!((row.ip.as_str(), row.connections), ("192.168.1.10", 1));
+        assert_eq!(row.bytes_down, 65);
+        assert_eq!(r.s.totals().ipv6_unattributed, 1);
+        assert_eq!(r.s.totals().connections_matched, 1);
+    }
+
+    #[test]
+    fn ipv6_lookup_and_quic_from_known_mac_are_counted() {
+        let resolver = [0xfd; 16];
+        let mut r = Rig::new();
+        r.feed(v4(DEV, IP, RESOLVER, udp(5000, 53, b"q")));
+        r.feed(v6(DEV, V6_DEV, resolver, udp(5000, 53, b"q")));
+        let m = dns(&["chat.test"], Ipv6Addr::from(V6_SRV).into());
+        r.feed(v6(GW, resolver, V6_DEV, udp(53, 5000, &m)));
+        r.feed(v6(DEV, V6_DEV, V6_SRV, udp(50000, 443, b"x")));
+        assert_eq!((r.row().lookups, r.row().connections), (1, 1));
+    }
+
+    #[test]
+    fn ipv6_of_a_mac_that_turns_out_a_router_is_unattributed() {
+        let mut r = Rig::new();
+        r.feed(v4(DEV, IP, RESOLVER, udp(5000, 53, b"q")));
+        let h = tcp(50000, 443, 1, ACK, &hello("chat.test"));
+        r.feed(v6(DEV, V6_DEV, V6_SRV, h));
+        assert_eq!(r.row().connections, 1);
+        for i in 1..=4u8 {
+            r.feed(v4(
+                DEV,
+                [192, 168, 1, 100 + i],
+                RESOLVER,
+                udp(5000, 53, b"q"),
+            ));
+        }
+        r.feed(v6(DEV, V6_DEV, V6_SRV, tcp(50000, 443, 900, ACK, b"more")));
+        assert!(r.s.rows().is_empty());
+        let t = r.s.totals();
+        assert_eq!((t.ipv6_unattributed, t.connections_matched), (1, 0));
+    }
+
+    #[test]
+    fn own_mac_is_ignored() {
+        let mut r = Rig::with(Limits::default(), vec![DEV]);
+        // A reply seen before this Mac sent anything does not leave a device behind.
+        let m = dns(&["chat.test"], SRV.into());
+        r.feed(v4(GW, [9, 9, 9, 9], IP, udp(53, 5000, &m)));
+        r.lookup(DEV, IP, &["chat.test"], SRV);
+        r.quic(DEV, IP, 50000, SRV);
+        r.tls(DEV, IP, 50001, SRV, "chat.test");
+        r.feed(v6(
+            DEV,
+            V6_DEV,
+            V6_SRV,
+            tcp(50000, 443, 1, ACK, &hello("chat.test")),
+        ));
+        assert!(r.s.rows().is_empty());
+        let t = r.s.totals();
+        assert_eq!((t.connections_seen, t.ipv6_unattributed), (0, 0));
+        // Only the resolver.
+        assert_eq!(t.devices, 1);
+    }
+
+    #[test]
+    fn limits_are_counted_not_silent() {
+        let small = |f: fn(&mut Limits)| {
+            let mut l = Limits::default();
+            f(&mut l);
+            Rig::with(l, vec![])
+        };
+        let mut r = small(|l| l.connections = 2);
+        for port in 1..=3 {
+            r.tls(DEV, IP, 50000 + port, SRV, "chat.test");
+        }
+        assert_eq!(r.s.totals().over_limit, 1);
+        assert_eq!(r.s.totals().connections_seen, 3);
+        assert_eq!(r.row().connections, 2);
+
+        // The gateway's own packets come from public addresses, so it takes no place here.
+        let mut r = small(|l| l.devices = 1);
+        r.tls(DEV, IP, 50000, SRV, "chat.test");
+        r.tls(DEV2, [192, 168, 1, 11], 50000, SRV, "chat.test");
+        assert_eq!(r.s.totals().over_limit, 1);
+        assert_eq!(r.s.totals().devices, 1);
+        assert_eq!(r.row().device, "02:00:00:00:00:01");
+
+        let mut r = small(|l| l.services_per_device = 1);
+        r.tls(DEV, IP, 50000, SRV, "chat.test");
+        r.tls(DEV, IP, 50001, SRV, "api.test");
+        r.tls(DEV, IP, 50002, SRV, "chat.test");
+        assert_eq!(r.s.totals().over_limit, 1);
+        assert_eq!(r.row().connections, 2);
+    }
+
+    #[test]
+    fn address_taken_over_by_a_refused_device_is_not_the_old_devices() {
+        let limits = Limits {
+            devices: 2,
+            ..Limits::default()
+        };
+        let mut r = Rig::with(limits, vec![]);
+        r.lookup(DEV, IP, &["chat.test"], SRV);
+        r.lookup(DEV2, IP, &["chat.test"], SRV);
+        assert_eq!(r.row().lookups, 1);
+        assert_eq!(r.s.totals().over_limit, 1);
+    }
+
+    #[test]
+    fn oldest_dns_entry_is_evicted() {
+        let mut r = Rig::with(
+            Limits {
+                dns_cache: 2,
+                ..Limits::default()
+            },
+            vec![],
+        );
+        let srv = |n| [93, 184, 215, n];
+        for n in 1..=3 {
+            r.lookup(DEV, IP, &["chat.test"], srv(n));
+        }
+        r.quic(DEV, IP, 50001, srv(1));
+        assert_eq!(r.row().connections, 0);
+        r.quic(DEV, IP, 50002, srv(2));
+        r.quic(DEV, IP, 50003, srv(3));
+        assert_eq!(r.row().connections, 2);
+    }
+}
