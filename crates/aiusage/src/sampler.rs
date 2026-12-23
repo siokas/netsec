@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use netsec_core::parse::dns::{AnswerData, DnsResponse, parse_response};
+use netsec_core::parse::dns::{AnswerData, parse_response};
 use netsec_core::parse::tls::{Extract, MAX_HELLO_STREAM, extract_handshake, parse_client_hello};
 use netsec_core::parse::{L4, Net, ParsedPacket, TcpFlags};
 use netsec_scan::Ipv4Net;
@@ -24,12 +24,18 @@ const DNS: u16 = 53;
 const HTTPS: u16 = 443;
 const SECOND: i64 = 1_000_000;
 /// An unmatched or closed connection is forgotten after this long without a packet. Also the
-/// window in which the addresses of one MAC count as in use at once.
+/// window in which the addresses of one MAC count as in use at once, and how long a MAC must be
+/// silent before another one can take over its address.
 const IDLE: i64 = 60 * SECOND;
 /// A matched, open connection is kept longer, so a quiet one is not counted twice.
 const MATCHED_IDLE: i64 = 600 * SECOND;
 /// How long after the server's first data the ClientHello may still turn up.
 const HELLO_GRACE: i64 = SECOND;
+/// A DNS answer names a connection only if it came before the connection's first packet; this
+/// much later still counts as before, because a mirror can swap packets.
+const REORDER: i64 = SECOND;
+/// A DNS response seen again within this time is a copy of the same packet.
+const DNS_COPY: i64 = SECOND;
 const SWEEP_EVERY: i64 = 10 * SECOND;
 /// More in-scope addresses than this on one MAC at once make it a router.
 const MAX_DEVICE_ADDRS: usize = 4;
@@ -43,7 +49,8 @@ pub struct Limits {
     pub devices: usize,
     /// Services per device.
     pub services_per_device: usize,
-    /// Addresses remembered from DNS answers.
+    /// Addresses remembered from DNS answers. Also bounds what is kept to withdraw connections
+    /// named from DNS: this many server addresses, and this many (client, server address) pairs.
     pub dns_cache: usize,
 }
 
@@ -169,12 +176,23 @@ impl Counts {
     }
 }
 
-type Services = HashMap<&'static str, Counts>;
+/// What a connection or lookup was counted as.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct Named {
+    service: &'static str,
+    /// The server address, for connections named only from DNS. Their counts are kept apart
+    /// because they are withdrawn if the address turns out to be shared.
+    by_dns: Option<IpAddr>,
+}
 
-fn merge(into: &mut Services, from: Services) {
-    for (id, c) in from {
-        into.entry(id).and_modify(|e| e.add(&c)).or_insert(c);
-    }
+type Services = HashMap<Named, Counts>;
+
+fn connections(s: &Services) -> u64 {
+    s.values().map(|c| c.connections).sum()
+}
+
+fn withdrawable(s: &Services) -> usize {
+    s.keys().filter(|n| n.by_dns.is_some()).count()
 }
 
 /// The server's port is always 443.
@@ -201,7 +219,7 @@ enum Phase {
     Hello(HelloBuf),
     /// No name of its own; waiting for a DNS answer that names the server address.
     ByAddress,
-    Matched(&'static str),
+    Matched(Named),
     /// Decided: not counted.
     Ignored,
 }
@@ -324,7 +342,8 @@ enum Hello {
     Missed,
 }
 
-/// Which service a server address belongs to, from DNS answers. Oldest entries leave first.
+/// Which service a server address belongs to, from the names seen for it. Oldest entries leave
+/// first.
 struct AddrCache {
     cap: usize,
     tick: u64,
@@ -335,6 +354,8 @@ struct AddrCache {
 #[derive(Clone, Copy)]
 struct AddrEntry {
     service: Option<&'static str>,
+    /// When a DNS answer first tied the address to an AI service. An SNI alone does not.
+    since: Option<i64>,
     has_other_names: bool,
     tick: u64,
 }
@@ -349,11 +370,13 @@ impl AddrCache {
         }
     }
 
-    /// Records that a name of `service`, or of none, stands for `addr`.
-    fn note(&mut self, addr: IpAddr, service: Option<&'static str>) {
+    /// Records that a name of `service`, or of none, stands for `addr`. `answered` is the time of
+    /// the DNS answer that says so, `None` for an SNI.
+    fn note(&mut self, addr: IpAddr, service: Option<&'static str>, answered: Option<i64>) {
         self.tick += 1;
         let e = self.entries.entry(addr).or_insert(AddrEntry {
             service,
+            since: None,
             has_other_names: false,
             tick: self.tick,
         });
@@ -362,6 +385,9 @@ impl AddrCache {
         // A second service is another name as well.
         e.has_other_names |= service.is_none() || e.service.is_some_and(|s| Some(s) != service);
         e.service = e.service.or(service);
+        if service.is_some() {
+            e.since = e.since.or(answered);
+        }
         self.by_age.insert(self.tick, addr);
         while self.entries.len() > self.cap
             && let Some((_, old)) = self.by_age.pop_first()
@@ -371,6 +397,25 @@ impl AddrCache {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Owner {
+    mac: Mac,
+    last: i64,
+}
+
+impl Owner {
+    /// True when a packet from `mac` is a routed copy: the address still belongs to another MAC.
+    fn holds_against(&self, mac: Mac, now: i64) -> bool {
+        self.mac != mac && now - self.last <= IDLE
+    }
+}
+
+struct DnsNamed {
+    service: &'static str,
+    /// Its connections were withdrawn, and no more are counted.
+    shared: bool,
+}
+
 /// The counter. Feed it packets with [`Sampler::packet`].
 pub struct Sampler {
     cfg: SamplerConfig,
@@ -378,13 +423,19 @@ pub struct Sampler {
     totals: Totals,
     devices: HashSet<Device>,
     macs: HashMap<Mac, MacState>,
-    /// The MAC that last sent from an address.
-    owner: HashMap<Ipv4Addr, Mac>,
+    /// The MAC an address belongs to.
+    owner: HashMap<Ipv4Addr, Owner>,
     /// The same for IPv6, to tell whose a DNS response is.
-    owner6: HashMap<Ipv6Addr, Mac>,
-    /// This Mac's own addresses.
-    own_ips: HashSet<Ipv4Addr>,
+    owner6: HashMap<Ipv6Addr, Owner>,
+    /// This Mac's own addresses, with the last time it sent from them.
+    own_ips: HashMap<IpAddr, i64>,
     counts: BTreeMap<Ident, Services>,
+    /// How many entries of `counts` can still be withdrawn.
+    withdrawable: usize,
+    /// Server addresses that named a connection from DNS. Outlives the DNS cache.
+    dns_named: HashMap<IpAddr, DnsNamed>,
+    /// Lookups just counted, by client address, port and transaction id.
+    recent_lookups: HashMap<(IpAddr, u16, u16), i64>,
     conns: HashMap<ConnKey, Conn>,
     /// Connections refused at the limit, with their last packet, so each is counted once.
     refused: HashMap<ConnKey, i64>,
@@ -415,8 +466,11 @@ impl Sampler {
             macs: HashMap::new(),
             owner: HashMap::new(),
             owner6: HashMap::new(),
-            own_ips: HashSet::new(),
+            own_ips: HashMap::new(),
             counts: BTreeMap::new(),
+            withdrawable: 0,
+            dns_named: HashMap::new(),
+            recent_lookups: HashMap::new(),
             conns: HashMap::new(),
             refused: HashMap::new(),
             next_sweep: 0,
@@ -448,28 +502,11 @@ impl Sampler {
             self.sweep(now);
             self.next_sweep = now + SWEEP_EVERY;
         }
-        let own = p.src_mac.is_some_and(|m| self.cfg.own_macs.contains(&m));
-        match src {
-            IpAddr::V4(ip) if self.in_scope(ip) => {
-                if own {
-                    self.learn_own(ip);
-                } else if let Some(mac) = p.src_mac {
-                    self.learn(mac, ip, now);
-                }
-            }
-            IpAddr::V6(ip) if dport == DNS => {
-                if let Some(mac) = p.src_mac.filter(|m| self.is_device_mac(m)) {
-                    // Every response follows a query, so a cleared map fills itself again.
-                    if self.owner6.len() >= self.cfg.limits.devices.saturating_mul(4) {
-                        self.owner6.clear();
-                    }
-                    self.owner6.insert(ip, mac);
-                }
-            }
-            _ => {}
+        if let Some(mac) = p.src_mac {
+            self.sender(mac, src, dport, now);
         }
         if sport == DNS {
-            self.dns(src, dst, tcp, payload, now);
+            self.dns(src, dst, dport, tcp, payload, now);
             return;
         }
         // The client is the in-scope side of a connection to a public server.
@@ -489,12 +526,7 @@ impl Sampler {
         } else {
             (dst, dport, src)
         };
-        let own_client = if up {
-            own
-        } else {
-            matches!(client, IpAddr::V4(ip) if self.own_ips.contains(&ip))
-        };
-        if own_client {
+        if self.own_ips.contains_key(&client) {
             return;
         }
         let key = ConnKey {
@@ -511,7 +543,12 @@ impl Sampler {
             seq,
             payload,
         };
-        self.connection(key, p.src_mac.filter(|_| up), &seg);
+        // An IPv4 address has one owner, whichever MAC a copy of the packet came from.
+        let mac = match client {
+            IpAddr::V4(ip) => self.owner.get(&ip).map(|o| o.mac),
+            IpAddr::V6(_) => p.src_mac.filter(|_| up),
+        };
+        self.connection(key, mac, &seg);
     }
 
     /// One row per device and service, ordered by device.
@@ -521,9 +558,9 @@ impl Sampler {
             let Some(device) = self.device(ident) else {
                 continue;
             };
-            for (&id, c) in services {
+            for (named, c) in services {
                 merged
-                    .entry((device, id))
+                    .entry((device, named.service))
                     .and_modify(|e| e.add(c))
                     .or_insert(*c);
             }
@@ -588,26 +625,81 @@ impl Sampler {
             || (self.devices.len() < self.cfg.limits.devices && self.devices.insert(d))
     }
 
-    /// This Mac sent from `ip`: whatever was counted for the address before was its own.
-    fn learn_own(&mut self, ip: Ipv4Addr) {
-        if self.own_ips.insert(ip) && !self.owner.contains_key(&ip) {
+    /// Takes in who sent a packet from `src`. A packet can be seen again after a router sent it
+    /// on, with the router's MAC, so an address stays with its MAC until that has been silent.
+    fn sender(&mut self, mac: Mac, src: IpAddr, dport: u16, now: i64) {
+        if self.cfg.own_macs.contains(&mac) {
+            // Only as a client: with internet sharing on, this Mac also passes on servers' packets.
+            let client = match src {
+                IpAddr::V4(ip) => self.in_scope(ip),
+                IpAddr::V6(_) => dport == DNS || dport == HTTPS,
+            };
+            if client
+                && self.own_ips.insert(src, now).is_none()
+                && let IpAddr::V4(ip) = src
+            {
+                self.forget_own(ip);
+            }
+            return;
+        }
+        if let Some(last) = self.own_ips.get(&src) {
+            if now - *last <= IDLE {
+                return;
+            }
+            self.own_ips.remove(&src);
+        }
+        match src {
+            IpAddr::V4(ip) if self.in_scope(ip) => {
+                let held = self.owner.get(&ip);
+                if !held.is_some_and(|o| o.holds_against(mac, now)) {
+                    self.learn(mac, ip, now);
+                }
+            }
+            IpAddr::V6(ip) if dport == DNS && self.is_device_mac(&mac) => {
+                let held = self.owner6.get(&ip);
+                if held.is_some_and(|o| o.holds_against(mac, now)) {
+                    return;
+                }
+                // Every response follows a query, so a cleared map fills itself again.
+                if self.owner6.len() >= self.cfg.limits.devices.saturating_mul(4) {
+                    self.owner6.clear();
+                }
+                self.owner6.insert(ip, Owner { mac, last: now });
+            }
+            _ => {}
+        }
+    }
+
+    /// Removes the counts of an identity.
+    fn take(&mut self, ident: Ident) -> Option<Services> {
+        let s = self.counts.remove(&ident)?;
+        self.withdrawable -= withdrawable(&s);
+        Some(s)
+    }
+
+    /// `ip` is this Mac's: whatever was counted for the address alone was its own.
+    fn forget_own(&mut self, ip: Ipv4Addr) {
+        if !self.owner.contains_key(&ip) {
             self.devices.remove(&Device::Ip(ip));
-            if let Some(own) = self.counts.remove(&(None, Some(ip))) {
-                let n: u64 = own.values().map(|c| c.connections).sum();
-                self.totals.connections_matched -= n;
+            if let Some(own) = self.take((None, Some(ip))) {
+                self.totals.connections_matched -= connections(&own);
             }
         }
     }
 
-    /// `mac` sent from the in-scope address `ip`.
+    /// `mac` sent from the in-scope address `ip`, which is free or its own.
     fn learn(&mut self, mac: Mac, ip: Ipv4Addr, now: i64) {
-        self.own_ips.remove(&ip);
         // Counted by address only so far: that device now gets its MAC.
         if !self.owner.contains_key(&ip)
             && self.devices.remove(&Device::Ip(ip))
-            && let Some(early) = self.counts.remove(&(None, Some(ip)))
+            && let Some(early) = self.take((None, Some(ip)))
         {
-            merge(self.counts.entry((Some(mac), Some(ip))).or_default(), early);
+            let row = self.counts.entry((Some(mac), Some(ip))).or_default();
+            let before = withdrawable(row);
+            for (named, c) in early {
+                row.entry(named).and_modify(|e| e.add(&c)).or_insert(c);
+            }
+            self.withdrawable += withdrawable(row) - before;
         }
         if !self.macs.contains_key(&mac) {
             if !self.admit(Device::Mac(mac)) {
@@ -637,7 +729,7 @@ impl Sampler {
             self.owner.remove(&ip);
             return;
         }
-        self.owner.insert(ip, mac);
+        self.owner.insert(ip, Owner { mac, last: now });
     }
 
     /// `mac` is a router: each address it sent from becomes its own device. These devices were
@@ -656,22 +748,22 @@ impl Sampler {
         self.devices
             .extend(counted.chain(active.into_keys()).map(Device::Ip));
         // Behind a router IPv6 cannot be tied to a device.
-        if let Some(v6) = self.counts.remove(&(Some(mac), None)) {
-            let n: u64 = v6.values().map(|c| c.connections).sum();
+        if let Some(v6) = self.take((Some(mac), None)) {
+            let n = connections(&v6);
             self.totals.connections_matched -= n;
             self.totals.ipv6_unattributed += n;
         }
     }
 
     /// Adds to a row, creating it if the limits allow. False when they do not.
-    fn credit(&mut self, ident: Ident, service: &'static str, c: Counts) -> bool {
+    fn credit(&mut self, ident: Ident, named: Named, c: Counts) -> bool {
         let Some(device) = self.device(ident) else {
             return false;
         };
         if !self.devices.contains(&device) {
             return false;
         }
-        if let Some(row) = self.row_mut(ident, service) {
+        if let Some(row) = self.row_mut(ident, named) {
             row.add(&c);
             return true;
         }
@@ -684,20 +776,60 @@ impl Sampler {
         let have: HashSet<&str> = self
             .counts
             .range(siblings)
-            .flat_map(|(_, s)| s.keys().copied())
+            .flat_map(|(_, s)| s.keys().map(|n| n.service))
             .collect();
-        if !have.contains(service) && have.len() >= self.cfg.limits.services_per_device {
+        if !have.contains(named.service) && have.len() >= self.cfg.limits.services_per_device {
             return false;
         }
-        self.counts.entry(ident).or_default().insert(service, c);
+        if let Some(addr) = named.by_dns {
+            let cap = self.cfg.limits.dns_cache;
+            let known = self.dns_named.contains_key(&addr);
+            if self.withdrawable >= cap || (!known && self.dns_named.len() >= cap) {
+                return false;
+            }
+            self.dns_named.entry(addr).or_insert(DnsNamed {
+                service: named.service,
+                shared: false,
+            });
+            self.withdrawable += 1;
+        }
+        self.counts.entry(ident).or_default().insert(named, c);
         true
     }
 
-    fn row_mut(&mut self, ident: Ident, service: &str) -> Option<&mut Counts> {
-        self.counts.get_mut(&ident)?.get_mut(service)
+    fn row_mut(&mut self, ident: Ident, named: Named) -> Option<&mut Counts> {
+        self.counts.get_mut(&ident)?.get_mut(&named)
     }
 
-    fn dns(&mut self, src: IpAddr, dst: IpAddr, tcp: bool, payload: &[u8], now: i64) {
+    /// Records a name seen for a server address. A name of anything but the service that its
+    /// connections were counted for withdraws those that only DNS had named.
+    fn note(&mut self, addr: IpAddr, service: Option<&'static str>, answered: Option<i64>) {
+        self.addrs.note(addr, service, answered);
+        let Some(d) = self.dns_named.get_mut(&addr) else {
+            return;
+        };
+        if d.shared || service == Some(d.service) {
+            return;
+        }
+        d.shared = true;
+        // Goes through all counts, but at most once per address.
+        let mut withdrawn = 0;
+        self.counts.retain(|_, services| {
+            services.retain(|named, c| {
+                let keep = named.by_dns != Some(addr);
+                if !keep {
+                    withdrawn += c.connections;
+                    self.withdrawable -= 1;
+                }
+                keep
+            });
+            !services.is_empty()
+        });
+        self.totals.connections_matched -= withdrawn;
+        self.totals.shared_address += withdrawn;
+    }
+
+    fn dns(&mut self, src: IpAddr, dst: IpAddr, port: u16, tcp: bool, payload: &[u8], now: i64) {
         // An out-of-scope device's answers are not looked at. IPv6 has no scope to check.
         if let (IpAddr::V4(s), IpAddr::V4(d)) = (src, dst)
             && !self.in_scope(s)
@@ -706,9 +838,7 @@ impl Sampler {
             return;
         }
         if !tcp {
-            if let Some(r) = parse_response(payload) {
-                self.dns_response(&r, dst, now);
-            }
+            self.dns_message(payload, dst, port, now);
             return;
         }
         // Over TCP each message has a length in front. Only whole messages in one segment are
@@ -719,14 +849,15 @@ impl Sampler {
             else {
                 return;
             };
-            if let Some(r) = parse_response(msg) {
-                self.dns_response(&r, dst, now);
-            }
+            self.dns_message(msg, dst, port, now);
             rest = next;
         }
     }
 
-    fn dns_response(&mut self, r: &DnsResponse, dst: IpAddr, now: i64) {
+    fn dns_message(&mut self, msg: &[u8], dst: IpAddr, port: u16, now: i64) {
+        let (Some(r), Some(id)) = (parse_response(msg), msg.first_chunk::<2>()) else {
+            return;
+        };
         // Any name in the CNAME chain ties the whole answer to the service.
         let cat = self.cat;
         let targets = r.answers.iter().filter_map(|a| match &a.data {
@@ -742,7 +873,7 @@ impl Sampler {
             if let AnswerData::Addr(addr) = a.data
                 && is_public(addr)
             {
-                self.addrs.note(addr, service);
+                self.note(addr, service, Some(now));
             }
         }
         // Clients ask for A and AAAA; each response is one lookup.
@@ -750,14 +881,30 @@ impl Sampler {
             return;
         };
         let ident = match dst {
-            IpAddr::V4(ip) if self.in_scope(ip) && !self.own_ips.contains(&ip) => {
+            IpAddr::V4(ip) if self.in_scope(ip) && !self.own_ips.contains_key(&dst) => {
                 self.address_ident(ip, None)
             }
             IpAddr::V6(ip) => match self.owner6.get(&ip) {
-                Some(mac) if self.is_device_mac(mac) => (Some(*mac), None),
+                Some(o) if self.is_device_mac(&o.mac) => (Some(o.mac), None),
                 _ => return,
             },
             IpAddr::V4(_) => return,
+        };
+        // The same response again, from the other side of a router.
+        let copy = self
+            .recent_lookups
+            .get(&(dst, port, u16::from_be_bytes(*id)));
+        if copy.is_some_and(|t| now - t <= DNS_COPY) {
+            return;
+        }
+        if self.recent_lookups.len() >= self.cfg.limits.dns_cache {
+            self.recent_lookups.clear();
+        }
+        self.recent_lookups
+            .insert((dst, port, u16::from_be_bytes(*id)), now);
+        let named = Named {
+            service,
+            by_dns: None,
         };
         let lookup = Counts {
             connections: 0,
@@ -767,14 +914,14 @@ impl Sampler {
             first: now,
             last: now,
         };
-        if !self.credit(ident, service, lookup) {
+        if !self.credit(ident, named, lookup) {
             self.totals.over_limit += 1;
         }
     }
 
     /// Who an in-scope address is, taking a place for it while its MAC is unknown.
     fn address_ident(&mut self, ip: Ipv4Addr, mac: Option<Mac>) -> Ident {
-        let mac = mac.or_else(|| self.owner.get(&ip).copied());
+        let mac = mac.or_else(|| self.owner.get(&ip).map(|o| o.mac));
         if mac.is_none() {
             self.admit(Device::Ip(ip));
         }
@@ -824,9 +971,9 @@ impl Sampler {
         if syn {
             c.syn = Some(seg.seq);
         }
-        if let Phase::Matched(service) = c.phase {
+        if let Phase::Matched(named) = c.phase {
             if let Some(ident) = self.client_ident(key.client, c.mac)
-                && let Some(row) = self.row_mut(ident, service)
+                && let Some(row) = self.row_mut(ident, named)
             {
                 if seg.up {
                     row.up += seg.len;
@@ -882,12 +1029,20 @@ impl Sampler {
             match hello {
                 Hello::Name(sni) => {
                     let cat = self.cat;
-                    if let Some(s) = cat.match_name(&sni) {
-                        self.matched(key, c, &s.id);
-                    } else {
-                        // Another name for this address, as good as a DNS answer.
-                        self.addrs.note(key.server, None);
-                        c.phase = Phase::Ignored;
+                    let service = cat.match_name(&sni).map(|s| s.id.as_str());
+                    // One more name for this address, as good as a DNS answer to tell whether it
+                    // is shared.
+                    self.note(key.server, service, None);
+                    match service {
+                        Some(service) => self.matched(
+                            key,
+                            c,
+                            Named {
+                                service,
+                                by_dns: None,
+                            },
+                        ),
+                        None => c.phase = Phase::Ignored,
                     }
                 }
                 Hello::Missed => c.phase = Phase::ByAddress,
@@ -904,27 +1059,43 @@ impl Sampler {
         }
     }
 
-    /// Names a connection from DNS answers, when they are clear.
+    /// Names a connection from the DNS answers seen before it started, when they are clear.
     fn by_address(&mut self, key: &ConnKey, c: &mut Conn) {
         if self.client_ident(key.client, c.mac).is_none() {
             c.phase = Phase::Ignored;
             return;
         }
-        let Some(e) = self.addrs.entries.get(&key.server) else {
-            return;
+        let start = c.first + REORDER;
+        let entry = self.addrs.entries.get(&key.server);
+        let before = entry.and_then(|e| {
+            let service = e.service.filter(|_| e.since.is_some_and(|t| t <= start))?;
+            Some((service, e.has_other_names))
+        });
+        // Withdrawn before: shared, even if the cache has forgotten why.
+        let before = match self.dns_named.get(&key.server) {
+            Some(d) if d.shared => Some((d.service, true)),
+            _ => before,
         };
-        let Some(service) = e.service else {
-            return;
-        };
-        if e.has_other_names {
-            self.totals.shared_address += 1;
-            c.phase = Phase::Ignored;
-        } else {
-            self.matched(key, c, service);
+        match before {
+            Some((_, true)) => {
+                self.totals.shared_address += 1;
+                c.phase = Phase::Ignored;
+            }
+            Some((service, false)) => self.matched(
+                key,
+                c,
+                Named {
+                    service,
+                    by_dns: Some(key.server),
+                },
+            ),
+            // An answer from now on is too late.
+            None if c.last > start => c.phase = Phase::Ignored,
+            None => {}
         }
     }
 
-    fn matched(&mut self, key: &ConnKey, c: &mut Conn, service: &'static str) {
+    fn matched(&mut self, key: &ConnKey, c: &mut Conn, named: Named) {
         c.phase = Phase::Ignored;
         let Some(ident) = self.client_ident(key.client, c.mac) else {
             self.totals.ipv6_unattributed += 1;
@@ -938,10 +1109,10 @@ impl Sampler {
             first: c.first,
             last: c.last,
         };
-        if self.credit(ident, service, counts) {
+        if self.credit(ident, named, counts) {
             self.totals.connections_matched += 1;
             c.mac = ident.0;
-            c.phase = Phase::Matched(service);
+            c.phase = Phase::Matched(named);
         } else {
             self.totals.over_limit += 1;
         }
@@ -950,7 +1121,7 @@ impl Sampler {
     /// Last chance to name a connection that is about to be forgotten: its ClientHello was missed
     /// and too few packets followed to notice.
     fn finish(&mut self, key: &ConnKey, c: &mut Conn) {
-        let own = matches!(key.client, IpAddr::V4(ip) if self.own_ips.contains(&ip));
+        let own = self.own_ips.contains_key(&key.client);
         if matches!(c.phase, Phase::Hello(_)) && c.data && !own {
             self.by_address(key, c);
         }
@@ -962,6 +1133,7 @@ impl Sampler {
             self.finish(&key, &mut c);
         }
         self.refused.retain(|_, last| now - *last <= IDLE);
+        self.recent_lookups.retain(|_, t| now - *t <= DNS_COPY);
     }
 }
 
@@ -1653,9 +1825,169 @@ mod tests {
         };
         let mut r = Rig::with(limits, vec![]);
         r.lookup(DEV, IP, &["chat.test"], SRV);
+        r.wait_s(61);
         r.lookup(DEV2, IP, &["chat.test"], SRV);
         assert_eq!(r.row().lookups, 1);
         assert_eq!(r.s.totals().over_limit, 1);
+    }
+
+    #[test]
+    fn dns_answer_after_the_start_does_not_name_a_connection() {
+        let mut r = Rig::new();
+        r.quic(DEV, IP, 50000, SRV);
+        // A TCP connection whose hello was missed, decided only when it is forgotten.
+        r.feed(v4(DEV, IP, SRV, tcp(50001, 443, 99, SYN, b"")));
+        r.feed(v4(GW, SRV, IP, tcp(443, 50001, 1, ACK, b"x")));
+        r.wait_s(20);
+        r.lookup(DEV2, [192, 168, 1, 11], &["chat.test"], SRV);
+        r.quic(DEV, IP, 50000, SRV);
+        r.wait_s(75);
+        r.quic(DEV2, [192, 168, 1, 11], 50000, SRV);
+        let row = r.row();
+        assert_eq!(row.device, "02:00:00:00:00:02");
+        assert_eq!(row.connections, 1);
+        assert_eq!(r.s.totals().connections_matched, 1);
+        assert_eq!(r.s.totals().shared_address, 0);
+    }
+
+    #[test]
+    fn dns_answer_just_behind_the_first_packet_names_it() {
+        let mut r = Rig::new();
+        r.quic(DEV, IP, 50000, SRV);
+        r.lookup(DEV, IP, &["chat.test"], SRV);
+        r.quic(DEV, IP, 50000, SRV);
+        assert_eq!(r.row().connections, 1);
+        assert_eq!(r.row().bytes_up, 256);
+    }
+
+    #[test]
+    fn dns_named_connections_are_withdrawn_when_the_address_proves_shared() {
+        for evict in [false, true] {
+            let limits = Limits {
+                dns_cache: 2,
+                ..Limits::default()
+            };
+            let mut r = Rig::with(limits, vec![]);
+            r.lookup(DEV, IP, &["chat.test"], SRV);
+            r.quic(DEV, IP, 50000, SRV);
+            r.tls(DEV, IP, 50001, SRV, "chat.test");
+            assert_eq!(r.row().connections, 2);
+            if evict {
+                for n in 1..=2 {
+                    r.lookup(DEV2, [192, 168, 1, 11], &["example.org"], [8, 8, 8, n]);
+                }
+                assert!(!r.s.addrs.entries.contains_key(&SRV.into()));
+            }
+            r.lookup(DEV2, [192, 168, 1, 11], &["example.org"], SRV);
+            // More of the withdrawn connection, and a new one, change nothing.
+            r.quic(DEV, IP, 50000, SRV);
+            let row = r.row();
+            assert_eq!((row.connections, row.lookups), (1, 1));
+            assert_eq!(row.bytes_up, 80 + hello("chat.test").len() as u64);
+            let t = r.s.totals();
+            assert_eq!((t.connections_matched, t.shared_address), (1, 1));
+            // The address stays shared even if the cache only knows the AI name again.
+            if evict {
+                for n in 1..=2 {
+                    r.lookup(DEV2, [192, 168, 1, 11], &["example.org"], [8, 8, 8, n]);
+                }
+                r.lookup(DEV2, [192, 168, 1, 11], &["chat.test"], SRV);
+            }
+            r.quic(DEV, IP, 50002, SRV);
+            assert_eq!(r.s.totals().shared_address, 2);
+            assert_eq!(r.s.totals().connections_matched, 1);
+        }
+    }
+
+    #[test]
+    fn withdrawable_records_are_bounded() {
+        let limits = Limits {
+            dns_cache: 1,
+            ..Limits::default()
+        };
+        let mut r = Rig::with(limits, vec![]);
+        for n in 1..=2 {
+            r.lookup(DEV, IP, &["chat.test"], [93, 184, 215, n]);
+            r.quic(DEV, IP, 50000, [93, 184, 215, n]);
+        }
+        assert_eq!(r.row().connections, 1);
+        assert_eq!(r.s.totals().over_limit, 1);
+    }
+
+    #[test]
+    fn sni_of_another_service_marks_the_address_shared() {
+        for sni_first in [false, true] {
+            let mut r = Rig::new();
+            if sni_first {
+                r.tls(DEV2, [192, 168, 1, 11], 50000, SRV, "api.test");
+            }
+            r.lookup(DEV, IP, &["chat.test"], SRV);
+            if !sni_first {
+                r.tls(DEV2, [192, 168, 1, 11], 50000, SRV, "api.test");
+            }
+            r.quic(DEV, IP, 50000, SRV);
+            assert_eq!(r.s.totals().shared_address, 1);
+            let rows = r.s.rows();
+            assert_eq!(rows.len(), 2, "{rows:?}");
+            assert_eq!((rows[0].lookups, rows[0].connections), (1, 0));
+            assert_eq!(rows[1].service_id, "b.api");
+            assert_eq!(rows[1].connections, 1);
+        }
+    }
+
+    /// The same IP packet as the router sends it on.
+    fn routed(mut frame: Vec<u8>) -> Vec<u8> {
+        frame[6..12].copy_from_slice(&GW);
+        frame
+    }
+
+    /// A lookup, a TLS and a QUIC connection, each packet seen on both sides of a router.
+    fn use_seen_twice(r: &mut Rig) {
+        let answer = dns(&["chat.test"], SRV.into());
+        let h = hello("chat.test");
+        // The router has an in-scope address of its own, so its MAC is a known device.
+        r.feed(v4(GW, [192, 168, 1, 254], IP, udp(5000, 53, b"q")));
+        for f in [
+            v4(DEV, IP, RESOLVER, udp(5000, 53, b"q")),
+            v4(DEV2, RESOLVER, IP, udp(53, 5000, &answer)),
+            v4(DEV, IP, SRV, tcp(50000, 443, 99, SYN, b"")),
+            v4(DEV, IP, SRV, tcp(50000, 443, 100, ACK, &h)),
+            v4(DEV, IP, SRV, udp(50000, 443, b"x")),
+            v6(DEV, V6_DEV, [0xfd; 16], udp(5000, 53, b"q")),
+            v6(DEV2, [0xfd; 16], V6_DEV, udp(53, 5000, &answer)),
+            v6(DEV, V6_DEV, V6_SRV, tcp(50000, 443, 100, ACK, &h)),
+        ] {
+            r.feed(f.clone());
+            r.feed(routed(f));
+        }
+    }
+
+    #[test]
+    fn routed_copies_do_not_make_a_second_device() {
+        let mut r = Rig::new();
+        use_seen_twice(&mut r);
+        let row = r.row();
+        assert_eq!(row.device, "02:00:00:00:00:01");
+        // One lookup and one TLS connection per IP version, and QUIC.
+        assert_eq!((row.lookups, row.connections), (2, 3));
+        let t = r.s.totals();
+        assert_eq!((t.devices, t.connections_seen), (3, 3));
+        assert_eq!(t.ipv6_unattributed, 0);
+    }
+
+    #[test]
+    fn routed_copies_of_own_traffic_are_ignored() {
+        let mut r = Rig::with(Limits::default(), vec![DEV]);
+        use_seen_twice(&mut r);
+        assert!(r.s.rows().is_empty(), "{:?}", r.s.rows());
+        let t = r.s.totals();
+        assert_eq!((t.connections_seen, t.ipv6_unattributed), (0, 0));
+        assert_eq!(t.devices, 2);
+
+        // The address is free for another device once this Mac has been silent.
+        r.wait_s(61);
+        r.tls(DEV2, IP, 50009, SRV, "chat.test");
+        assert_eq!(r.row().device, "02:00:00:00:00:02");
     }
 
     #[test]
