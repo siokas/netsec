@@ -14,16 +14,9 @@ use crate::store::{SampleRecord, SampleState};
 /// The fixed statement of what this report is and is not.
 const STATEMENT: &str = "This report is a sample of network traffic on the mirrored ports during the period shown. It is not complete monitoring. No content of any connection was recorded. Counts are a lower bound: encrypted DNS, VPNs and similar tools hide some use.";
 
-/// The Limits section, one line each.
-const LIMITS: [&str; 7] = [
-    "Only what the mirror port carries. The switch must mirror both directions of the right ports or VLAN. Behind NAT, every device appears as one. Behind a router, devices are told apart by address only, and IPv6 traffic can't be tied to a device.",
-    "Hidden names: encrypted DNS (DoH and DoT), iCloud Private Relay, VPNs, Encrypted ClientHello and QUIC whose DNS lookup was not seen all hide names, so those connections are missed. Counts are a lower bound.",
-    "No content: upload volume is a signal of risk, not proof of what was sent.",
-    "The catalogue covers known services only. AI features inside other products (for example an office suite's assistant on the suite's own domains) may not be told apart.",
-    "A DNS lookup is counted for the device that received the answer. An internal DNS server therefore shows lookups it made for other devices.",
-    "Where the mirror shows both sides of a router or firewall, a device's use can in rare cases be credited to that router or firewall.",
-    "Byte counts are whole packet sizes and include protocol overhead.",
-];
+/// The Limits section, one line each. The app shows the same lines; its tests compare them with
+/// this file.
+const LIMITS: &str = include_str!("limits.txt");
 
 /// The report stays below this many bytes, so that it fits in one protocol frame.
 const MAX_LEN: usize = 1024 * 1024 - 16 * 1024;
@@ -75,11 +68,14 @@ fn kind_label(k: Kind) -> &'static str {
     }
 }
 
-/// A byte count with one decimal, in steps of 1,024.
+/// A byte count in steps of 1,024, with one decimal above bytes.
 fn bytes(n: u64) -> String {
-    let mut v = n as f64;
-    let mut unit = "B";
-    for next in ["KB", "MB", "GB"] {
+    if n < 1024 {
+        return format!("{n} B");
+    }
+    let mut v = n as f64 / 1024.0;
+    let mut unit = "KB";
+    for next in ["MB", "GB"] {
         // 1023.95 and up would print as 1024.0.
         if v < 1023.95 {
             break;
@@ -88,6 +84,21 @@ fn bytes(n: u64) -> String {
         unit = next;
     }
     format!("{v:.1} {unit}")
+}
+
+/// What to say in place of an empty table. Without any traffic the sample shows nothing, so it
+/// must not read as a clean result.
+fn nothing_seen(o: &mut String, sample: &SampleRecord, no_use: &str) {
+    if sample.totals.connections_seen == 0 {
+        o.push_str("<p class=\"empty\">No traffic from devices in scope was captured, so this sample says nothing about AI use. Check the mirror port.</p>");
+        return;
+    }
+    let so_far = if sample.state == SampleState::Running {
+        " so far"
+    } else {
+        ""
+    };
+    let _ = write!(o, "<p class=\"empty\">{no_use}{so_far}.</p>");
 }
 
 /// Render the report of one sample. `approved` maps catalogue ids to the client's answer, an
@@ -149,7 +160,7 @@ pub fn render_ai_usage_report(
     service_section(&mut o, sample, approved, cat);
 
     let mut tail = String::from("<section><h2>Limits</h2><ul>");
-    for limit in LIMITS {
+    for limit in LIMITS.lines() {
         let _ = write!(tail, "<li>{}</li>", esc(limit));
     }
     let _ = write!(
@@ -203,7 +214,10 @@ fn totals_section(o: &mut String, t: &Totals) {
     o.push_str("<section><h2>Totals</h2><table>");
     for (label, n) in [
         ("Devices seen in scope", t.devices),
-        ("Connections to public addresses", t.connections_seen),
+        (
+            "Connections to public addresses on port 443",
+            t.connections_seen,
+        ),
         ("Connections to AI services", t.connections_matched),
         (
             "Connections and lookups not counted because a limit was reached",
@@ -244,7 +258,8 @@ fn service_section(
 
     o.push_str("<section><h2>Summary by service</h2>");
     if uses.is_empty() {
-        o.push_str("<p class=\"empty\">No use of a known AI service was seen.</p></section>");
+        nothing_seen(o, sample, "No use of a known AI service was seen");
+        o.push_str("</section>");
         return;
     }
     o.push_str("<table><tr><th>Service</th><th>Vendor</th><th>Kind</th><th>Devices</th><th>Connections</th><th>Lookups</th><th>Uploaded</th><th>Downloaded</th><th>Approval</th></tr>");
@@ -293,7 +308,7 @@ fn device_section(
 
     o.push_str("<section><h2>Per device</h2>");
     if devices.is_empty() {
-        o.push_str("<p class=\"empty\">No device used a known AI service.</p>");
+        nothing_seen(o, sample, "No device used a known AI service");
     }
     let total = devices.len();
     let mut shown = 0;
@@ -472,10 +487,17 @@ mod tests {
         for n in ["11", "22", "33", "44", "55", "66", "77"] {
             assert!(h.contains(&format!("<td>{n}</td>")), "total {n}");
         }
-        for limit in LIMITS {
+        assert!(h.contains("<td>Connections to public addresses on port 443</td><td>22</td>"));
+        for limit in LIMITS.lines() {
             assert!(h.contains(&format!("<li>{}</li>", esc(limit))), "{limit}");
         }
-        assert_eq!(LIMITS.len(), 7);
+        assert_eq!(h.matches("<li>").count(), 9);
+        for limit in [
+            "A connection that the client's firewall blocked after it was named can still be counted as one connection with a small upload.",
+            "If the mirror delivers each packet twice (for example when a whole VLAN is mirrored), byte counts are doubled.",
+        ] {
+            assert!(LIMITS.lines().any(|l| l == limit), "{limit}");
+        }
         // A service that was only looked up is in the summary and in its device's table.
         assert_eq!(h.matches("Bad API").count(), 2);
     }
@@ -528,7 +550,7 @@ mod tests {
         assert!(at("Big Coder") < at("New Coder"));
         assert!(at("New Coder") < at("Good Chat"));
         assert!(h.contains(
-            "<tr><td>Bad API</td><td>Example</td><td>API</td><td>1</td><td>1</td><td>7</td><td>1.0 B</td><td>2.0 B</td><td>Not approved</td></tr>"
+            "<tr><td>Bad API</td><td>Example</td><td>API</td><td>1</td><td>1</td><td>7</td><td>1 B</td><td>2 B</td><td>Not approved</td></tr>"
         ));
         assert!(h[start..end].contains("<td>Approved</td>"));
         assert!(h[start..end].contains("<td>Not set</td>"));
@@ -628,9 +650,34 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_sample_is_not_a_clean_result() {
+        const NO_TRAFFIC: &str = "No traffic from devices in scope was captured, so this sample says nothing about AI use. Check the mirror port.";
+        const NO_USE: &str = "No use of a known AI service was seen";
+        const NO_DEVICE: &str = "No device used a known AI service";
+        for state in [SampleState::Running, SampleState::Interrupted] {
+            let mut s = sample(vec![]);
+            s.state = state;
+            s.totals = Totals::default();
+            let h = render(&s, false);
+            assert_eq!(h.matches(NO_TRAFFIC).count(), 2);
+            assert!(!h.contains(NO_USE) && !h.contains(NO_DEVICE));
+        }
+        let mut s = sample(vec![]);
+        let h = render(&s, false);
+        assert!(!h.contains(NO_TRAFFIC));
+        assert!(h.contains(&format!("{NO_USE}.</p>")) && h.contains(&format!("{NO_DEVICE}.</p>")));
+        s.state = SampleState::Running;
+        let h = render(&s, false);
+        assert!(h.contains(&format!("{NO_USE} so far.</p>")));
+        assert!(h.contains(&format!("{NO_DEVICE} so far.</p>")));
+    }
+
+    #[test]
     fn byte_units() {
-        assert_eq!(bytes(0), "0.0 B");
-        assert_eq!(bytes(1_023), "1023.0 B");
+        assert_eq!(bytes(0), "0 B");
+        assert_eq!(bytes(512), "512 B");
+        assert_eq!(bytes(1_023), "1023 B");
+        assert_eq!(bytes(1_024), "1.0 KB");
         assert_eq!(bytes(1_536), "1.5 KB");
         assert_eq!(bytes(1_048_575), "1.0 MB");
         assert_eq!(bytes(5 * 1024 * 1024 * 1024 * 1024), "5120.0 GB");

@@ -1,0 +1,9 @@
+Only what the mirror port carries. The switch must mirror both directions of the right ports or VLAN. Behind NAT, every device appears as one. Behind a router, devices are told apart by address only, and IPv6 traffic can't be tied to a device.
+Hidden names: encrypted DNS (DoH and DoT), iCloud Private Relay, VPNs, Encrypted ClientHello and QUIC whose DNS lookup was not seen all hide names, so those connections are missed. Counts are a lower bound.
+A connection that the client's firewall blocked after it was named can still be counted as one connection with a small upload.
+No content: upload volume is a signal of risk, not proof of what was sent.
+The catalogue covers known services only. AI features inside other products (for example an office suite's assistant on the suite's own domains) may not be told apart.
+A DNS lookup is counted for the device that received the answer. An internal DNS server therefore shows lookups it made for other devices.
+Where the mirror shows both sides of a router or firewall, a device's use can in rare cases be credited to that router or firewall.
+Byte counts are whole packet sizes and include protocol overhead.
+If the mirror delivers each packet twice (for example when a whole VLAN is mirrored), byte counts are doubled.
