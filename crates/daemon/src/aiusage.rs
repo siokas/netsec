@@ -42,7 +42,7 @@ use tokio::task::JoinHandle;
 /// The permission an engagement lists in `intrusive` to allow a sample.
 pub const TRAFFIC_SAMPLE: &str = "traffic_sample";
 
-/// Other traffic never reaches the process.
+/// The traffic a sample needs. Other traffic never reaches the process.
 const FILTER: &str = "udp port 53 or tcp port 53 or tcp port 443 or udp port 443";
 const SNAPLEN: i32 = 65_535;
 const READ_TIMEOUT_MS: i32 = 250;
@@ -181,6 +181,12 @@ impl AiUsageHandle {
 
 // ---- capture ---------------------------------------------------------------
 
+/// [`FILTER`] for untagged frames and for frames with an 802.1Q tag, as a mirror port may send.
+fn capture_filter() -> String {
+    // The untagged form must come first: `vlan` shifts the offsets of everything after it.
+    format!("({FILTER}) or (vlan and ({FILTER}))")
+}
+
 /// Frames from libpcap: a live interface, or a capture file in tests.
 struct PcapFeed<T: pcap::Activated> {
     cap: pcap::Capture<T>,
@@ -194,7 +200,7 @@ impl<T: pcap::Activated> PcapFeed<T> {
         if cap.get_datalink() != pcap::Linktype::ETHERNET {
             return Err(OpenError::NotEthernet);
         }
-        cap.filter(FILTER, true).map_err(failed)?;
+        cap.filter(&capture_filter(), true).map_err(failed)?;
         Ok(PcapFeed {
             cap,
             dropped: 0,
@@ -2128,5 +2134,44 @@ mod tests {
     fn traffic_sample_is_a_known_check() {
         assert!(known_check(TRAFFIC_SAMPLE, &[]));
         assert!(!known_check("traffic", &[]));
+    }
+
+    #[test]
+    fn capture_filter_accepts_tagged_and_untagged_frames() {
+        let frame = |tcp: bool, port: u16| {
+            let b = etherparse::PacketBuilder::ethernet2(DEV, [2, 9, 9, 9, 9, 9]).ipv4(
+                IP,
+                [93, 184, 215, 14],
+                64,
+            );
+            let mut f = Vec::new();
+            if tcp {
+                b.tcp(50_000, port, 1, 1_024).write(&mut f, b"x").unwrap();
+            } else {
+                b.udp(50_000, port).write(&mut f, b"x").unwrap();
+            }
+            f
+        };
+        let filter = pcap::Capture::dead(pcap::Linktype::ETHERNET)
+            .unwrap()
+            .compile(&capture_filter(), true)
+            .unwrap();
+        for (tcp, port, wanted) in [
+            (false, 53, true),
+            (true, 53, true),
+            (true, 443, true),
+            (false, 443, true),
+            (true, 80, false),
+            (false, 80, false),
+        ] {
+            let plain = frame(tcp, port);
+            let tagged = [&plain[..12], &[0x81, 0, 0, 10], &plain[12..]].concat();
+            assert_eq!(filter.filter(&plain), wanted, "tcp {tcp}, port {port}");
+            assert_eq!(
+                filter.filter(&tagged),
+                wanted,
+                "tagged, tcp {tcp}, port {port}"
+            );
+        }
     }
 }
