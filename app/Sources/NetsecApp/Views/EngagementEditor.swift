@@ -76,7 +76,7 @@ struct EngagementEditor: View {
                 } header: {
                     Text("Intrusive checks")
                 } footer: {
-                    Text("Off by default. Each one sends traffic to the devices; turn on only what the client agreed to.")
+                    Text("Off by default. The checks send traffic to the devices; watching traffic sends none. Turn on only what the client agreed to.")
                         .foregroundStyle(.secondary)
                 }
 
@@ -112,7 +112,7 @@ struct EngagementEditor: View {
             client: trimmed(client), scope: cidrs, authorisedBy: trimmed(authorisedBy),
             note: n.isEmpty ? nil : n,
             startsMs: Int64(starts.timeIntervalSince1970 * 1000), endsMs: Int64(ends.timeIntervalSince1970 * 1000),
-            intrusive: IntrusiveCheck.known.map(\.id).filter { intrusive.contains($0) },
+            intrusive: IntrusiveCheck.permissions(intrusive),
             domains: domainList, publicAddresses: addressList)
         store.assess.createEngagement(draft) { result in
             saving = false
@@ -124,16 +124,20 @@ struct EngagementEditor: View {
     }
 }
 
-/// One toggle per intrusive check, naming what it sends and warning about lockouts.
+/// One toggle per intrusive check, naming what it sends and warning about lockouts, then the
+/// traffic sample permission.
 struct IntrusiveChecksList: View {
     @Binding var selected: Set<String>
+
+    private func isOn(_ id: String) -> Binding<Bool> {
+        Binding(get: { selected.contains(id) },
+                set: { on in if on { selected.insert(id) } else { selected.remove(id) } })
+    }
 
     var body: some View {
         ForEach(IntrusiveCheck.known) { check in
             VStack(alignment: .leading, spacing: 2) {
-                Toggle(check.title, isOn: Binding(
-                    get: { selected.contains(check.id) },
-                    set: { on in if on { selected.insert(check.id) } else { selected.remove(check.id) } }))
+                Toggle(check.title, isOn: isOn(check.id))
                 Text("Sends: \(check.sends)")
                     .font(.callout)
                     .foregroundStyle(.secondary)
@@ -143,6 +147,12 @@ struct IntrusiveChecksList: View {
                         .foregroundStyle(.orange)
                 }
             }
+        }
+        VStack(alignment: .leading, spacing: 2) {
+            Toggle("AI usage sample", isOn: isOn(IntrusiveCheck.trafficSample))
+            Text("Watch mirrored network traffic to count AI service use per device. No content is recorded.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
         }
     }
 }

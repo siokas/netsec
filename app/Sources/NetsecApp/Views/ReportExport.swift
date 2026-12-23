@@ -29,7 +29,7 @@ enum ReportExport {
         panel.allowedContentTypes = [type]
         panel.nameFieldStringValue = name
         panel.canCreateDirectories = true
-        panel.title = "Save Assessment Report"
+        panel.title = "Save Report"
         return panel.runModal() == .OK ? panel.url : nil
     }
 

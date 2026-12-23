@@ -404,3 +404,35 @@ struct AiUsageModelTests {
         #expect(h.sent.count == before + 2 && h.model.actionError == nil)
     }
 }
+
+@Suite struct AiUsagePageTextTests {
+    @Test func durationsAreTheOfferedOnes() {
+        #expect(AiUsageModel.durations.map(AiUsageModel.durationLabel) == ["15 min", "1 h", "4 h", "8 h", "24 h"])
+    }
+
+    @Test func timeTextNeverGoesBelowZero() {
+        #expect(AiUsageModel.timeText(ms: -5_000) == "0 s")
+        #expect(AiUsageModel.timeText(ms: 59_999) == "59 s")
+        #expect(AiUsageModel.timeText(ms: 247_000) == "4 min 7 s")
+        #expect(AiUsageModel.timeText(ms: 3_900_000) == "1 h 5 min")
+    }
+
+    @Test func labels() {
+        #expect([true, false, nil].map(AiUsageModel.approvalLabel) == ["Approved", "Not approved", "Not set"])
+        #expect(["running", "done", "stopped", "interrupted", "new"].map(AiUsageModel.stateLabel)
+                == ["Running", "Completed", "Stopped", "Interrupted", "new"])
+        #expect(["chat", "api", "coding", "other"].map(AiUsageModel.kindLabel) == ["Chat", "API", "Coding", "Other"])
+    }
+
+    @Test func permissionsKeepTheTrafficSample() {
+        #expect(IntrusiveCheck.permissions(["traffic_sample", "verify.banner"]) == ["verify.banner", "traffic_sample"])
+        #expect(IntrusiveCheck.permissions([]) == [])
+    }
+
+    @Test func reportFileName() {
+        let name = AssessText.reportFilename(client: "Acme A.E.", date: Date(timeIntervalSince1970: 1_800_000_000),
+                                             ext: "html", kind: "AI-Usage")
+        #expect(name.hasPrefix("BACKLOG-AI-Usage-Acme-A-E-"))
+        #expect(name.hasSuffix(".html"))
+    }
+}

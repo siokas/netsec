@@ -101,6 +101,16 @@ public struct IntrusiveCheck: Sendable, Hashable, Identifiable {
                        sends: "Plain HTTP GET requests to fixed paths from the bundled Nuclei templates (no body, no credentials).",
                        lockoutRisk: false),
     ]
+
+    /// The permission for an AI usage sample. It is listed with the intrusive checks but is
+    /// not one: it sends nothing.
+    public static let trafficSample = "traffic_sample"
+
+    /// What an engagement's `intrusive` list is set to for the ticked `selected` ids. Sending
+    /// only `known` would silently take the traffic sample permission away.
+    public static func permissions(_ selected: Set<String>) -> [String] {
+        (known.map(\.id) + [trafficSample]).filter(selected.contains)
+    }
 }
 
 @MainActor

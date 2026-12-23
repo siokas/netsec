@@ -193,7 +193,7 @@ struct AssessView: View {
             if e.state == .active {
                 IntrusiveChecksList(selected: Binding(
                     get: { Set(e.intrusive) },
-                    set: { new in model.setIntrusive(e.id, checks: IntrusiveCheck.known.map(\.id).filter { new.contains($0) }) }))
+                    set: { new in model.setIntrusive(e.id, checks: IntrusiveCheck.permissions(new)) }))
                 if store.external.supported == true {
                     Button("Edit External Scope…") { scopeEditing = e }
                         .help("Change the domains and public addresses of this engagement")
@@ -207,7 +207,7 @@ struct AssessView: View {
             Text("Engagement")
         } footer: {
             if e.state == .active {
-                Text("Intrusive checks are off unless you turn them on here. They send traffic to the devices.")
+                Text("Intrusive checks and the AI usage sample are off unless you turn them on here. The checks send traffic to the devices; the sample sends none.")
                     .foregroundStyle(.secondary)
             }
         }

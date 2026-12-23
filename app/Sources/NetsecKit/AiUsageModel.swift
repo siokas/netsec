@@ -316,6 +316,49 @@ public final class AiUsageModel {
         return String(format: "%.1f %@", value, unit)
     }
 
+    /// The sample lengths offered, in seconds.
+    public nonisolated static let durations: [UInt32] = [900, 3_600, 14_400, 28_800, 86_400]
+
+    public nonisolated static func durationLabel(_ seconds: UInt32) -> String {
+        seconds < 3_600 ? "\(seconds / 60) min" : "\(seconds / 3_600) h"
+    }
+
+    /// Elapsed or remaining time: "1 h 5 min", "4 min 7 s", "7 s"; never below zero.
+    public nonisolated static func timeText(ms: Int64) -> String {
+        let s = max(0, ms) / 1_000
+        if s >= 3_600 { return "\(s / 3_600) h \(s % 3_600 / 60) min" }
+        if s >= 60 { return "\(s / 60) min \(s % 60) s" }
+        return "\(s) s"
+    }
+
+    public nonisolated static func stateLabel(_ state: String) -> String {
+        switch state {
+        case "running": "Running"
+        case "done": "Completed"
+        case "stopped": "Stopped"
+        case "interrupted": "Interrupted"
+        default: state
+        }
+    }
+
+    public nonisolated static func kindLabel(_ kind: String) -> String {
+        switch kind {
+        case "chat": "Chat"
+        case "api": "API"
+        case "coding": "Coding"
+        case "other": "Other"
+        default: kind
+        }
+    }
+
+    public nonisolated static func approvalLabel(_ approved: Bool?) -> String {
+        switch approved {
+        case true?: "Approved"
+        case false?: "Not approved"
+        case nil: "Not set"
+        }
+    }
+
     private nonisolated static func sum(_ rows: [AiRow], _ value: KeyPath<AiRow, UInt64>) -> UInt64 {
         rows.reduce(0) { total, row in
             let (s, overflow) = total.addingReportingOverflow(row[keyPath: value])
